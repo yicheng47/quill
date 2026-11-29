@@ -374,4 +374,53 @@ describe("BookmarksPanel nested action keyboard isolation", () => {
     expect(bookmarkCards[0].textContent).toContain("Page 19");
     expect(bookmarkCards[1].textContent).toContain("Page 37");
   });
+
+  it("shows Saved for legacy PDF bookmarks matching a pdf:v1 currentCfi while preserving exact EPUB CFI matching", async () => {
+    const legacyPdfBookmarks = [
+      { ...sampleBookmarks[0], id: "bm-legacy-cfi", cfi: "epubcfi(/6/10)", label: "Page 5 legacy CFI" },
+      { ...sampleBookmarks[0], id: "bm-legacy-page", cfi: "page:7", label: "Page 8 legacy page" },
+      { ...sampleBookmarks[0], id: "bm-epub", cfi: "epubcfi(/6/10!/4/2)", label: "EPUB paragraph 2" },
+    ];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_highlights") return [];
+      if (cmd === "list_bookmarks") return legacyPdfBookmarks;
+      return null;
+    });
+
+    const renderWithCfi = async (currentCfi: string) => {
+      await act(async () => {
+        root.render(
+          <BookmarksPanel
+            bookId="book-1"
+            bookTitle="Mixed Book"
+            currentCfi={currentCfi}
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+
+    const bookmarkActionButton = () =>
+      Array.from(container.querySelectorAll("button")).find(
+        (b) => b.getAttribute("role") !== "tab" && (b.textContent === "Saved" || b.textContent === "Bookmark"),
+      );
+
+    await renderWithCfi("pdf:v1:p5");
+    expect(bookmarkActionButton()?.textContent).toBe("Saved");
+
+    await renderWithCfi("pdf:v1:p8");
+    expect(bookmarkActionButton()?.textContent).toBe("Saved");
+
+    await renderWithCfi("pdf:v1:p6");
+    expect(bookmarkActionButton()?.textContent).toBe("Bookmark");
+
+    // Non-pdf:v1 EPUB CFIs still require exact equality
+    await renderWithCfi("epubcfi(/6/10!/4/8)");
+    expect(bookmarkActionButton()?.textContent).toBe("Bookmark");
+
+    await renderWithCfi("epubcfi(/6/10!/4/2)");
+    expect(bookmarkActionButton()?.textContent).toBe("Saved");
+  });
 });

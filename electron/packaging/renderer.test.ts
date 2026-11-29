@@ -52,4 +52,16 @@ describe("packaged renderer assets", () => {
       expect(fs.existsSync(filePath), `${url.href} must resolve to a built asset`).toBe(true);
     }
   });
+
+  it("bundles PDF.js worker and static cmaps/standard_fonts/wasm/iccs under out/renderer", () => {
+    const assetsDir = path.join(rendererDir, "assets");
+    const builtAssets = fs.readdirSync(assetsDir);
+    expect(builtAssets.some((name) => /^pdf\.worker\.min.*\.mjs$/.test(name))).toBe(true);
+
+    for (const bucket of ["cmaps", "standard_fonts", "wasm", "iccs"]) {
+      const bucketDir = path.join(rendererDir, "pdfjs-assets", bucket);
+      expect(fs.existsSync(bucketDir), `missing pdfjs-assets/${bucket}`).toBe(true);
+      expect(fs.readdirSync(bucketDir).length).toBeGreaterThan(0);
+    }
+  });
 });

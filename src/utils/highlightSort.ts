@@ -1,32 +1,34 @@
 import { compare as compareEpubCfi, isCFI } from "../../public/foliate-js/epubcfi.js";
 import type { Highlight } from "../hooks/useBookmarks";
+import { getPdfLocatorPage, parsePdfLocator } from "../lib/pdfLocator";
 
 export type HighlightSortMode = "newest" | "oldest" | "chapter";
 
 export function extractPdfPageIndex(cfi: string): number | null {
   if (!cfi) return null;
-  // foliate-js encodes PDF pages via fake CFI steps: epubcfi(/6/<(page+1)*2>!...)
-  const fakeMatch = cfi.match(/^epubcfi\(\/6\/(\d+)/);
-  if (fakeMatch) {
-    const step = Number.parseInt(fakeMatch[1], 10);
-    if (Number.isFinite(step) && step >= 2) {
-      return Math.floor(step / 2) - 1;
-    }
-  }
-  const pageMatch = cfi.match(/^(?:page:)?(\d+)$/i);
-  if (pageMatch) {
-    const page = Number.parseInt(pageMatch[1], 10);
-    if (Number.isFinite(page)) return page;
-  }
-  return null;
+  const parsed = parsePdfLocator(cfi);
+  if (!parsed) return null;
+  return getPdfLocatorPage(parsed) - 1;
 }
 
 function compareCfiPositions(aCfi: string, bCfi: string, format?: string): number {
   if (format === "pdf") {
-    const aPage = extractPdfPageIndex(aCfi);
-    const bPage = extractPdfPageIndex(bCfi);
-    if (aPage !== null && bPage !== null && aPage !== bPage) {
-      return aPage - bPage;
+    const aParsed = parsePdfLocator(aCfi);
+    const bParsed = parsePdfLocator(bCfi);
+    const aPage = aParsed ? getPdfLocatorPage(aParsed) : null;
+    const bPage = bParsed ? getPdfLocatorPage(bParsed) : null;
+    if (aPage !== null && bPage !== null) {
+      if (aPage !== bPage) {
+        return aPage - bPage;
+      }
+      if (aParsed?.kind === "range" && bParsed?.kind === "range") {
+        const aFirst = aParsed.pages[0]?.rects[0];
+        const bFirst = bParsed.pages[0]?.rects[0];
+        if (aFirst && bFirst) {
+          if (aFirst[3] !== bFirst[3]) return bFirst[3] - aFirst[3];
+          if (aFirst[0] !== bFirst[0]) return aFirst[0] - bFirst[0];
+        }
+      }
     }
   }
 

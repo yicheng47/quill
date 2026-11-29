@@ -79,6 +79,16 @@ import {
   readerShellClassForTheme,
   WORKSPACE_PADDING_X,
 } from "../lib/readerLayout";
+import PdfViewer from "../reader/pdf/PdfViewer";
+import type {
+  ReaderViewerHandle,
+  TocChapter,
+  ViewerHistoryChangePayload,
+  ViewerReadyPayload,
+  ViewerRelocatePayload,
+  ViewerSelectionContextMenuPayload,
+  ViewerShowAnnotationPayload,
+} from "../reader/types";
 
 // foliate-js <foliate-view> web component interface
 /* eslint-disable @typescript-eslint/no-explicit-any -- foliate-js has no TS definitions */
@@ -262,14 +272,6 @@ const PANEL_DEFAULT_WIDTH = 420;
 
 type SidePanel = "ai" | "bookmarks" | "vocab" | null;
 
-interface TocChapter {
-  title: string;
-  breadcrumb?: string;
-  href?: string;
-  targetHref?: string;
-  depth: number;
-}
-
 const windowLabel = getCurrentWindowLabel();
 const isMainWindow = windowLabel === "main";
 const isStandaloneWindow = windowLabel.startsWith("reader-");
@@ -321,15 +323,90 @@ function readInitialBookTheme(bookId: string | undefined): ReaderTheme {
   } catch { /* private-mode storage failures are non-fatal */ }
 })();
 
-// Synthesize a foliate "fake" CFI for a PDF section index so legacy books
-// without a saved CFI (only `progress`) still restore to the right page.
-// Mirrors `CFI.fake.fromIndex` in epubcfi.js. Returning a CFI string (not a
-// number) ensures `view.init` treats page 0 as present — it checks
-// `lastLocation ? ...` and numeric 0 would be seen as absent.
-function getPdfStartCfi(progress: number, pageCount: number | null | undefined): string | undefined {
-  if (!Number.isFinite(progress) || progress <= 0 || !pageCount || pageCount <= 0) return undefined;
-  const idx = Math.min(pageCount - 1, Math.max(0, Math.ceil((progress / 100) * pageCount) - 1));
-  return `epubcfi(/6/${(idx + 1) * 2})`;
+function readInitialBookZoom(bookId: string | undefined): number | "fit" {
+  if (!bookId) return "fit";
+  try {
+    const savedZoom = localStorage.getItem(`reader-zoom-${bookId}`);
+    if (savedZoom === "fit") return "fit";
+    if (savedZoom) {
+      const parsedZoom = parseInt(savedZoom, 10);
+      if (Number.isFinite(parsedZoom) && parsedZoom >= 50 && parsedZoom <= 300) {
+        return parsedZoom;
+      }
+    }
+  } catch {
+    // Ignore malformed localStorage state
+  }
+  return "fit";
+}
+
+function createFoliateViewerHandle(view: FoliateView): ReaderViewerHandle {
+  const historyHandle = {
+    get canGoBack() {
+      return Boolean(view.history?.canGoBack);
+    },
+    get canGoForward() {
+      return Boolean(view.history?.canGoForward);
+    },
+    back() {
+      view.history?.back();
+    },
+    forward() {
+      view.history?.forward();
+    },
+  };
+
+  return {
+    async goTo(target) {
+      await view.goTo(target);
+    },
+    async prev() {
+      if (!view.renderer) return;
+      await view.prev();
+    },
+    async next() {
+      if (!view.renderer) return;
+      await view.next();
+    },
+    history: historyHandle,
+    async addAnnotation(annotation) {
+      await view.addAnnotation({ value: annotation.value, color: annotation.color });
+    },
+    async deleteAnnotation(annotation) {
+      await view.deleteAnnotation({ value: annotation.value });
+    },
+    redrawAnnotations() {
+      const contents = view.renderer?.getContents?.() as
+        | Array<{ overlayer?: { redraw?: () => void } }>
+        | undefined;
+      contents?.forEach((c) => c.overlayer?.redraw?.());
+    },
+    deselect() {
+      if (!view.renderer) return;
+      view.deselect?.();
+    },
+    setResizeDragging(dragging) {
+      const renderer = (view as unknown as HTMLElement).shadowRoot?.querySelector(
+        "foliate-paginator, foliate-fxl, foliate-pdf-scroll",
+      );
+      if (!renderer) return;
+      if (dragging) {
+        renderer.setAttribute("resize-dragging", "");
+      } else {
+        renderer.removeAttribute("resize-dragging");
+      }
+    },
+    getPageCount() {
+      return view.book?.sections?.length ?? 0;
+    },
+    close() {
+      try {
+        view.close?.();
+      } catch {
+        // Uninitialized foliate-view has no renderer yet.
+      }
+    },
+  };
 }
 
 export default function Reader() {
@@ -344,7 +421,7 @@ export default function Reader() {
   const [sidePanel, setSidePanel] = useState<SidePanel>(null);
   const [panelWidth, setPanelWidth] = useState(PANEL_DEFAULT_WIDTH);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [zoom, setZoom] = useState<number | "fit">("fit");
+  const [zoom, setZoom] = useState<number | "fit">(() => readInitialBookZoom(bookId));
   const [tocOpen, setTocOpen] = useState(false);
   const [chapters, setChapters] = useState<TocChapter[]>([]);
   const [currentChapterIndex, setCurrentChapterIndex] = useState(-1);
@@ -359,6 +436,14 @@ export default function Reader() {
   const [canGoBack, setCanGoBack] = useState(false);
   const [jumpBackPage, setJumpBackPage] = useState<number | null>(null);
   const backButtonTimerRef = useRef<number | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const activeFlashRef = useRef<{
+    handle: ReaderViewerHandle;
+    cfi: string;
+    token: number;
+  } | null>(null);
+  const flashTokenRef = useRef(0);
+  const jumpNavTokenRef = useRef(0);
   const currentPageNumRef = useRef<number | null>(null);
   const backPageStackRef = useRef<number[]>([]);
   const forwardPageStackRef = useRef<number[]>([]);
@@ -424,7 +509,9 @@ export default function Reader() {
   const settingsAnchorRef = useRef<HTMLButtonElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<FoliateView | null>(null);
+  const foliateViewRef = useRef<FoliateView | null>(null);
+  const pdfViewerRef = useRef<ReaderViewerHandle | null>(null);
+  const viewerHandleRef = useRef<ReaderViewerHandle | null>(null);
   const isDragging = useRef(false);
   const readerSettingsRef = useRef(readerSettings);
   readerSettingsRef.current = readerSettings;
@@ -483,13 +570,123 @@ export default function Reader() {
     };
   }, [loading, book?.id]);
 
+  const handleHistoryChange = useCallback((canBack: boolean) => {
+    const action = pendingHistoryActionRef.current;
+    pendingHistoryActionRef.current = null;
+    if (action === "back") {
+      backPageStackRef.current.pop();
+      if (currentPageNumRef.current !== null) {
+        forwardPageStackRef.current.push(currentPageNumRef.current);
+      }
+    } else if (action === "forward") {
+      forwardPageStackRef.current.pop();
+      if (currentPageNumRef.current !== null) {
+        backPageStackRef.current.push(currentPageNumRef.current);
+      }
+    } else if (canBack && pendingJumpFromPageRef.current !== null) {
+      backPageStackRef.current.push(pendingJumpFromPageRef.current);
+      forwardPageStackRef.current = [];
+    }
+    pendingJumpFromPageRef.current = null;
+    if (!canBack) {
+      backPageStackRef.current = [];
+    }
+    setCanGoBack(canBack);
+    setJumpBackPage(backPageStackRef.current[backPageStackRef.current.length - 1] ?? null);
+    if (backButtonTimerRef.current !== null) {
+      window.clearTimeout(backButtonTimerRef.current);
+      backButtonTimerRef.current = null;
+    }
+    if (canBack) {
+      backButtonTimerRef.current = window.setTimeout(() => {
+        setCanGoBack(false);
+        backButtonTimerRef.current = null;
+      }, 10000);
+    }
+  }, []);
+
+  const clearActiveFlash = useCallback((deleteOverlay: boolean) => {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    const active = activeFlashRef.current;
+    activeFlashRef.current = null;
+    if (deleteOverlay && active && viewerHandleRef.current === active.handle) {
+      void active.handle.deleteAnnotation({ value: active.cfi, flash: true });
+    }
+  }, []);
+
+  const flashJumpLocation = useCallback((handle: ReaderViewerHandle, cfi: string) => {
+    if (viewerHandleRef.current !== handle) return;
+    const prev = activeFlashRef.current;
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    if (prev && prev.handle === handle && prev.cfi !== cfi) {
+      void handle.deleteAnnotation({ value: prev.cfi, flash: true });
+    }
+    const token = ++flashTokenRef.current;
+    activeFlashRef.current = { handle, cfi, token };
+    void handle.addAnnotation({ value: cfi, color: "#c27aff", flash: true });
+    flashTimerRef.current = window.setTimeout(() => {
+      if (activeFlashRef.current?.token !== token) return;
+      activeFlashRef.current = null;
+      flashTimerRef.current = null;
+      if (viewerHandleRef.current === handle) {
+        void handle.deleteAnnotation({ value: cfi, flash: true });
+      }
+    }, 3000);
+  }, []);
+
+  const resetHistoryState = useCallback(() => {
+    if (backButtonTimerRef.current !== null) {
+      window.clearTimeout(backButtonTimerRef.current);
+      backButtonTimerRef.current = null;
+    }
+    clearActiveFlash(false);
+    jumpNavTokenRef.current += 1;
+    backPageStackRef.current = [];
+    forwardPageStackRef.current = [];
+    pendingHistoryActionRef.current = null;
+    pendingJumpFromPageRef.current = null;
+    setCanGoBack(false);
+    setJumpBackPage(null);
+  }, [clearActiveFlash]);
+
+  useEffect(() => {
+    return () => {
+      clearActiveFlash(false);
+    };
+  }, [clearActiveFlash]);
+
   // Load book metadata and default settings from DB
   useEffect(() => {
     if (!bookId) return;
     let cancelled = false;
+    setBook(null);
+    setLoading(true);
+    setBookReady(false);
+    setInitError(false);
+    setResolveSavedItemPages(undefined);
+    setChapters([]);
+    chaptersRef.current = [];
+    setCurrentChapterIndex(-1);
+    setPageInfo(null);
+    setPdfSpreadRange(null);
+    currentCfiRef.current = null;
+    setCurrentCfi(null);
+    setZoom(readInitialBookZoom(bookId));
+    resetHistoryState();
+
     getBook(bookId)
       .then((b) => {
         if (cancelled) return;
+        if (b && b.format === "pdf" && b.available === false) {
+          viewerHandleRef.current = null;
+          setInitError(true);
+        }
         if (b && b.status === "unread") {
           setBook({ ...b, status: "reading" });
           void updateBookStatus(b.id, "reading")
@@ -553,7 +750,7 @@ export default function Reader() {
     return () => {
       cancelled = true;
     };
-  }, [bookId]);
+  }, [bookId, resetHistoryState]);
 
   // Persist reader settings to localStorage when they change — only after load completes
   // to avoid overwriting saved values with defaults during initialization
@@ -599,15 +796,17 @@ export default function Reader() {
   }, [bookId]);
 
   const goBackInHistory = useCallback(() => {
-    if (!viewRef.current?.history.canGoBack) return;
+    if (!viewerHandleRef.current?.history.canGoBack) return;
+    jumpNavTokenRef.current += 1;
     pendingHistoryActionRef.current = "back";
-    viewRef.current.history.back();
+    viewerHandleRef.current.history.back();
   }, []);
 
   const goForwardInHistory = useCallback(() => {
-    if (!viewRef.current?.history.canGoForward) return;
+    if (!viewerHandleRef.current?.history.canGoForward) return;
+    jumpNavTokenRef.current += 1;
     pendingHistoryActionRef.current = "forward";
-    viewRef.current.history.forward();
+    viewerHandleRef.current.history.forward();
   }, []);
 
   const handleToolbarLibraryClick = useCallback(() => {
@@ -643,9 +842,9 @@ export default function Reader() {
     [navigate],
   );
 
-  // Initialize foliate-js when book data is loaded
+  // Initialize foliate-js for non-PDF books (EPUB and other formats).
   useEffect(() => {
-    if (!book || !viewerRef.current) return;
+    if (!book || book.format === "pdf" || !viewerRef.current) return;
 
     const container = viewerRef.current;
     container.innerHTML = "";
@@ -661,12 +860,16 @@ export default function Reader() {
 
     let cancelled = false;
     let effectView: FoliateView | null = null;
+    let effectHandle: ReaderViewerHandle | null = null;
 
     const disposeEffectView = () => {
       const target = effectView;
       if (!target) return;
-      if (viewRef.current === target) {
-        viewRef.current = null;
+      if (foliateViewRef.current === target) {
+        foliateViewRef.current = null;
+      }
+      if (effectHandle && viewerHandleRef.current === effectHandle) {
+        viewerHandleRef.current = null;
       }
       try {
         target.close?.();
@@ -693,15 +896,14 @@ export default function Reader() {
 
       if (cancelled) return;
 
-      // Fetch EPUB/PDF as blob before attaching foliate-view so a missing or
+      // Fetch EPUB as blob before attaching foliate-view so a missing or
       // unreadable file never leaves a partial element mounted.
       const fileUrl = convertFileSrc(book.file_path);
       const response = await fetch(fileUrl);
       if (response.ok === false) {
         throw new Error(`Failed to fetch book file (${response.status})`);
       }
-      const ext = book.format === "pdf" ? "pdf" : "epub";
-      const blob = new File([await response.blob()], `book.${ext}`);
+      const blob = new File([await response.blob()], "book.epub");
 
       if (cancelled) return;
 
@@ -709,14 +911,11 @@ export default function Reader() {
       view.style.display = "block";
       view.style.width = "100%";
       view.style.height = "100%";
-      // Opt into the continuous-scroll PDF renderer before open(); view.js
-      // branches its internal renderer pick on this attribute. EPUBs ignore it.
-      if (book.format === "pdf" && readerSettings.readingMode === "scrolling") {
-        view.setAttribute("pdf-mode", "scroll");
-      }
       effectView = view;
+      effectHandle = createFoliateViewerHandle(view);
       container.appendChild(view);
-      viewRef.current = view;
+      foliateViewRef.current = view;
+      viewerHandleRef.current = effectHandle;
 
       await view.open(blob);
 
@@ -731,25 +930,9 @@ export default function Reader() {
       view.renderer.setAttribute("gap", "5%");
       view.renderer.setAttribute("max-inline-size", "1000px");
       view.renderer.setAttribute("max-column-count", String(readerSettings.pageColumns));
-      // Spread mode for fixed-layout (PDF) — 'none' = single page, default = two pages
-      if (book.format === "pdf") {
-        view.renderer.setAttribute("spread", readerSettings.pageColumns === 1 ? "none" : "auto");
-        // Seed zoom from localStorage BEFORE view.init so CFI restore lands on
-        // the right scroll offset. Re-applying after init would trigger a
-        // #layoutAll() that invalidates the pixel position for the restored CFI.
-        const savedZoom = localStorage.getItem(`reader-zoom-${bookId}`);
-        let zoomAttr = "fit-width";
-        if (savedZoom && savedZoom !== "fit") {
-          const n = parseInt(savedZoom, 10);
-          if (Number.isFinite(n) && n >= 50 && n <= 300) zoomAttr = String(n / 100);
-        }
-        view.renderer.setAttribute("zoom", zoomAttr);
-      }
 
       // Apply styles
       view.renderer.setStyles?.(getReaderCSS(readerSettings));
-
-      // PDF theming is handled by the overlay div in the JSX
 
       // Load TOC
       const toc = view.book.toc;
@@ -799,40 +982,8 @@ export default function Reader() {
 
         const nextPageInfo = getPageInfoFromRelocate({ location, section }, book.format);
         if (nextPageInfo) {
-          const { current, total } = nextPageInfo;
-          currentPageNumRef.current = current;
+          currentPageNumRef.current = nextPageInfo.current;
           setPageInfo(nextPageInfo);
-          if (book.format === "pdf") {
-            const { pageColumns, readingMode } = readerSettingsRef.current;
-            if (pageColumns === 2) {
-              if (readingMode === "paginated" && view.renderer?.getContents) {
-                const indices = (view.renderer.getContents() as Array<{ index?: number }>)
-                  .map((c) => c.index)
-                  .filter((idx): idx is number => typeof idx === "number" && Number.isFinite(idx) && idx >= 0)
-                  .sort((a, b) => a - b);
-                const unique = Array.from(new Set(indices));
-                if (unique.length === 2) {
-                  setPdfSpreadRange({ start: unique[0] + 1, end: unique[1] + 1 });
-                } else if (unique.length === 1) {
-                  setPdfSpreadRange({ start: unique[0] + 1, end: unique[0] + 1 });
-                } else {
-                  setPdfSpreadRange({ start: current, end: current });
-                }
-              } else if (readingMode === "scrolling") {
-                if (current % 2 === 1 && current < total) {
-                  setPdfSpreadRange({ start: current, end: current + 1 });
-                } else if (current % 2 === 0 && current > 1) {
-                  setPdfSpreadRange({ start: current - 1, end: current });
-                } else {
-                  setPdfSpreadRange({ start: current, end: current });
-                }
-              } else {
-                setPdfSpreadRange({ start: current, end: current });
-              }
-            } else {
-              setPdfSpreadRange({ start: current, end: current });
-            }
-          }
         }
 
         if (tocItem) {
@@ -855,39 +1006,7 @@ export default function Reader() {
       // Track navigation history for back button. Auto-hide 10s after the
       // last jump so it doesn't linger once the reader has settled.
       view.history.addEventListener("index-change", () => {
-        const canBack = view.history.canGoBack;
-        const action = pendingHistoryActionRef.current;
-        pendingHistoryActionRef.current = null;
-        if (action === "back") {
-          backPageStackRef.current.pop();
-          if (currentPageNumRef.current !== null) {
-            forwardPageStackRef.current.push(currentPageNumRef.current);
-          }
-        } else if (action === "forward") {
-          forwardPageStackRef.current.pop();
-          if (currentPageNumRef.current !== null) {
-            backPageStackRef.current.push(currentPageNumRef.current);
-          }
-        } else if (canBack && pendingJumpFromPageRef.current !== null) {
-          backPageStackRef.current.push(pendingJumpFromPageRef.current);
-          forwardPageStackRef.current = [];
-        }
-        pendingJumpFromPageRef.current = null;
-        if (!canBack) {
-          backPageStackRef.current = [];
-        }
-        setCanGoBack(canBack);
-        setJumpBackPage(backPageStackRef.current[backPageStackRef.current.length - 1] ?? null);
-        if (backButtonTimerRef.current !== null) {
-          window.clearTimeout(backButtonTimerRef.current);
-          backButtonTimerRef.current = null;
-        }
-        if (canBack) {
-          backButtonTimerRef.current = window.setTimeout(() => {
-            setCanGoBack(false);
-            backButtonTimerRef.current = null;
-          }, 10000);
-        }
+        handleHistoryChange(view.history.canGoBack);
       });
 
       // Handle section loads — styles, zoom, text selection, keyboard, highlights
@@ -986,13 +1105,6 @@ export default function Reader() {
           setHighlightToolbar(null);
         });
 
-        // Cross-iframe deselect: each PDF page renders in its own iframe
-        // with its own Selection object, so clicking on a neighbor page
-        // (e.g. the right page in two-page spread mode, or any other page
-        // in scroll mode) wouldn't normally clear the selection on the
-        // page you came from. Wipe other iframes' selections on mousedown
-        // — the current iframe is left alone so the browser can place a
-        // fresh caret at the click point.
         doc.addEventListener("mousedown", () => {
           // getContents() lives on the renderer, not the View element.
           const contents = view.renderer?.getContents?.() ?? [];
@@ -1024,12 +1136,11 @@ export default function Reader() {
 
       view.addEventListener("draw-annotation", ((e: CustomEvent) => {
         const { draw, annotation } = e.detail;
-        const isPdf = book?.format === "pdf";
         draw(
           createAnnotationDrawCallback(
             annotation.color,
             () => readerSettingsRef.current.theme,
-            isPdf,
+            false,
           ),
         );
       }) as EventListener);
@@ -1064,16 +1175,8 @@ export default function Reader() {
         }
       }) as EventListener);
 
-      // Navigate to saved position. Prefer the in-memory cursor (kept fresh
-      // by the relocate handler) over the stale `book.current_cfi` from
-      // initial load — matters when re-init is triggered by a reading-mode
-      // toggle mid-session.
       const startCfi = currentCfiRef.current || book.current_cfi;
-      let startLocation: string | undefined = startCfi || undefined;
-      if (!startLocation && book.format === "pdf") {
-        const pageCount = view.book?.sections?.length ?? book.pages;
-        startLocation = getPdfStartCfi(book.progress, pageCount);
-      }
+      const startLocation: string | undefined = startCfi || undefined;
       await view.init({ lastLocation: startLocation, showTextStart: !startLocation });
 
       if (cancelled) {
@@ -1094,38 +1197,24 @@ export default function Reader() {
 
     return () => {
       cancelled = true;
-      if (backButtonTimerRef.current !== null) {
-        window.clearTimeout(backButtonTimerRef.current);
-        backButtonTimerRef.current = null;
-      }
-      backPageStackRef.current = [];
-      forwardPageStackRef.current = [];
-      pendingHistoryActionRef.current = null;
-      pendingJumpFromPageRef.current = null;
-      setCanGoBack(false);
-      setJumpBackPage(null);
+      resetHistoryState();
       setResolveSavedItemPages(undefined);
       disposeEffectView();
     };
-    // PDFs need a fresh `view` element when reading mode flips because
-    // `pdf-mode="scroll"` is read once inside view.js's renderer pick.
-    // EPUBs handle scroll/paginated switching live via the reactive effect
-    // below, so the derived dep stays `null` for them and the effect won't
-    // re-run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [book, book?.format === "pdf" ? readerSettings.readingMode : null]);
+  }, [book]);
 
-  // Apply reader settings reactively
+  // Apply reader settings reactively for foliate-js books
   useEffect(() => {
-    const view = viewRef.current;
+    if (book?.format === "pdf") return;
+    const view = foliateViewRef.current;
     if (!view?.renderer) return;
 
     // Update styles (theme, font, spacing)
     view.renderer.setStyles?.(getReaderCSS(readerSettings));
 
     // Re-draw highlight overlays so light/dark highlight palettes match paper theme
-    const contents = view.renderer.getContents?.() as Array<{ overlayer?: { redraw?: () => void } }> | undefined;
-    contents?.forEach((c) => c.overlayer?.redraw?.());
+    viewerHandleRef.current?.redrawAnnotations();
 
     // Update reading mode — foliate-js supports instant switching
     view.renderer.setAttribute("flow",
@@ -1134,19 +1223,11 @@ export default function Reader() {
 
     // Update page columns (single page vs two pages)
     view.renderer.setAttribute("max-column-count", String(readerSettings.pageColumns));
-    // Spread mode for fixed-layout (PDF)
-    if (book?.format === "pdf") {
-      view.renderer.setAttribute("spread", readerSettings.pageColumns === 1 ? "none" : "auto");
-    }
 
     // Update max-inline-size for margins (narrower content = more margin)
     const baseWidth = 1000;
     const marginOffset = readerSettings.margins * 2;
     view.renderer.setAttribute("max-inline-size", `${Math.max(400, baseWidth - marginOffset)}px`);
-
-    // Brightness and PDF theming are applied on the Paper viewport and overlay in JSX;
-    // bookReady is in deps so this re-runs once foliate finishes init —
-    // fixes a race where DB-loaded settings arrive before view.renderer exists.
   }, [readerSettings, book?.format, bookReady]);
 
   const zoomRef = useRef<number | "fit">(zoom);
@@ -1158,10 +1239,120 @@ export default function Reader() {
   const fitPctRef = useRef(100);
   const [fitPercent, setFitPercent] = useState(100);
 
+  const handlePdfFitPercentChange = useCallback((computed: number) => {
+    fitPctRef.current = computed;
+    setFitPercent(computed);
+  }, []);
+
+  const handlePdfReady = useCallback(
+    (payload: ViewerReadyPayload) => {
+      viewerHandleRef.current = pdfViewerRef.current;
+      chaptersRef.current = payload.chapters;
+      setChapters(payload.chapters);
+      setResolveSavedItemPages(() => payload.resolveSavedItemPages);
+      setBookReady(true);
+
+      if (bookId) {
+        const activeHandle = pdfViewerRef.current;
+        invoke<Highlight[]>("list_highlights", { bookId })
+          .then((hls) => {
+            if (!activeHandle || viewerHandleRef.current !== activeHandle) return;
+            for (const hl of hls) {
+              void activeHandle.addAnnotation({
+                value: hl.cfi_range,
+                color: hl.color,
+                textContent: hl.text_content,
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [bookId],
+  );
+
+  const handlePdfRelocate = useCallback(
+    (payload: ViewerRelocatePayload) => {
+      const pct = Math.round((payload.fraction ?? 0) * 100);
+      setProgress(pct);
+      currentCfiRef.current = payload.cfi;
+      setCurrentCfi(payload.cfi ?? null);
+      setTimeLeftMinutes(payload.timeLeftMinutes ?? null);
+
+      if (payload.pageInfo) {
+        currentPageNumRef.current = payload.pageInfo.current;
+        setPageInfo(payload.pageInfo);
+      }
+      if (payload.spreadRange !== undefined) {
+        setPdfSpreadRange(payload.spreadRange);
+      }
+      if (typeof payload.chapterIndex === "number") {
+        setCurrentChapterIndex(payload.chapterIndex);
+      }
+      if (bookId && payload.cfi) {
+        updateReadingProgress(bookId, pct, payload.cfi).catch(() => {});
+      }
+    },
+    [bookId],
+  );
+
+  const handlePdfSelectionContextMenu = useCallback(
+    (payload: ViewerSelectionContextMenuPayload) => {
+      if (payload.cfiRange) {
+        selectedTextRef.current = { text: payload.text, cfi: payload.cfiRange };
+      }
+      setContextMenu(payload);
+    },
+    [],
+  );
+
+  const handlePdfShowAnnotation = useCallback(
+    (payload: ViewerShowAnnotationPayload) => {
+      if (!bookId) return;
+      invoke<Highlight[]>("list_highlights", { bookId })
+        .then((hls) => {
+          const hl = hls.find((h) => h.cfi_range === payload.value);
+          if (!hl) return;
+          setHighlightToolbar({
+            x: payload.x,
+            y: payload.y,
+            highlightId: hl.id,
+            cfiRange: hl.cfi_range,
+            color: hl.color,
+            text: hl.text_content ?? null,
+            sectionIndex: payload.sectionIndex,
+          });
+        })
+        .catch(() => {});
+    },
+    [bookId],
+  );
+
+  const handlePdfHistoryChange = useCallback(
+    (payload: ViewerHistoryChangePayload) => {
+      handleHistoryChange(payload.canGoBack);
+    },
+    [handleHistoryChange],
+  );
+
+  const handlePdfLinkJump = useCallback(() => {
+    jumpNavTokenRef.current += 1;
+    pendingJumpFromPageRef.current = currentPageNumRef.current;
+  }, []);
+
+  const handlePdfSurfaceClick = useCallback(() => {
+    setContextMenu(null);
+    setHighlightToolbar(null);
+    setSettingsOpen(false);
+  }, []);
+
+  const handlePdfError = useCallback(() => {
+    viewerHandleRef.current = null;
+    setInitError(true);
+  }, []);
+
   const applyZoom = useCallback((value: number | "fit") => {
-    const renderer = viewRef.current?.renderer;
-    if (!renderer) return;
-    renderer.setAttribute("zoom", value === "fit" ? "fit-width" : String(value / 100));
+    viewerHandleRef.current?.setZoom?.(value);
   }, []);
 
   const handleZoom = useCallback((delta: number) => {
@@ -1218,60 +1409,6 @@ export default function Reader() {
     setReaderSettings(settings);
   }, []);
 
-  // Track the current fit-width scale so +/- from fit mode lands near the
-  // visible size. Observes the renderer and sums the natural widths of the
-  // pages in a single row — one page in single mode, two in spread mode —
-  // to match what fixed-layout.js / pdf-scroll.js actually fit.
-  useEffect(() => {
-    if (!bookReady || book?.format !== "pdf") return;
-    const renderer = viewRef.current?.renderer;
-    const foliateBook = viewRef.current?.book;
-    if (!renderer || !foliateBook?.getPageSize) return;
-    const isSpread = readerSettings.pageColumns === 2;
-    let cancelled = false;
-    const update = async () => {
-      try {
-        const first = await foliateBook.getPageSize(0);
-        const second = isSpread ? await foliateBook.getPageSize(1).catch(() => null) : null;
-        if (cancelled || !first?.width) return;
-        const rowWidth = first.width + (second?.width ?? 0);
-        const containerW = Math.max(renderer.clientWidth - 24, 1);
-        const computed = Math.round((containerW / rowWidth) * 100);
-        fitPctRef.current = computed;
-        setFitPercent(computed);
-      } catch { /* book may have closed */ }
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(renderer);
-    return () => { cancelled = true; ro.disconnect(); };
-  }, [bookReady, book?.format, readerSettings.readingMode, readerSettings.pageColumns]);
-
-  useEffect(() => {
-    if (!bookReady || book?.format !== "pdf" || !viewerRef.current) return;
-    let raf = 0;
-    const relayoutPdf = () => {
-      const renderer = viewRef.current?.renderer as (HTMLElement & { relayout?: () => void }) | undefined;
-      if (!renderer) return;
-      if (renderer.hasAttribute("resize-dragging")) return;
-      if (typeof renderer.relayout === "function") {
-        renderer.relayout();
-        return;
-      }
-      const value = zoomRef.current;
-      renderer.setAttribute("zoom", value === "fit" ? "fit-width" : String(value / 100));
-    };
-    const ro = new ResizeObserver(() => {
-      if (raf) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(relayoutPdf);
-    });
-    ro.observe(viewerRef.current);
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      ro.disconnect();
-    };
-  }, [bookReady, book?.format]);
-
   const dualIslandsAllowed = canShowDualIslands(workspaceInnerWidth, panelWidth);
   const dualIslandsAllowedRef = useRef(dualIslandsAllowed);
   dualIslandsAllowedRef.current = dualIslandsAllowed;
@@ -1298,18 +1435,34 @@ export default function Reader() {
   // Keyboard navigation — parent document listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "[") {
+        e.preventDefault();
+        goBackInHistory();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "]") {
+        e.preventDefault();
+        goForwardInHistory();
+        return;
+      }
       if (!isMainWindow && book?.format && handleReaderZoomShortcut(e, book.format)) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (!viewRef.current?.renderer) return;
-      if (e.key === "ArrowLeft") viewRef.current.prev();
-      else if (e.key === "ArrowRight") viewRef.current.next();
+      const handle = viewerHandleRef.current;
+      if (!handle) return;
+      if (e.key === "ArrowLeft") {
+        jumpNavTokenRef.current += 1;
+        void handle.prev();
+      } else if (e.key === "ArrowRight") {
+        jumpNavTokenRef.current += 1;
+        void handle.next();
+      }
     };
     document.addEventListener("keydown", handleKeyDown);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [book?.format, handleReaderZoomShortcut]);
+  }, [book?.format, goBackInHistory, goForwardInHistory, handleReaderZoomShortcut]);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     const selection = window.getSelection();
@@ -1358,10 +1511,9 @@ export default function Reader() {
     let latestWidth = startWidth;
     let finished = false;
 
-    // Signal to foliate-js renderer to skip expensive re-renders during drag
-    const renderer = (viewRef.current as unknown as HTMLElement)?.shadowRoot
-      ?.querySelector("foliate-paginator, foliate-fxl, foliate-pdf-scroll");
-    renderer?.setAttribute("resize-dragging", "");
+    // Signal to the active viewer to skip expensive re-renders during drag
+    const activeHandle = viewerHandleRef.current;
+    activeHandle?.setResizeDragging(true);
 
     const widthFromClientX = (clientX: number) => {
       const delta = startX - clientX;
@@ -1395,8 +1547,8 @@ export default function Reader() {
       } catch { /* pointer capture can already be gone */ }
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
-      // Remove drag signal — triggers one final render via attributeChangedCallback
-      renderer?.removeAttribute("resize-dragging");
+      // Remove drag signal — triggers one final relayout
+      activeHandle?.setResizeDragging(false);
     };
 
     const finishDrag = (clientX?: number) => {
@@ -1448,14 +1600,31 @@ export default function Reader() {
   }, []);
 
   const navigateToChapter = useCallback((href: string) => {
+    jumpNavTokenRef.current += 1;
     pendingJumpFromPageRef.current = currentPageNumRef.current;
-    viewRef.current?.goTo(href);
+    void viewerHandleRef.current?.goTo(href);
   }, []);
 
   const navigateToCfi = useCallback((cfi: string) => {
+    jumpNavTokenRef.current += 1;
     pendingJumpFromPageRef.current = currentPageNumRef.current;
-    viewRef.current?.goTo(cfi);
+    void viewerHandleRef.current?.goTo(cfi);
   }, []);
+
+  const navigateAndFlash = useCallback(
+    (cfi: string) => {
+      const handle = viewerHandleRef.current;
+      if (!handle) return;
+      pendingJumpFromPageRef.current = currentPageNumRef.current;
+      const navToken = ++jumpNavTokenRef.current;
+      void handle.goTo(cfi).then((committed) => {
+        if (committed === false) return;
+        if (jumpNavTokenRef.current !== navToken) return;
+        flashJumpLocation(handle, cfi);
+      });
+    },
+    [flashJumpLocation],
+  );
 
   const consumedNavStartupRef = useRef<string | null>(null);
 
@@ -1465,13 +1634,7 @@ export default function Reader() {
       if (opts.openVocab) {
         openSidePanel("vocab");
         if (cfi) {
-          pendingJumpFromPageRef.current = currentPageNumRef.current;
-          viewRef.current?.goTo(cfi).then(() => {
-            viewRef.current?.addAnnotation({ value: cfi, color: "#c27aff" });
-            setTimeout(() => {
-              viewRef.current?.deleteAnnotation({ value: cfi });
-            }, 3000);
-          });
+          navigateAndFlash(cfi);
         }
         return;
       }
@@ -1488,11 +1651,12 @@ export default function Reader() {
       }
 
       if (cfi) {
+        jumpNavTokenRef.current += 1;
         pendingJumpFromPageRef.current = currentPageNumRef.current;
-        viewRef.current?.goTo(cfi);
+        void viewerHandleRef.current?.goTo(cfi);
       }
     },
-    [openSidePanel],
+    [openSidePanel, navigateAndFlash],
   );
 
   // Handle deep-link navigation on reader open (Chats, Words, Highlights, Home, Cmd+K)
@@ -1785,15 +1949,14 @@ export default function Reader() {
           className="flex-1 min-w-0 h-full relative rounded-surface border shadow-glass overflow-hidden @container/paper"
           style={paperSurfaceStyle}
           onContextMenu={handleContextMenu}
-          onClick={() => {
+          onClick={(e) => {
             setSettingsOpen(false);
-            // Clicks inside the iframe (text content) don't bubble out
-            // through the sandbox boundary, so this fires only for clicks
-            // on the margins/white space around the page — i.e. "anywhere
-            // else" from the reader's perspective. Drop the in-iframe text
-            // selection so the highlight doesn't linger.
-            if (viewRef.current?.renderer) {
-              viewRef.current.deselect?.();
+            if (book.format !== "pdf") {
+              // Clicks inside the EPUB iframe don't bubble out, so this fires
+              // only on margins around the page; drop any lingering selection.
+              viewerHandleRef.current?.deselect();
+            } else if (!(e.target as HTMLElement | null)?.closest('[data-testid="pdf-viewer"]')) {
+              viewerHandleRef.current?.deselect();
             }
             setHighlightToolbar(null);
           }}
@@ -1813,15 +1976,43 @@ export default function Reader() {
               filter: `brightness(${readerSettings.brightness / 100})`,
             }}
           >
-            <div
-              ref={viewerRef}
-              className="w-full flex-1 min-h-0"
-              style={
-                book.format === "pdf"
-                  ? { backgroundColor: readerSettings.theme === "original" ? "#EFEBF7" : "#ffffff" }
-                  : undefined
-              }
-            />
+            {book.format === "pdf" ? (
+              <div
+                className="w-full flex-1 min-h-0"
+                style={{
+                  backgroundColor:
+                    readerSettings.theme === "original" ? "#EFEBF7" : "#ffffff",
+                }}
+              >
+                {book.available !== false && !initError && (
+                  <PdfViewer
+                    key={book.id}
+                    ref={pdfViewerRef}
+                    fileUrl={convertFileSrc(book.file_path)}
+                    initialCfi={book.current_cfi}
+                    initialProgress={book.progress}
+                    readingMode={readerSettings.readingMode}
+                    pageColumns={readerSettings.pageColumns}
+                    zoom={zoom}
+                    theme={readerSettings.theme}
+                    onReady={handlePdfReady}
+                    onRelocate={handlePdfRelocate}
+                    onFitPercentChange={handlePdfFitPercentChange}
+                    onSelectionContextMenu={handlePdfSelectionContextMenu}
+                    onShowAnnotation={handlePdfShowAnnotation}
+                    onHistoryChange={handlePdfHistoryChange}
+                    onLinkJump={handlePdfLinkJump}
+                    onSurfaceClick={handlePdfSurfaceClick}
+                    onError={handlePdfError}
+                  />
+                )}
+              </div>
+            ) : (
+              <div
+                ref={viewerRef}
+                className="w-full flex-1 min-h-0"
+              />
+            )}
           </div>
           {book.format === "pdf" && (() => {
             const overlay = getPdfOverlays(readerSettings.theme);
@@ -1879,8 +2070,14 @@ export default function Reader() {
                   fitPercent={fitPercent}
                   onZoom={handleZoom}
                   onResetPdfZoom={resetPdfZoom}
-                  onPrev={() => viewRef.current?.prev()}
-                  onNext={() => viewRef.current?.next()}
+                  onPrev={() => {
+                    jumpNavTokenRef.current += 1;
+                    void viewerHandleRef.current?.prev();
+                  }}
+                  onNext={() => {
+                    jumpNavTokenRef.current += 1;
+                    void viewerHandleRef.current?.next();
+                  }}
                 />
               )}
             </main>
@@ -1919,15 +2116,7 @@ export default function Reader() {
                   initialChatSeq={initialChatNav.seq}
                   visible={sidePanel === "ai"}
                   onContextConsumed={() => setAiContext(undefined)}
-                  onNavigateToCfi={(cfi) => {
-                    pendingJumpFromPageRef.current = currentPageNumRef.current;
-                    viewRef.current?.goTo(cfi).then(() => {
-                      viewRef.current?.addAnnotation({ value: cfi, color: "#c27aff" });
-                      setTimeout(() => {
-                        viewRef.current?.deleteAnnotation({ value: cfi });
-                      }, 3000);
-                    });
-                  }}
+                  onNavigateToCfi={navigateAndFlash}
                   onClose={() => setSidePanel(null)}
                 />
               </div>
@@ -1942,13 +2131,13 @@ export default function Reader() {
                     const resolvedPage =
                       page ??
                       (book.format === "pdf" && cfi
-                        ? resolvePdfPageFromCfi(cfi, viewRef.current?.book?.sections?.length ?? 0)
+                        ? resolvePdfPageFromCfi(cfi, viewerHandleRef.current?.getPageCount() ?? book.pages ?? 0)
                         : null);
                     setAiContext({ text, cfi, page: resolvedPage });
                     openSidePanel("ai");
                   }}
                   onRemoveHighlight={(cfiRange) => {
-                    viewRef.current?.deleteAnnotation({ value: cfiRange });
+                    void viewerHandleRef.current?.deleteAnnotation({ value: cfiRange });
                   }}
                   getCurrentCfi={() => currentCfiRef.current}
                   getCurrentLabel={() => currentChapter?.title || t("common.bookmark")}
@@ -1961,15 +2150,7 @@ export default function Reader() {
                     bookId={bookId}
                     bookTitle={book.title}
                     vocabVersion={vocabVersion}
-                    onNavigate={(cfi) => {
-                      pendingJumpFromPageRef.current = currentPageNumRef.current;
-                      viewRef.current?.goTo(cfi).then(() => {
-                        viewRef.current?.addAnnotation({ value: cfi, color: "#c27aff" });
-                        setTimeout(() => {
-                          viewRef.current?.deleteAnnotation({ value: cfi });
-                        }, 3000);
-                      });
-                    }}
+                    onNavigate={navigateAndFlash}
                     resolvePages={resolveSavedItemPages}
                     onClose={() => setSidePanel(null)}
                     onOpenInWords={handleOpenInWords}
@@ -2015,7 +2196,7 @@ export default function Reader() {
                 format: book.format,
                 cfi: contextMenu.cfiRange,
                 sectionIndex: contextMenu.sectionIndex,
-                sectionCount: viewRef.current?.book?.sections?.length ?? 0,
+                sectionCount: viewerHandleRef.current?.getPageCount() ?? book.pages ?? 0,
                 fallbackPage: pageInfo?.current ?? null,
               }),
             });
@@ -2042,7 +2223,11 @@ export default function Reader() {
                 color,
                 textContent: contextMenu.text,
               }).then((hl) => {
-                viewRef.current?.addAnnotation({ value: hl.cfi_range, color: hl.color });
+                void viewerHandleRef.current?.addAnnotation({
+                  value: hl.cfi_range,
+                  color: hl.color,
+                  textContent: hl.text_content,
+                });
                 setHighlightVersion((v) => v + 1);
               }).catch((err) => console.error("Failed to add highlight:", err));
             }
@@ -2073,7 +2258,7 @@ export default function Reader() {
                 format: book.format,
                 cfi: selectionPopover.cfi,
                 sectionIndex: selectionPopover.sectionIndex,
-                sectionCount: viewRef.current?.book?.sections?.length ?? 0,
+                sectionCount: viewerHandleRef.current?.getPageCount() ?? book.pages ?? 0,
                 fallbackPage: pageInfo?.current ?? null,
               }),
             });
@@ -2106,8 +2291,12 @@ export default function Reader() {
             invoke("update_highlight_color", { id: highlightToolbar.highlightId, color })
               .then(() => {
                 // Remove old annotation and add with new color
-                viewRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
-                viewRef.current?.addAnnotation({ value: highlightToolbar.cfiRange, color });
+                void viewerHandleRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
+                void viewerHandleRef.current?.addAnnotation({
+                  value: highlightToolbar.cfiRange,
+                  color,
+                  textContent: highlightToolbar.text,
+                });
                 setHighlightToolbar((prev) => prev ? { ...prev, color } : null);
                 setHighlightVersion((v) => v + 1);
               })
@@ -2123,7 +2312,7 @@ export default function Reader() {
                       format: book.format,
                       cfi: highlightToolbar.cfiRange,
                       sectionIndex: highlightToolbar.sectionIndex,
-                      sectionCount: viewRef.current?.book?.sections?.length ?? 0,
+                      sectionCount: viewerHandleRef.current?.getPageCount() ?? book.pages ?? 0,
                       fallbackPage: pageInfo?.current ?? null,
                     }),
                   });
@@ -2135,7 +2324,7 @@ export default function Reader() {
           onDelete={() => {
             invoke("remove_highlight", { id: highlightToolbar.highlightId })
               .then(() => {
-                viewRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
+                void viewerHandleRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
                 setHighlightToolbar(null);
                 setHighlightVersion((v) => v + 1);
               })

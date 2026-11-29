@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useBookmarks, useHighlights } from "../hooks/useBookmarks";
 import { useSavedItemPages } from "../hooks/useSavedItemPages";
+import { isSamePdfPageLocator } from "../lib/pdfLocator";
 import { HIGHLIGHT_SWATCHES } from "./HighlightToolbar";
 import type { ResolveSavedItemPages } from "../utils/savedItemPages";
 import { shouldSuppressSelectionClick } from "../utils/selection";
@@ -94,7 +95,8 @@ export default function BookmarksPanel({
   };
 
   const isCurrentBookmarked =
-    justSaved || (currentCfi != null && bookmarks.some((b) => b.cfi === currentCfi));
+    justSaved ||
+    (currentCfi != null && bookmarks.some((b) => isSamePdfPageLocator(b.cfi, currentCfi)));
 
   const filteredHighlights = highlights.filter((h) => {
     if (colorFilter && h.color !== colorFilter) return false;

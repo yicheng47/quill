@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error -- foliate-js has no TS declarations
 import { SectionProgress } from "../../public/foliate-js/progress.js";
 import {
+  createPdfSavedItemPageResolver,
   createSavedItemPageResolver,
   resolvePdfPageFromCfi,
   textFractionBefore,
@@ -128,6 +129,23 @@ describe("createSavedItemPageResolver", () => {
     expect(resolvePdfPageFromCfi("epubcfi(/6/2)", 0)).toBeNull();
     expect(resolvePdfPageFromCfi("epubcfi(/6/102)", 50)).toBeNull();
     expect(resolvePdfPageFromCfi("epubcfi(/6/102)", 51)).toBe(51);
+    expect(resolvePdfPageFromCfi("pdf:v1:p1", 100)).toBe(1);
+    expect(resolvePdfPageFromCfi("pdf:v1:p51-52;r=51:10,20,30,40;52:10,20,30,40", 100)).toBe(51);
+    expect(resolvePdfPageFromCfi("pdf:v1:p101", 100)).toBeNull();
+    expect(resolvePdfPageFromCfi("pdf:v1:p0", 100)).toBeNull();
+    expect(resolvePdfPageFromCfi("pdf:v1:p5;r=bad", 100)).toBeNull();
+
+    const directPdfResolver = createPdfSavedItemPageResolver(100);
+    const directPages = await directPdfResolver([
+      "pdf:v1:p1",
+      "pdf:v1:p51;r=51:10,20,30,40",
+      "epubcfi(/6/10!/4/2/1:0)",
+      "pdf:v1:p101",
+    ]);
+    expect(directPages.get("pdf:v1:p1")).toBe(1);
+    expect(directPages.get("pdf:v1:p51;r=51:10,20,30,40")).toBe(51);
+    expect(directPages.get("epubcfi(/6/10!/4/2/1:0)")).toBe(5);
+    expect(directPages.has("pdf:v1:p101")).toBe(false);
   });
 
   it("loads an EPUB section once when resolving multiple CFIs in that section and computes SectionProgress locations", async () => {

@@ -24,6 +24,10 @@ const config: Configuration = {
     "!out/native/**",
     "!out/renderer/foliate-js/.git*",
     "!out/renderer/foliate-js/.github/**",
+    "!out/renderer/foliate-js/vendor/pdfjs/**",
+    "!node_modules/pdfjs-dist/**",
+    "!node_modules/@napi-rs/**",
+    "!node_modules/@emnapi/**",
     "package.json",
   ],
   publish: [

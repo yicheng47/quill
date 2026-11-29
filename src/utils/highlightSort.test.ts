@@ -67,6 +67,8 @@ describe("highlightSort", () => {
     expect(extractPdfPageIndex("epubcfi(/6/2!/4/2/1:0)")).toBe(0);
     expect(extractPdfPageIndex("epubcfi(/6/20!/4/2/1:0)")).toBe(9);
     expect(extractPdfPageIndex("page:14")).toBe(14);
+    expect(extractPdfPageIndex("pdf:v1:p1")).toBe(0);
+    expect(extractPdfPageIndex("pdf:v1:p10-11;r=10:72,100,500,114;11:72,700,300,714")).toBe(9);
 
     const items = [
       hl("p10", "pdf1", "epubcfi(/6/20!/4/2/1:0)", 10, "PDF Book"),
@@ -78,6 +80,26 @@ describe("highlightSort", () => {
 
     const sorted = sortHighlights(items, "chapter", { bookFormats: formats });
     expect(sorted.map((h) => h.id)).toEqual(["p1", "p2-a", "p2-b", "p10"]);
+  });
+
+  it("orders pdf:v1 PDF highlights by start page, then y2 descending, then x1 ascending", () => {
+    const items = [
+      hl("p5-bottom", "pdf1", "pdf:v1:p5;r=5:72,100,300,114", 10, "PDF Book"),
+      hl("p5-top-right", "pdf1", "pdf:v1:p5;r=5:220,700,400,714", 20, "PDF Book"),
+      hl("p5-top-left", "pdf1", "pdf:v1:p5;r=5:72,700,200,714", 30, "PDF Book"),
+      hl("p2-cross", "pdf1", "pdf:v1:p2-3;r=2:72,60,500,74;3:72,720,250,734", 40, "PDF Book"),
+      hl("p1-legacy", "pdf1", "epubcfi(/6/2!/4/2/1:0)", 50, "PDF Book"),
+    ];
+    const formats = new Map<string, string>([["pdf1", "pdf"]]);
+
+    const sorted = sortHighlights(items, "chapter", { bookFormats: formats });
+    expect(sorted.map((h) => h.id)).toEqual([
+      "p1-legacy",
+      "p2-cross",
+      "p5-top-left",
+      "p5-top-right",
+      "p5-bottom",
+    ]);
   });
 
   it("falls back safely on malformed CFIs without throwing", () => {
