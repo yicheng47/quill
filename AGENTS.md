@@ -20,7 +20,7 @@ Core vocabulary:
 
 - Frontend: React 19, TypeScript, Tailwind CSS 4, Vite, React Router; icons from `lucide-react`; i18n through i18next and react-i18next.
 - Desktop/backend: Electron 45 (`electron-vite`, `electron-builder`, `electron-updater`), Rust workspace (`crates/quill-core`, `crates/quill-node` N-API addon, `crates/quill-mcp` stdio MCP server), SQLite via `rusqlite` in WAL mode.
-- Reader engine: `foliate-js`, a git submodule at `public/foliate-js`.
+- Reader engines: `foliate-js` (git submodule at `public/foliate-js`) for EPUB and other non-PDF formats; direct `pdfjs-dist` (`src/reader/pdf/`) for PDFs with versioned `pdf:v1:` user-space `QuadPoints` locators (`src/lib/pdfLocator.ts`).
 - AI: OpenAI, Anthropic and Ollama over HTTP, plus Codex CLI integration. Each request streams over a per-request Electron IPC channel.
 - CI: `.github/workflows/ci.yaml` checks pull requests; `release.yml` builds tagged releases (`v*`) into drafts; `nightly-on-merge.yml` and `nightly.yml` publish rolling `nightly` builds from `main`.
 
@@ -31,6 +31,7 @@ Core vocabulary:
 - `src/components/settings/`: settings modal sections, one per tab.
 - `src/components/ui/`: common UI primitives.
 - `src/pages/`: route-level screens such as library, reader, chats, vocabulary, and translations.
+- `src/reader/`: viewer adapter boundary (`types.ts`) and direct `pdfjs-dist` PDF viewer (`pdf/`).
 - `src/hooks/`: frontend data hooks and command wrappers.
 - `src/contexts/`: React context providers.
 - `src/i18n/`: translation JSON files.
@@ -41,7 +42,7 @@ Core vocabulary:
 - `crates/quill-node/`: N-API native addon bridging `quill-core` into Electron main (`index.node`).
 - `crates/quill-mcp/`: Standalone stdio MCP binary (`quill-mcp`).
 - `build/`: App icons and macOS entitlements (`entitlements.mac.plist`, `entitlements.mac.inherit.plist`).
-- `public/foliate-js/`: vendored reader engine submodule.
+- `public/foliate-js/`: vendored EPUB/non-PDF reader engine submodule.
 - Design sources live in `quill/desktop/` of the private `YeelinksCo/yeelinks_design` repo, outside this code repo (see Engineering Conventions).
 - `docs/README.md`: the docs layout and the [archive policy](docs/README.md#archive-policy).
 - `docs/arch/`: architecture references.

@@ -70,7 +70,7 @@ Separate process (standalone binary in Contents/Resources/quill-mcp):
 | Frontend | **React 19 + TypeScript** | Fast SPA bundled cleanly inside Electron's renderer (`quill-app://`). |
 | Styling | **Tailwind CSS 4** | Utility-first; theme tokens via CSS variables. |
 | EPUB rendering | **Foliate.js** (git submodule) | Best open-source EPUB renderer. Handles CFI positions, pagination, search, annotations. |
-| PDF rendering | **PDF.js** + **`pdfium-render`** | PDF.js renders reader pages in the iframe; PDFium renders cover thumbnails in `quill-core`. |
+| PDF rendering | **`pdfjs-dist`** + **`pdfium-render`** | Direct `pdfjs-dist` (`src/reader/pdf/`) renders reader pages in the document DOM over `quill-file://` byte ranges; PDFium extracts metadata and renders cover thumbnails in `quill-core`. |
 | Persistence | **SQLite via `rusqlite`** (WAL mode, dual connections) | All app state — library, highlights, chats, vocab, settings. WAL gives concurrent readers + one writer without blocking. |
 | Secrets | **Separate SQLite** (`secrets.db`) | API keys, kept local and never exposed through bulk settings queries without endpoint-binding checks. |
 | File watching | **`notify` crate** | Watches the local `.mcp-notify` sentinel for external MCP write-back. |
@@ -284,10 +284,10 @@ No global state library. Each domain has a custom hook backed by `src/platform/`
 
 ### 9.3 Reader integration
 
-The Reader page embeds Foliate.js (EPUB) or PDF.js (PDF) in an iframe. Communication between React and the renderer uses `postMessage`:
+`src/pages/Reader.tsx` keeps one unified Reader shell (toolbar, TOC, Highlights/Bookmarks, Vocab, Ask Quill, Look Up/Explain, Translate, bottom pills, and themes) backed by a thin `ReaderViewerHandle` adapter (`src/reader/types.ts`):
 
-- **React → renderer:** navigate to CFI, apply theme, set font/size/margins.
-- **Renderer → React:** text selection (triggers lookup/translation popovers), page turn (triggers progress save), chapter change (updates TOC highlight).
+- **EPUB and other non-PDF formats:** rendered by `<foliate-view>` (`public/foliate-js`) using EPUB CFIs.
+- **PDF:** rendered directly in the document DOM by `src/reader/pdf/PdfViewer.tsx` (`pdfjs-dist` 6.5.438, range-streamed over `quill-file://` `206` requests, lazy page-size probing, bounded `8,388,608`-pixel canvases, `RenderTask` cancellation, scroll virtualization teardown, native cross-page selection, and versioned `pdf:v1:` PDF user-space `QuadPoints` locators stored in the existing `current_cfi` / `cfi_range` / `cfi` columns with legacy `epubcfi` fallback).
 
 Reader windows are independent Electron windows. Closing the main window hides it on macOS (standard Mac convention); reader windows close normally. The main window reappears on dock icon click (recreating it if previously closed).
 
@@ -350,6 +350,7 @@ When `!app.isPackaged` (`make dev`), `bootQuillCore` passes `isDev = true` to `q
 | `i18next` + `react-i18next` | Internationalization (en, zh) |
 | `lucide-react` | Icon library |
 | `react-markdown` / `remark-gfm` | Markdown rendering in AI chat responses |
+| `pdfjs-dist` 6.5 | Direct PDF rendering (`TextLayer`, `AnnotationLayer`, worker, CMaps/standard fonts/WASM) |
 | `vite` 7 / `vitest` 4 | Build tool, dev server, unit tests |
 | `typescript` 5.8 | Type safety (`src/` + `electron/`) |
 
