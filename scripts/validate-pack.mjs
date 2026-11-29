@@ -17,6 +17,51 @@ function parseArgs(argv) {
   return parsed;
 }
 
+function readAsarFileList(asarPath) {
+  const buf = fs.readFileSync(asarPath);
+  const headerSize = buf.readUInt32LE(12);
+  const header = JSON.parse(buf.subarray(16, 16 + headerSize).toString("utf8"));
+  const paths = [];
+  function walk(node, prefix) {
+    for (const [name, entry] of Object.entries(node.files || {})) {
+      const next = prefix ? `${prefix}/${name}` : name;
+      if (entry.files) {
+        walk(entry, next);
+      } else {
+        paths.push(next);
+      }
+    }
+  }
+  walk(header, "");
+  return paths;
+}
+
+function assertPdfjsPackLayout(resourcesDir) {
+  const unpackedDir = path.join(resourcesDir, "app.asar.unpacked");
+  if (fs.existsSync(unpackedDir)) {
+    throw new Error(`Unexpected app.asar.unpacked directory found at ${unpackedDir}`);
+  }
+
+  const files = readAsarFileList(path.join(resourcesDir, "app.asar"));
+  const requiredPrefixes = [
+    "out/renderer/pdfjs-assets/cmaps/",
+    "out/renderer/pdfjs-assets/standard_fonts/",
+    "out/renderer/pdfjs-assets/wasm/",
+    "out/renderer/pdfjs-assets/iccs/",
+  ];
+  for (const prefix of requiredPrefixes) {
+    if (!files.some((file) => file.startsWith(prefix))) {
+      throw new Error(`app.asar missing bundled PDF.js assets under ${prefix}`);
+    }
+  }
+  if (!files.some((file) => /^out\/renderer\/assets\/pdf\.worker\.min.*\.mjs$/.test(file))) {
+    throw new Error("app.asar missing bundled PDF.js worker module under out/renderer/assets/");
+  }
+  if (files.some((file) => file.startsWith("out/renderer/foliate-js/vendor/pdfjs/"))) {
+    throw new Error("app.asar unexpectedly contains legacy foliate-js/vendor/pdfjs/ assets");
+  }
+}
+
 const args = parseArgs(process.argv.slice(2));
 const platform = args.platform ?? process.platform;
 const arch = args.arch ?? (process.arch === "arm64" ? "arm64" : "x64");
@@ -63,6 +108,7 @@ if (platform === "darwin") {
   assertBinaryArch(path.join(resourcesDir, "quill-mcp"), arch);
   assertBinaryArch(path.join(resourcesDir, "libpdfium.dylib"), arch);
   assertBinaryArch(path.join(resourcesDir, "quill-node", "index.node"), arch);
+  assertPdfjsPackLayout(resourcesDir);
 
   const infoPlist = fs.readFileSync(path.join(contentsDir, "Info.plist"), "utf8");
   for (const expected of ["com.wycstudios.quill", "epub", "pdf"]) {
@@ -124,6 +170,7 @@ if (platform === "darwin") {
   assertBinaryArch(path.join(resourcesDir, "quill-mcp.exe"), "x64");
   assertBinaryArch(path.join(resourcesDir, "pdfium.dll"), "x64");
   assertBinaryArch(path.join(resourcesDir, "quill-node", "index.node"), "x64");
+  assertPdfjsPackLayout(resourcesDir);
 
   console.log(`Validated Windows (${arch}) unpacked bundle at ${winOutDir}`);
 }

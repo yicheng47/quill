@@ -1,4 +1,4 @@
-import { extractPdfPageIndex } from "./highlightSort";
+import { getPdfLocatorPage, parsePdfLocator } from "../lib/pdfLocator";
 
 export interface SavedItemPageSection {
   createDocument?: () => Promise<Document | null | undefined>;
@@ -45,25 +45,39 @@ export function getPageInfoFromRelocate(
   return { current: source.current + 1, total: source.total };
 }
 
-const VALID_PDF_CFI = /^epubcfi\(\/6\/(\d+)(?:\[[^\]]*\])?(?:!\/.+)?\)$/;
-const VALID_LEGACY_PDF_PAGE = /^(?:page:)?\d+$/i;
-
 export function resolvePdfPageFromCfi(cfi: string, sectionCount: number): number | null {
   if (!cfi || !Number.isInteger(sectionCount) || sectionCount <= 0) return null;
 
-  const cfiMatch = cfi.match(VALID_PDF_CFI);
-  if (cfiMatch) {
-    const step = Number.parseInt(cfiMatch[1], 10);
-    if (!Number.isSafeInteger(step) || step < 2 || step % 2 !== 0) return null;
-  } else if (!VALID_LEGACY_PDF_PAGE.test(cfi)) {
-    return null;
-  }
+  const parsed = parsePdfLocator(cfi);
+  if (!parsed) return null;
 
-  const idx = extractPdfPageIndex(cfi);
-  if (idx === null || !Number.isSafeInteger(idx) || idx < 0 || idx >= sectionCount) {
+  const page = getPdfLocatorPage(parsed);
+  if (!Number.isSafeInteger(page) || page < 1 || page > sectionCount) {
     return null;
   }
-  return idx + 1;
+  return page;
+}
+
+export function createPdfSavedItemPageResolver(pageCount: number): ResolveSavedItemPages {
+  const cache = new Map<string, number>();
+  return async (cfis: Iterable<string>): Promise<Map<string, number>> => {
+    const result = new Map<string, number>();
+    if (!Number.isInteger(pageCount) || pageCount <= 0) return result;
+    for (const cfi of cfis) {
+      if (!cfi) continue;
+      const cached = cache.get(cfi);
+      if (cached !== undefined) {
+        result.set(cfi, cached);
+        continue;
+      }
+      const page = resolvePdfPageFromCfi(cfi, pageCount);
+      if (page !== null) {
+        cache.set(cfi, page);
+        result.set(cfi, page);
+      }
+    }
+    return result;
+  };
 }
 
 export function resolveQuotedPage(options: {

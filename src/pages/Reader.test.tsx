@@ -4,11 +4,14 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { act } from "react";
+import { act, forwardRef, useEffect, useImperativeHandle } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { createPdfSavedItemPageResolver } from "../utils/savedItemPages";
+import type { PdfViewerProps } from "../reader/pdf/PdfViewer";
+import type { ReaderViewerHandle } from "../reader/types";
 
 const testState = vi.hoisted(() => ({
   initialReaderTheme: "original",
@@ -32,6 +35,21 @@ const testState = vi.hoisted(() => ({
   lastBookmarksResolvePages: undefined as ((cfis: Iterable<string>) => Promise<Map<string, number>>) | undefined,
   lastBookmarksOnAsk: undefined as ((text: string, cfi?: string, page?: number | null) => void) | undefined,
   lastVocabResolvePages: undefined as ((cfis: Iterable<string>) => Promise<Map<string, number>>) | undefined,
+  pdfViewerMountCount: 0,
+  pdfViewerProps: null as PdfViewerProps | null,
+  pdfViewerHandle: null as (ReaderViewerHandle & {
+    goTo: ReturnType<typeof vi.fn>;
+    prev: ReturnType<typeof vi.fn>;
+    next: ReturnType<typeof vi.fn>;
+    addAnnotation: ReturnType<typeof vi.fn>;
+    deleteAnnotation: ReturnType<typeof vi.fn>;
+    deselect: ReturnType<typeof vi.fn>;
+    setZoom: ReturnType<typeof vi.fn>;
+    close: ReturnType<typeof vi.fn>;
+    setPageCount: (n: number) => void;
+    setCanGoBack: (v: boolean) => void;
+  }) | null,
+  pdfAutoReadyPages: 100,
 }));
 
 vi.mock("../platform", () => ({
@@ -115,6 +133,68 @@ vi.mock("../components/BookmarksPanel", () => ({
     testState.lastBookmarksOnAsk = props.onAsk;
     return <div data-testid="bookmarks-panel-stub">Bookmarks Panel</div>;
   },
+}));
+
+vi.mock("../reader/pdf/PdfViewer", () => ({
+  default: forwardRef<ReaderViewerHandle, PdfViewerProps>(function MockPdfViewer(props, ref) {
+    testState.pdfViewerProps = props;
+    let pageCount = testState.pdfAutoReadyPages;
+    let canGoBack = false;
+
+    const handle = {
+      goTo: vi.fn(async () => {}),
+      prev: vi.fn(async () => {}),
+      next: vi.fn(async () => {}),
+      history: {
+        get canGoBack() {
+          return canGoBack;
+        },
+        canGoForward: false,
+        back: vi.fn(),
+        forward: vi.fn(),
+      },
+      addAnnotation: vi.fn(async () => {}),
+      deleteAnnotation: vi.fn(async () => {}),
+      redrawAnnotations: vi.fn(),
+      deselect: vi.fn(),
+      setResizeDragging: vi.fn(),
+      setZoom: vi.fn(),
+      relayout: vi.fn(),
+      getPageCount: () => pageCount,
+      close: vi.fn(),
+      setPageCount: (n: number) => {
+        pageCount = n;
+      },
+      setCanGoBack: (v: boolean) => {
+        canGoBack = v;
+      },
+    };
+
+    useImperativeHandle(ref, () => handle);
+
+    useEffect(() => {
+      testState.pdfViewerMountCount += 1;
+      testState.pdfViewerHandle = handle;
+      if (testState.pdfAutoReadyPages > 0) {
+        const count = testState.pdfAutoReadyPages;
+        props.onReady({
+          chapters: [],
+          pageCount: count,
+          resolveSavedItemPages: createPdfSavedItemPageResolver(count),
+        });
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [props.fileUrl]);
+
+    return (
+      <div
+        data-testid="pdf-viewer"
+        data-reading-mode={props.readingMode}
+        data-page-columns={String(props.pageColumns)}
+        data-zoom={String(props.zoom)}
+      />
+    );
+  }),
 }));
 
 import Reader, { getPdfOverlays, getReaderScrollbarVars } from "./Reader";
@@ -304,6 +384,10 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     testState.lastBookmarksResolvePages = undefined;
     testState.lastBookmarksOnAsk = undefined;
     testState.lastVocabResolvePages = undefined;
+    testState.pdfViewerMountCount = 0;
+    testState.pdfViewerProps = null;
+    testState.pdfViewerHandle = null;
+    testState.pdfAutoReadyPages = 100;
 
     vi.stubGlobal(
       "fetch",
@@ -906,7 +990,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     }
   });
 
-  it("uses detail.section for PDF pageInfo (index 50 of 100 -> 51 of 100), jump-back, and wires one resolver to both islands", async () => {
+  it("mounts direct PdfViewer (not foliate-view) for PDFs, displays real page/spread labels and jump-back, and wires one resolver to both islands", async () => {
     testState.getBook.mockResolvedValue({
       id: "pdf-1",
       title: "US Budget Appendix",
@@ -927,39 +1011,34 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     await renderReader("/reader/pdf-1");
     await flushAsync();
 
-    const viewEl = container.querySelector("foliate-view") as MockFoliateView | null;
-    expect(viewEl).not.toBeNull();
-    viewEl!.book.sections = Array.from({ length: 100 }, () => ({}));
+    expect(container.querySelector("foliate-view")).toBeNull();
+    expect(container.querySelector('[data-testid="pdf-viewer"]')).not.toBeNull();
+    expect(testState.pdfViewerProps).not.toBeNull();
 
-    // Simulate foliate-js relocate on page 51 (index 50) of a 100-page PDF where
-    // SectionProgress's 1500-byte location math would mistakenly report 34 of 67.
+    // Relocate to page 51 of 100 with pdf:v1:p51
     await act(async () => {
-      viewEl!.dispatchEvent(
-        new CustomEvent("relocate", {
-          detail: {
-            fraction: 0.5,
-            section: { current: 50, total: 100 },
-            location: { current: 33, total: 67 },
-            cfi: "epubcfi(/6/102)",
-          },
-        }),
-      );
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p51",
+        fraction: 0.5,
+        pageInfo: { current: 51, total: 100 },
+        spreadRange: { start: 51, end: 51 },
+      });
     });
     await flushAsync();
 
     expect(container.textContent).toContain("Page 51 of 100");
     expect(container.textContent).not.toContain("Page 34 of 67");
 
-    // Triggering a jump records real PDF page 51 on the Back button
+    // Triggering an internal link jump records real PDF page 51 on the Back button
     await act(async () => {
-      viewEl!.dispatchEvent(new CustomEvent("link"));
-      viewEl!.history.canGoBack = true;
-      viewEl!.history.dispatchEvent(new Event("index-change"));
+      testState.pdfViewerProps!.onLinkJump();
+      testState.pdfViewerHandle!.setCanGoBack(true);
+      testState.pdfViewerProps!.onHistoryChange({ canGoBack: true, canGoForward: false });
     });
     expect(container.textContent).toContain("Back to p. 51");
     expect(container.textContent).not.toContain("Back to p. 34");
 
-    // Both islands receive the same per-book resolvePages function
+    // Both islands receive the same per-book resolvePages function supporting pdf:v1 and legacy epubcfi
     const bookmarksBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Highlights & Bookmarks"]')!;
     await act(async () => {
       bookmarksBtn.click();
@@ -974,8 +1053,12 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     const vocabResolver = testState.lastVocabResolvePages;
     expect(vocabResolver).toBe(bmResolver);
 
-    const resolved = await bmResolver!(["epubcfi(/6/102!/4/2/1:0)"]);
+    const resolved = await bmResolver!([
+      "epubcfi(/6/102!/4/2/1:0)",
+      "pdf:v1:p51-52;r=51:72,100,500,114;52:72,700,300,714",
+    ]);
     expect(resolved.get("epubcfi(/6/102!/4/2/1:0)")).toBe(51);
+    expect(resolved.get("pdf:v1:p51-52;r=51:72,100,500,114;52:72,700,300,714")).toBe(51);
 
     // Two-page scrolling spread uses real PDF page numbers (Pages 51–52 of 100)
     await act(async () => {
@@ -990,18 +1073,13 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     await renderReader("/reader/pdf-1");
     await flushAsync();
 
-    const spreadView = container.querySelector("foliate-view") as MockFoliateView | null;
     await act(async () => {
-      spreadView!.dispatchEvent(
-        new CustomEvent("relocate", {
-          detail: {
-            fraction: 0.5,
-            section: { current: 50, total: 100 },
-            location: { current: 33, total: 67 },
-            cfi: "epubcfi(/6/102)",
-          },
-        }),
-      );
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p51",
+        fraction: 0.5,
+        pageInfo: { current: 51, total: 100 },
+        spreadRange: { start: 51, end: 52 },
+      });
     });
     await flushAsync();
     expect(container.textContent).toContain("Pages 51–52 of 100");
@@ -1020,19 +1098,13 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     await renderReader("/reader/pdf-1");
     await flushAsync();
 
-    const paginatedView = container.querySelector("foliate-view") as MockFoliateView | null;
-    paginatedView!.renderer!.getContents = () => [{ index: 49 }, { index: 50 }];
     await act(async () => {
-      paginatedView!.dispatchEvent(
-        new CustomEvent("relocate", {
-          detail: {
-            fraction: 0.5,
-            section: { current: 50, total: 100 },
-            location: { current: 33, total: 67 },
-            cfi: "epubcfi(/6/102)",
-          },
-        }),
-      );
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p50",
+        fraction: 0.49,
+        pageInfo: { current: 50, total: 100 },
+        spreadRange: { start: 50, end: 51 },
+      });
     });
     await flushAsync();
     expect(container.textContent).toContain("Pages 50–51 of 100");
@@ -1060,51 +1132,34 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     await renderReader("/reader/pdf-spread");
     await flushAsync();
 
-    const viewEl = container.querySelector("foliate-view") as MockFoliateView | null;
-    expect(viewEl).not.toBeNull();
-    viewEl!.book.sections = Array.from({ length: 100 }, () => ({}));
-    viewEl!.renderer!.getContents = () => [{ index: 49 }, { index: 50 }];
+    expect(container.querySelector("foliate-view")).toBeNull();
+    expect(testState.pdfViewerProps).not.toBeNull();
 
-    // Active section is index 49 (page 50) in a 50–51 spread
+    // Active page is 50 in a 50–51 spread
     await act(async () => {
-      viewEl!.dispatchEvent(
-        new CustomEvent("relocate", {
-          detail: {
-            fraction: 0.49,
-            section: { current: 49, total: 100 },
-            location: { current: 32, total: 67 },
-            cfi: "epubcfi(/6/100)",
-          },
-        }),
-      );
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p50",
+        fraction: 0.49,
+        pageInfo: { current: 50, total: 100 },
+        spreadRange: { start: 50, end: 51 },
+      });
     });
     await flushAsync();
     expect(container.textContent).toContain("Pages 50–51 of 100");
 
-    // Mount page 51 (index 50) document and select text on page 51 while page 50 is active
-    const page51Doc = document.implementation.createHTMLDocument("Page 51");
-    page51Doc.body.innerHTML = "<p>Budget authority for page fifty-one.</p>";
-    const pText = page51Doc.querySelector("p")!.firstChild as Text;
-    const selRange = page51Doc.createRange();
-    selRange.setStart(pText, 0);
-    selRange.setEnd(pText, 16);
-    Object.defineProperty(page51Doc, "getSelection", {
-      configurable: true,
-      value: () => ({
-        rangeCount: 1,
-        toString: () => "Budget authority",
-        getRangeAt: () => selRange,
-      }),
-    });
-
-    await act(async () => {
-      viewEl!.dispatchEvent(new CustomEvent("load", { detail: { doc: page51Doc, index: 50 } }));
-    });
+    const page51Cfi = "pdf:v1:p51;r=51:72,700,240,714";
 
     // 1. Context menu -> Quote in Chat on page 51 reports page 51 (not active page 50)
     await act(async () => {
-      page51Doc.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-      page51Doc.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+      testState.pdfViewerProps!.onSelectionContextMenu({
+        x: 40,
+        y: 40,
+        text: "Budget authority",
+        sentence: "Budget authority for page fifty-one.",
+        sentenceOffset: 0,
+        cfiRange: page51Cfi,
+        sectionIndex: 50,
+      });
     });
     const quoteBtn = Array.from(container.querySelectorAll("button")).find((el) =>
       el.textContent?.includes("Quote in Chat"),
@@ -1115,7 +1170,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
     const aiStub = container.querySelector('[data-testid="ai-panel-stub"]')!;
     expect(aiStub.getAttribute("data-quote")).toBe("Budget authority");
-    expect(aiStub.getAttribute("data-quote-cfi")).toBe("epubcfi(/6/102!/4/2/1:0)");
+    expect(aiStub.getAttribute("data-quote-cfi")).toBe(page51Cfi);
     expect(aiStub.getAttribute("data-quote-page")).toBe("51");
 
     // 2. Context menu -> Look Up / Explain -> Quote in Chat on page 51 also reports page 51
@@ -1144,7 +1199,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
           {
             id: "hl-51",
             book_id: "pdf-spread",
-            cfi_range: "epubcfi(/6/102!/4/2/1:0)",
+            cfi_range: page51Cfi,
             color: "yellow",
             note: null,
             text_content: "Saved highlight on page 51",
@@ -1157,7 +1212,15 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
 
     await act(async () => {
-      page51Doc.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+      testState.pdfViewerProps!.onSelectionContextMenu({
+        x: 40,
+        y: 40,
+        text: "Budget authority",
+        sentence: "Budget authority for page fifty-one.",
+        sentenceOffset: 0,
+        cfiRange: page51Cfi,
+        sectionIndex: 50,
+      });
     });
     const inspectBtn = Array.from(container.querySelectorAll("button")).find((el) =>
       el.textContent?.includes("Look Up") || el.textContent?.includes("Explain"),
@@ -1168,7 +1231,6 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
     await flushAsync();
 
-    // Switch gray-zone 2-word selection to Explain mode and quote from passage footer
     const switchToExplainBtn = Array.from(container.querySelectorAll("button")).find((el) =>
       el.textContent?.includes("Explain passage"),
     );
@@ -1196,19 +1258,12 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     expect(aiStub.getAttribute("data-quote-page")).toBe("51");
 
     // 3. HighlightToolbar -> Ask on a saved highlight on page 51 (even without sectionIndex) reports page 51
-    const mockRange = {
-      getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 14 }),
-      startContainer: { ownerDocument: { defaultView: { frameElement: null } } },
-    };
     await act(async () => {
-      viewEl!.dispatchEvent(
-        new CustomEvent("show-annotation", {
-          detail: {
-            value: "epubcfi(/6/102!/4/2/1:0)",
-            range: mockRange,
-          },
-        }),
-      );
+      testState.pdfViewerProps!.onShowAnnotation({
+        value: page51Cfi,
+        x: 60,
+        y: 20,
+      });
     });
     await flushAsync();
 
@@ -1229,7 +1284,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
     expect(typeof testState.lastBookmarksOnAsk).toBe("function");
     await act(async () => {
-      testState.lastBookmarksOnAsk!("Earlier passage", "epubcfi(/6/24!/4/2/1:0)", 12);
+      testState.lastBookmarksOnAsk!("Earlier passage", "pdf:v1:p12;r=12:72,500,300,514", 12);
     });
     expect(aiStub.getAttribute("data-quote")).toBe("Earlier passage");
     expect(aiStub.getAttribute("data-quote-page")).toBe("12");
@@ -1427,8 +1482,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     }
   });
 
-  it("ignores late rejection and closes late-resolved obsolete PDF loads without disturbing the replacement view", async () => {
-    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("keeps direct PdfViewer mounted across reading-mode updates, routes zoom/keyboard actions, and handles PDF open errors safely", async () => {
     const pdfBook = {
       id: "pdf-race",
       title: "Race PDF",
@@ -1442,129 +1496,108 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       available: true,
     };
 
-    try {
-      // Case 1: obsolete load A is still inside fetch() when reading mode switches to scrolling
-      // and load B mounts; A's late fetch rejection must not close or remove B.
-      let resolveSettings1!: (v: Record<string, string>) => void;
-      testState.getBook.mockResolvedValue(pdfBook);
-      testState.getAllSettings.mockReturnValueOnce(
-        new Promise((resolve) => {
-          resolveSettings1 = resolve;
-        }),
-      );
+    let resolveSettings!: (v: Record<string, string>) => void;
+    testState.getBook.mockResolvedValue(pdfBook);
+    testState.getAllSettings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
 
-      let rejectFetchA!: (err: Error) => void;
-      let fetchCalls = 0;
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(() => {
-          fetchCalls += 1;
-          if (fetchCalls === 1) {
-            return new Promise((_resolve, reject) => {
-              rejectFetchA = reject;
-            });
-          }
-          return Promise.resolve({ ok: true, status: 200, blob: async () => new Blob(["pdf"]) });
-        }),
-      );
+    await renderReader("/reader/pdf-race");
+    await flushAsync();
 
-      await renderReader("/reader/pdf-race");
-      await flushAsync();
-      expect(fetchCalls).toBe(1);
-      expect(container.querySelector("foliate-view")).toBeNull();
+    expect(container.querySelector("foliate-view")).toBeNull();
+    expect(testState.pdfViewerMountCount).toBe(1);
+    expect(container.querySelector('[data-testid="pdf-viewer"]')?.getAttribute("data-reading-mode")).toBe("scrolling");
 
-      // Switch reading mode from default scrolling -> paginated so load B mounts and becomes ready
-      await act(async () => {
-        resolveSettings1({ reading_mode: "paginated" });
+    // Settings resolve with paginated mode — PdfViewer updates props in place without remounting
+    await act(async () => {
+      resolveSettings({ reading_mode: "paginated" });
+    });
+    await flushAsync();
+
+    expect(testState.pdfViewerMountCount).toBe(1);
+    expect(container.querySelector('[data-testid="pdf-viewer"]')?.getAttribute("data-reading-mode")).toBe("paginated");
+
+    // Keyboard navigation and zoom controls route directly to PdfViewer handle
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "=", code: "Equal", metaKey: true, bubbles: true }));
+    });
+    expect(testState.pdfViewerHandle!.next).toHaveBeenCalledTimes(1);
+    expect(testState.pdfViewerHandle!.setZoom).toHaveBeenCalledWith(110);
+
+    // Triggering a PDF error unmounts PdfViewer, shows the error overlay, and keeps keys/clicks safe
+    await act(async () => {
+      testState.pdfViewerProps!.onError(new Error("corrupt pdf"));
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="pdf-viewer"]')).toBeNull();
+    expect(container.textContent).toContain("Couldn't open this book");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      container.querySelector("main")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  });
+
+  it("clears the PDF header chapter label when relocating to a pre-outline cover page (chapterIndex=-1)", async () => {
+    testState.getBook.mockResolvedValue({
+      id: "pdf-outline",
+      title: "Budget Appendix",
+      author: "OMB",
+      format: "pdf",
+      file_path: "/tmp/budget.pdf",
+      pages: 100,
+      progress: 0,
+      status: "reading",
+      current_cfi: null,
+      available: true,
+    });
+    testState.getAllSettings.mockResolvedValue({ reading_mode: "scrolling", page_columns: "1" });
+
+    await renderReader("/reader/pdf-outline");
+    await flushAsync();
+
+    await act(async () => {
+      testState.pdfViewerProps!.onReady({
+        chapters: [
+          { title: "Legislative Branch", href: "pdf:dest:1", targetHref: "pdf:dest:1", depth: 0 },
+          { title: "Judicial Branch", href: "pdf:dest:2", targetHref: "pdf:dest:2", depth: 0 },
+        ],
+        pageCount: 100,
+        resolveSavedItemPages: async () => new Map(),
       });
-      await flushAsync();
-
-      const replacementB1 = container.querySelector("foliate-view") as MockFoliateView | null;
-      expect(replacementB1).not.toBeNull();
-      expect(replacementB1!.renderer).toBeDefined();
-
-      // Obsolete load A now rejects its fetch
-      await act(async () => {
-        rejectFetchA(new Error("stale fetch failed"));
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p53",
+        fraction: 0.52,
+        pageInfo: { current: 53, total: 100 },
+        spreadRange: { start: 53, end: 53 },
+        chapterIndex: 1,
+        timeLeftMinutes: null,
       });
-      await flushAsync();
+    });
 
-      expect(container.querySelector("foliate-view")).toBe(replacementB1);
-      expect(replacementB1!.close).not.toHaveBeenCalled();
-      expect(container.textContent).not.toContain("Couldn't open this book");
-      await act(async () => {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-        container.querySelector("main")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const header = container.querySelector("header")!;
+    expect(header.textContent).toContain("Judicial Branch");
+    expect(header.textContent).toContain("Page 53 of 100");
+
+    // Returning to cover page emits chapterIndex: -1 and clears the stale chapter label
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p1",
+        fraction: 0,
+        pageInfo: { current: 1, total: 100 },
+        spreadRange: { start: 1, end: 1 },
+        chapterIndex: -1,
+        timeLeftMinutes: null,
       });
-      expect(replacementB1!.next).toHaveBeenCalledTimes(1);
-      expect(replacementB1!.deselect).toHaveBeenCalledTimes(1);
+    });
 
-      // Case 2: obsolete load A is inside view.open() when load B replaces it; when A's open()
-      // resolves late (allocating renderer/worker after cleanup), A is closed again while B stays usable.
-      await act(async () => {
-        root.unmount();
-      });
-      localStorage.clear();
-      root = createRoot(container);
-
-      let resolveSettings2!: (v: Record<string, string>) => void;
-      testState.getAllSettings.mockReturnValueOnce(
-        new Promise((resolve) => {
-          resolveSettings2 = resolve;
-        }),
-      );
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob(["pdf"]) })),
-      );
-      let resolveOpenA!: () => void;
-      testState.viewOpen.mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            resolveOpenA = resolve;
-          }),
-      );
-
-      await renderReader("/reader/pdf-race");
-      await flushAsync();
-
-      const obsoleteViewA = container.querySelector("foliate-view") as MockFoliateView | null;
-      expect(obsoleteViewA).not.toBeNull();
-      expect(obsoleteViewA!.renderer).toBeUndefined();
-
-      // Switch mode so A is cleaned up and B mounts and opens
-      await act(async () => {
-        resolveSettings2({ reading_mode: "paginated" });
-      });
-      await flushAsync();
-
-      const replacementB2 = container.querySelector("foliate-view") as MockFoliateView | null;
-      expect(replacementB2).not.toBeNull();
-      expect(replacementB2).not.toBe(obsoleteViewA);
-      expect(obsoleteViewA!.close).toHaveBeenCalledTimes(1);
-      expect(replacementB2!.renderer).toBeDefined();
-
-      // Late resolution of obsoleteViewA.open() populates renderer and must immediately close it
-      await act(async () => {
-        resolveOpenA();
-      });
-      await flushAsync();
-
-      expect(obsoleteViewA!.close).toHaveBeenCalledTimes(2);
-      expect(obsoleteViewA!.renderer).toBeUndefined();
-      expect(container.querySelector("foliate-view")).toBe(replacementB2);
-      expect(replacementB2!.close).not.toHaveBeenCalled();
-      expect(replacementB2!.renderer).toBeDefined();
-      expect(container.textContent).not.toContain("Couldn't open this book");
-      await act(async () => {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-        container.querySelector("main")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      expect(replacementB2!.next).toHaveBeenCalledTimes(1);
-      expect(replacementB2!.deselect).toHaveBeenCalledTimes(1);
-    } finally {
-      consoleErrorSpy.mockRestore();
-    }
+    expect(header.textContent).not.toContain("Judicial Branch");
+    expect(header.textContent).toContain("Page 1 of 100");
   });
 });
 
