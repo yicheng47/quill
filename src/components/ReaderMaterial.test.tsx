@@ -90,6 +90,7 @@ const DEFAULT_SETTINGS: ReaderSettingsState = {
   charSpacing: 0,
   wordSpacing: 0,
   margins: 64,
+  pdfAdaptPageColors: true,
 };
 
 describe("Reader page-theme materials", () => {

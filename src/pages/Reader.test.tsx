@@ -43,6 +43,7 @@ const testState = vi.hoisted(() => ({
     next: ReturnType<typeof vi.fn>;
     addAnnotation: ReturnType<typeof vi.fn>;
     deleteAnnotation: ReturnType<typeof vi.fn>;
+    redrawAnnotations: ReturnType<typeof vi.fn>;
     deselect: ReturnType<typeof vi.fn>;
     setZoom: ReturnType<typeof vi.fn>;
     close: ReturnType<typeof vi.fn>;
@@ -197,9 +198,10 @@ vi.mock("../reader/pdf/PdfViewer", () => ({
   }),
 }));
 
-import Reader, { getPdfOverlays, getReaderScrollbarVars } from "./Reader";
+import Reader, { getReaderScrollbarVars } from "./Reader";
 import { getPageInfoFromRelocate } from "../utils/savedItemPages";
 import { getThemeStyles } from "../components/ReaderSettings";
+import { resolvePdfThemeAppearance } from "../reader/pdf/pdfTheme";
 
 class MockFoliateView extends HTMLElement {
   book = { toc: [], sections: [] as Array<Record<string, unknown>> };
@@ -1599,6 +1601,290 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     expect(header.textContent).not.toContain("Judicial Branch");
     expect(header.textContent).toContain("Page 1 of 100");
   });
+
+  it("renders PDF without viewport-wide z-10 overlays, inherits global pdf_adapt_page_colors, persists per-book override, and triggers redrawAnnotations", async () => {
+    testState.getBook.mockResolvedValue({
+      id: "pdf-theme-1",
+      title: "Visual Field Guide",
+      author: "Naturalist",
+      format: "pdf",
+      file_path: "/tmp/field-guide.pdf",
+      pages: 12,
+      progress: 0,
+      status: "reading",
+      current_cfi: null,
+      available: true,
+    });
+    testState.getAllSettings.mockResolvedValue({
+      reader_theme: "dark",
+      pdf_adapt_page_colors: "false",
+    });
+
+    await renderReader("/reader/pdf-theme-1");
+    await flushAsync();
+
+    // No legacy z-10 blend overlays over the PDF stage
+    const main = container.querySelector("main")!;
+    expect(main.querySelectorAll(".z-10.pointer-events-none")).toHaveLength(0);
+    expect(main.style.backgroundColor).toBe("rgb(15, 14, 13)"); // #0F0E0D dark gutter
+
+    // Inherited global pdf_adapt_page_colors="false" without recording a per-book override
+    expect(testState.pdfViewerProps?.theme).toBe("dark");
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+    const storedBeforeOverride = JSON.parse(
+      localStorage.getItem("reader-settings-pdf-theme-1") ?? "{}",
+    ) as Record<string, unknown>;
+    expect(storedBeforeOverride).not.toHaveProperty("pdfAdaptPageColors");
+
+    // Live global settings-changed updates a book with no per-book override
+    testState.getAllSettings.mockResolvedValue({
+      reader_theme: "dark",
+      pdf_adapt_page_colors: "true",
+    });
+    await act(async () => {
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+    });
+    await flushAsync();
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(true);
+
+    // Open Aa popover and toggle Adapt page colors OFF -> persists per-book override & redraws annotations
+    testState.pdfViewerHandle!.redrawAnnotations.mockClear();
+    const aaBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Typography"]')!;
+    await act(async () => {
+      aaBtn.click();
+    });
+    const adaptSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Adapt page colors"]',
+    )!;
+    expect(adaptSwitch).not.toBeNull();
+    expect(adaptSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      adaptSwitch.click();
+    });
+    await flushAsync();
+
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+    expect(testState.pdfViewerHandle!.redrawAnnotations).toHaveBeenCalled();
+    const storedAfterOverride = JSON.parse(
+      localStorage.getItem("reader-settings-pdf-theme-1") ?? "{}",
+    ) as Record<string, unknown>;
+    expect(storedAfterOverride.pdfAdaptPageColors).toBe(false);
+
+    // Subsequent global settings-changed does NOT clobber the explicit per-book override
+    testState.getAllSettings.mockResolvedValue({
+      reader_theme: "dark",
+      pdf_adapt_page_colors: "true",
+    });
+    await act(async () => {
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+    });
+    await flushAsync();
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+
+    // Switching theme to Sepia updates gutter color and triggers redrawAnnotations
+    testState.pdfViewerHandle!.redrawAnnotations.mockClear();
+    const sepiaBtn = Array.from(container.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Sepia"),
+    )!;
+    await act(async () => {
+      sepiaBtn.click();
+    });
+    await flushAsync();
+    expect(testState.pdfViewerProps?.theme).toBe("paper");
+    expect(main.style.backgroundColor).toBe("rgb(234, 224, 204)"); // #EAE0CC sepia gutter
+    expect(testState.pdfViewerHandle!.redrawAnnotations).toHaveBeenCalled();
+  });
+
+  it("captures settings-changed during deferred getBook load and drops out-of-order refreshes while preserving explicit book overrides", async () => {
+    let resolveBook!: (b: Record<string, unknown>) => void;
+    testState.getBook.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBook = resolve;
+        }),
+    );
+
+    let resolveRefreshA!: (s: Record<string, string>) => void;
+    let resolveRefreshB!: (s: Record<string, string>) => void;
+    let settingsCall = 0;
+    testState.getAllSettings.mockImplementation(() => {
+      settingsCall += 1;
+      if (settingsCall === 1) {
+        return Promise.resolve({ reader_theme: "dark", pdf_adapt_page_colors: "true" });
+      }
+      if (settingsCall === 2) {
+        return new Promise<Record<string, string>>((resolve) => {
+          resolveRefreshA = resolve;
+        });
+      }
+      return new Promise<Record<string, string>>((resolve) => {
+        resolveRefreshB = resolve;
+      });
+    });
+
+    await renderReader("/reader/pdf-deferred-1");
+    await flushAsync();
+
+    // getBook is still pending, yet settings-changed listener is already subscribed.
+    expect(testState.listenCallbacks.has("settings-changed")).toBe(true);
+
+    // Fire two overlapping settings-changed events while getBook is still pending.
+    await act(async () => {
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+    });
+    expect(settingsCall).toBe(3);
+
+    // Newer refresh B resolves first with "false", then older stale refresh A resolves with "true".
+    await act(async () => {
+      resolveRefreshB({ reader_theme: "dark", pdf_adapt_page_colors: "false" });
+    });
+    await flushAsync();
+    await act(async () => {
+      resolveRefreshA({ reader_theme: "dark", pdf_adapt_page_colors: "true" });
+    });
+    await flushAsync();
+
+    // Now resolve getBook -> PdfViewer opens with latest "false" (neither missed nor reverted by stale A).
+    await act(async () => {
+      resolveBook({
+        id: "pdf-deferred-1",
+        title: "Deferred Book",
+        author: "Author",
+        format: "pdf",
+        file_path: "/tmp/deferred.pdf",
+        pages: 10,
+        progress: 0,
+        status: "reading",
+        current_cfi: null,
+        available: true,
+      });
+    });
+    await flushAsync();
+
+    expect(testState.pdfViewerProps?.theme).toBe("dark");
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+
+    // Explicit per-book override stays authoritative across deferred load + settings-changed.
+    await act(async () => {
+      root.unmount();
+    });
+    localStorage.setItem(
+      "reader-settings-pdf-deferred-override",
+      JSON.stringify({ theme: "dark", pdfAdaptPageColors: true }),
+    );
+    let resolveBook2!: (b: Record<string, unknown>) => void;
+    testState.getBook.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveBook2 = resolve;
+        }),
+    );
+    testState.getAllSettings.mockResolvedValue({
+      reader_theme: "dark",
+      pdf_adapt_page_colors: "false",
+    });
+
+    root = createRoot(container);
+    await renderReader("/reader/pdf-deferred-override");
+    await flushAsync();
+    await act(async () => {
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+    });
+    await flushAsync();
+    await act(async () => {
+      resolveBook2({
+        id: "pdf-deferred-override",
+        title: "Override Book",
+        author: "Author",
+        format: "pdf",
+        file_path: "/tmp/override.pdf",
+        pages: 10,
+        progress: 0,
+        status: "reading",
+        current_cfi: null,
+        available: true,
+      });
+    });
+    await flushAsync();
+
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(true);
+  });
+
+  it("preserves an in-session Adapt page colors toggle made after getBook resolves while initial getAllSettings is still pending", async () => {
+    localStorage.setItem(
+      "reader-settings-pdf-early-toggle",
+      JSON.stringify({ theme: "dark" }),
+    );
+    testState.getBook.mockResolvedValue({
+      id: "pdf-early-toggle",
+      title: "Early Toggle Guide",
+      author: "Author",
+      format: "pdf",
+      file_path: "/tmp/early-toggle.pdf",
+      pages: 10,
+      progress: 0,
+      status: "reading",
+      current_cfi: null,
+      available: true,
+    });
+    let resolveInitialSettings!: (s: Record<string, string>) => void;
+    testState.getAllSettings.mockImplementation(
+      () =>
+        new Promise<Record<string, string>>((resolve) => {
+          resolveInitialSettings = resolve;
+        }),
+    );
+
+    await renderReader("/reader/pdf-early-toggle");
+    await flushAsync();
+
+    // getBook finished so Aa is interactive, while initial getAllSettings is still pending.
+    expect(testState.pdfViewerProps?.theme).toBe("dark");
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(true);
+
+    const aaBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Typography"]')!;
+    await act(async () => {
+      aaBtn.click();
+    });
+    const adaptSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Adapt page colors"]',
+    )!;
+    expect(adaptSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // User toggles Adapt OFF before getAllSettings finishes.
+    await act(async () => {
+      adaptSwitch.click();
+    });
+    await flushAsync();
+    expect(adaptSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+
+    // Initial getAllSettings now resolves with global default ON ("true").
+    await act(async () => {
+      resolveInitialSettings({ reader_theme: "dark", pdf_adapt_page_colors: "true" });
+    });
+    await flushAsync();
+
+    // The explicit in-session choice must remain OFF, persist to localStorage, and survive later global events.
+    expect(adaptSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+    const persisted = JSON.parse(
+      localStorage.getItem("reader-settings-pdf-early-toggle") ?? "{}",
+    ) as Record<string, unknown>;
+    expect(persisted.pdfAdaptPageColors).toBe(false);
+
+    testState.getAllSettings.mockResolvedValue({
+      reader_theme: "dark",
+      pdf_adapt_page_colors: "true",
+    });
+    await act(async () => {
+      testState.listenCallbacks.get("settings-changed")?.({ payload: null });
+    });
+    await flushAsync();
+    expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+  });
 });
 
 describe("getPageInfoFromRelocate", () => {
@@ -1637,65 +1923,6 @@ function parseHexChannelTuple(hex: string): [number, number, number] {
   ];
 }
 
-function compositePdfLayers(
-  baseRgb: [number, number, number],
-  layers: React.CSSProperties[],
-): [number, number, number] {
-  let channels = baseRgb.map((c) => c / 255) as [number, number, number];
-  for (const layer of layers) {
-    const src = parseHexChannelTuple(String(layer.backgroundColor)).map((c) => c / 255);
-    channels = channels.map((b, i) => {
-      const s = src[i];
-      switch (layer.mixBlendMode) {
-        case "difference":
-          return Math.abs(b - s);
-        case "multiply":
-          return b * s;
-        case "screen":
-          return b + s - b * s;
-        default:
-          throw new Error(`Unexpected blend mode: ${String(layer.mixBlendMode)}`);
-      }
-    }) as [number, number, number];
-  }
-  return channels.map((c) => Math.round(c * 255)) as [number, number, number];
-}
-
-describe("getPdfOverlays", () => {
-  it("maps dark PDF white pages to dark.body, black glyphs to dark.text, and mid-tones linearly", () => {
-    const dark = getThemeStyles("dark");
-    const overlay = getPdfOverlays("dark");
-    expect(overlay).not.toBeNull();
-    expect(overlay!.layers).toHaveLength(3);
-    expect(overlay!.layers.map((l) => l.mixBlendMode)).toEqual(["difference", "multiply", "screen"]);
-
-    const expectedPage = parseHexChannelTuple(dark.body);
-    const expectedText = parseHexChannelTuple(dark.text);
-
-    const compositedWhite = compositePdfLayers([255, 255, 255], overlay!.layers);
-    const compositedBlack = compositePdfLayers([0, 0, 0], overlay!.layers);
-    const compositedMid = compositePdfLayers([128, 128, 128], overlay!.layers);
-
-    for (let i = 0; i < 3; i++) {
-      expect(Math.abs(compositedWhite[i] - expectedPage[i])).toBeLessThanOrEqual(1);
-      expect(Math.abs(compositedBlack[i] - expectedText[i])).toBeLessThanOrEqual(1);
-      const t = 128 / 255;
-      const expectedMid = Math.round(t * expectedPage[i] + (1 - t) * expectedText[i]);
-      expect(Math.abs(compositedMid[i] - expectedMid)).toBeLessThanOrEqual(1);
-    }
-  });
-
-  it("preserves original, paper, and quiet PDF overlays unchanged", () => {
-    expect(getPdfOverlays("original")).toBeNull();
-    expect(getPdfOverlays("paper")).toEqual({
-      layers: [{ backgroundColor: getThemeStyles("paper").body, mixBlendMode: "multiply" }],
-    });
-    expect(getPdfOverlays("quiet")).toEqual({
-      layers: [{ backgroundColor: getThemeStyles("quiet").body, mixBlendMode: "multiply" }],
-    });
-  });
-});
-
 describe("getReaderScrollbarVars", () => {
   const luminance = ([r, g, b]: [number, number, number]) => {
     const lin = (c: number) => {
@@ -1715,19 +1942,22 @@ describe("getReaderScrollbarVars", () => {
   };
 
   it.each(["original", "paper", "quiet", "dark"] as const)(
-    "keeps the thumb distinguishable from the page in %s for EPUB and PDF",
+    "uses theme text ink and keeps the thumb distinguishable in %s for EPUB and PDF",
     (theme) => {
-      const page = parseHexChannelTuple(getThemeStyles(theme).body);
+      const expectedInk = getThemeStyles(theme).text;
       const epub = getReaderScrollbarVars("epub", theme);
-      expect(contrast(over(epub["--scrollbar-thumb"], page), page)).toBeGreaterThan(1.25);
-
       const pdf = getReaderScrollbarVars("pdf", theme);
-      const layers = getPdfOverlays(theme)?.layers ?? [];
-      const white: [number, number, number] = [255, 255, 255];
-      const pdfPage = compositePdfLayers(white, layers);
+      expect(epub).toEqual({
+        "--scrollbar-thumb": `${expectedInk}33`,
+        "--scrollbar-thumb-hover": `${expectedInk}55`,
+      });
+      expect(pdf).toEqual(epub);
+
+      const epubBg = parseHexChannelTuple(getThemeStyles(theme).body);
+      const pdfGutterBg = parseHexChannelTuple(resolvePdfThemeAppearance(theme, true).gutterBg);
       for (const key of ["--scrollbar-thumb", "--scrollbar-thumb-hover"]) {
-        const thumb = compositePdfLayers(over(pdf[key], white), layers);
-        expect(contrast(thumb, pdfPage)).toBeGreaterThan(1.25);
+        expect(contrast(over(epub[key], epubBg), epubBg)).toBeGreaterThan(1.25);
+        expect(contrast(over(pdf[key], pdfGutterBg), pdfGutterBg)).toBeGreaterThan(1.25);
       }
     },
   );

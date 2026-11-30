@@ -2,10 +2,17 @@ interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
+  trackClassName?: string;
   "aria-label"?: string;
 }
 
-export default function Switch({ checked, onChange, disabled = false, ...rest }: SwitchProps) {
+export default function Switch({
+  checked,
+  onChange,
+  disabled = false,
+  trackClassName = "w-[38px] h-[22px] p-[3px]",
+  ...rest
+}: SwitchProps) {
   return (
     <button
       type="button"
@@ -13,7 +20,7 @@ export default function Switch({ checked, onChange, disabled = false, ...rest }:
       aria-checked={checked}
       disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}
-      className={`w-[38px] h-[22px] p-[3px] rounded-full flex items-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-focus-ring ${
+      className={`${trackClassName} rounded-full flex items-center transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-focus-ring ${
         disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
       } ${checked ? "bg-accent justify-end" : "bg-border-strong justify-start"}`}
       {...rest}

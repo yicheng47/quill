@@ -376,4 +376,84 @@ describe("PdfRenderScheduler", () => {
     await expect(job2).resolves.toMatchObject({ status: "completed" });
     expect(cleanup).not.toHaveBeenCalled();
   });
+
+  it("passes recordImages: true only until page.imageCoordinates is populated and returns cached coordinates", async () => {
+    const renderParams: Array<Record<string, unknown>> = [];
+    const coords = new Float32Array([0.1, 0.2, 0.1, 0.5, 0.6, 0.2]);
+    const pageObj = {
+      pageNumber: 1,
+      imageCoordinates: null as Float32Array | null,
+      cleanup: vi.fn(),
+      render: vi.fn((params: Record<string, unknown>) => {
+        renderParams.push(params);
+        return {
+          promise: Promise.resolve().then(() => {
+            if (params.recordImages) {
+              pageObj.imageCoordinates = coords;
+            }
+          }),
+          cancel: vi.fn(),
+        } as unknown as RenderTask;
+      }),
+    };
+
+    const emptyPageObj = {
+      pageNumber: 2,
+      imageCoordinates: new Float32Array(0),
+      cleanup: vi.fn(),
+      render: vi.fn((params: Record<string, unknown>) => {
+        renderParams.push(params);
+        return { promise: Promise.resolve(), cancel: vi.fn() } as unknown as RenderTask;
+      }),
+    };
+
+    const pdf = {
+      getPage: vi.fn(async (pageNumber: number) =>
+        (pageNumber === 1 ? pageObj : emptyPageObj) as unknown as PDFPageProxy,
+      ),
+    };
+
+    const scheduler = new PdfRenderScheduler(pdf, { maxConcurrent: 2 });
+
+    const first = await scheduler.scheduleRender({
+      pageNumber: 1,
+      canvas: makeFakeCanvas(),
+      viewport: makeFakeViewport(),
+      priority: { visible: true, distanceFromCenter: 0 },
+    });
+    expect(renderParams[0].recordImages).toBe(true);
+    expect(first).toEqual({
+      status: "completed",
+      generation: 1,
+      imageCoordinates: coords,
+    });
+
+    // Second render on page 1 already has cached imageCoordinates -> omits recordImages
+    const second = await scheduler.scheduleRender({
+      pageNumber: 1,
+      canvas: makeFakeCanvas(),
+      viewport: makeFakeViewport(),
+      priority: { visible: true, distanceFromCenter: 0 },
+    });
+    expect(renderParams[1].recordImages).toBeUndefined();
+    expect(second).toEqual({
+      status: "completed",
+      generation: 2,
+      imageCoordinates: coords,
+    });
+
+    // Text-only page with empty cached Float32Array(0) also skips re-recording
+    const emptyRes = await scheduler.scheduleRender({
+      pageNumber: 2,
+      canvas: makeFakeCanvas(),
+      viewport: makeFakeViewport(),
+      priority: { visible: true, distanceFromCenter: 0 },
+    });
+    expect(renderParams[2].recordImages).toBeUndefined();
+    expect(emptyRes).toEqual({
+      status: "completed",
+      generation: 1,
+      imageCoordinates: emptyPageObj.imageCoordinates,
+    });
+  });
 });

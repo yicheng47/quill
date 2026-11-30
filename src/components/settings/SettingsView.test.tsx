@@ -786,6 +786,48 @@ describe("SettingsView and redesigned sections", () => {
       incWordBtn?.click();
     });
     expect(mocks.settingsMap.word_spacing).toBe("1");
+
+    // Adapt PDF page colors switch defaults ON with cYCoi scoped sizing/fill and persists pdf_adapt_page_colors
+    const adaptPdfSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Adapt PDF page colors"]',
+    )!;
+    const autoSaveSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Auto-save progress"]',
+    )!;
+    expect(adaptPdfSwitch).not.toBeNull();
+    expect(adaptPdfSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(adaptPdfSwitch.className).toContain("w-[36px] h-[20px] p-[2px]");
+    expect(autoSaveSwitch.className).toContain("w-[38px] h-[22px] p-[3px]");
+    const adaptPdfRow = adaptPdfSwitch.closest(".bg-surface-tint\\/40");
+    expect(adaptPdfRow?.className).toContain("!px-[18px]");
+    expect(adaptPdfRow?.innerHTML).toContain("text-[13.5px]");
+    expect(adaptPdfRow?.innerHTML).toContain("text-[11.5px]");
+    expect(container.textContent).toContain(
+      "Apply Sepia, Gray, and Dark to PDF pages while keeping images natural",
+    );
+
+    await act(async () => {
+      adaptPdfSwitch.click();
+    });
+    await flush();
+    expect(adaptPdfSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(mocks.settingsMap.pdf_adapt_page_colors).toBe("false");
+
+    await act(async () => {
+      adaptPdfSwitch.click();
+    });
+    await flush();
+    expect(adaptPdfSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(mocks.settingsMap.pdf_adapt_page_colors).toBe("true");
+
+    // Verify Chinese labels render cleanly
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(container.textContent).toContain("适配 PDF 页面颜色");
+    expect(container.textContent).toContain(
+      "在护眼、浅灰和深色模式下自动适配 PDF 页面，同时保留图片原色",
+    );
   });
 
   it("renders redesigned AI Assistant without header Save button, plus Tools, MCP, and About", async () => {

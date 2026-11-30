@@ -29,6 +29,7 @@ const baseSettings: ReaderSettingsState = {
   charSpacing: 0,
   wordSpacing: 0,
   margins: 60,
+  pdfAdaptPageColors: true,
 };
 
 describe("reader settings helpers", () => {
@@ -39,20 +40,27 @@ describe("reader settings helpers", () => {
     expect(nudgeFontSize(12, -1)).toBe(12);
   });
 
-  it("omits the per-book font size when the override is cleared", () => {
+  it("omits per-book fontSize and pdfAdaptPageColors when their overrides are cleared", () => {
     const customSettings: ReaderSettingsState = {
       ...baseSettings,
       font: "georgia",
       fontSize: 26,
       pageColumns: 2,
       margins: 0,
+      pdfAdaptPageColors: false,
     };
-    const withoutOverride = getStoredReaderSettings(customSettings, false);
+    const withoutOverride = getStoredReaderSettings(customSettings, false, false);
 
     expect(withoutOverride).not.toHaveProperty("fontSize");
+    expect(withoutOverride).not.toHaveProperty("pdfAdaptPageColors");
     expect(withoutOverride.brightness).toBe(100);
-    expect(getStoredReaderSettings(customSettings, true)).toEqual(customSettings);
+    expect(getStoredReaderSettings(customSettings, true, true)).toEqual(customSettings);
+    expect(getStoredReaderSettings(customSettings, false, true)).toEqual(
+      expect.objectContaining({ pdfAdaptPageColors: false }),
+    );
+    expect(getStoredReaderSettings(customSettings, false, true)).not.toHaveProperty("fontSize");
     expect(customSettings.fontSize).toBe(26);
+    expect(customSettings.pdfAdaptPageColors).toBe(false);
   });
 
   it("maps exact and custom stored margins to the nearest preset without mutating values", () => {
@@ -243,6 +251,9 @@ describe("ReaderSettings popover variants", () => {
     expect(container.textContent).not.toContain("Spacing & Margins");
     expect(container.textContent).not.toContain("Line Spacing");
 
+    // Adapt page colors is hidden on Original theme in PDF mode
+    expect(container.querySelector('button[role="switch"][aria-label="Adapt page colors"]')).toBeNull();
+
     await act(async () => {
       findButton("Two Pages").click();
     });
@@ -258,6 +269,60 @@ describe("ReaderSettings popover variants", () => {
       ...baseSettings,
       theme: "dark",
     });
+  });
+
+  it("shows Adapt page colors toggle only for non-Original PDF themes with dynamic hints and hides it for EPUB", async () => {
+    const onSettingsChange = vi.fn();
+
+    // EPUB in Dark mode must never show Adapt page colors
+    await renderPopover({
+      bookFormat: "epub",
+      settings: { ...baseSettings, theme: "dark", pdfAdaptPageColors: true },
+      onSettingsChange,
+    }).render();
+    expect(container.querySelector('button[role="switch"][aria-label="Adapt page colors"]')).toBeNull();
+
+    // PDF in Sepia/Gray/Dark shows Adapt page colors with ON hint
+    for (const theme of ["paper", "quiet", "dark"] as const) {
+      await renderPopover({
+        bookFormat: "pdf",
+        settings: { ...baseSettings, theme, pdfAdaptPageColors: true },
+        onSettingsChange,
+      }).render();
+      const sw = container.querySelector<HTMLButtonElement>(
+        'button[role="switch"][aria-label="Adapt page colors"]',
+      );
+      expect(sw).not.toBeNull();
+      expect(sw?.getAttribute("aria-checked")).toBe("true");
+      expect(sw?.className).toContain("w-[34px] h-[20px] p-[2px]");
+      if (theme === "paper") {
+        expect(sw?.parentElement?.className).toContain("bg-[#F7F0E1]");
+        expect(sw?.parentElement?.className).toContain("border-[#E4D8BE]");
+      }
+      expect(container.textContent).toContain("Keeps photos & figures natural");
+    }
+
+    // Clicking switch in Dark toggles pdfAdaptPageColors to false
+    const darkSwitch = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Adapt page colors"]',
+    )!;
+    await act(async () => {
+      darkSwitch.click();
+    });
+    expect(onSettingsChange).toHaveBeenLastCalledWith({
+      ...baseSettings,
+      theme: "dark",
+      pdfAdaptPageColors: false,
+    });
+
+    // Re-rendering with pdfAdaptPageColors=false displays OFF hint
+    await renderPopover({
+      bookFormat: "pdf",
+      settings: { ...baseSettings, theme: "dark", pdfAdaptPageColors: false },
+      onSettingsChange,
+    }).render();
+    expect(container.textContent).toContain("Original white pages");
+    expect(container.textContent).not.toContain("Keeps photos & figures natural");
   });
 
   it("clamps EPUB and PDF popover horizontally inside narrow viewports while preserving anchor alignment when wide", async () => {

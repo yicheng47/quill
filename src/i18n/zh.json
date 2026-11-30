@@ -489,6 +489,9 @@
   "readerSettings.themeSepia": "泛黄",
   "readerSettings.themeGray": "灰色",
   "readerSettings.themeDark": "深色",
+  "readerSettings.adaptPdfColors": "适配页面颜色",
+  "readerSettings.adaptPdfColorsHintOn": "保持图片与插图原色",
+  "readerSettings.adaptPdfColorsHintOff": "保持原始白色页面",
 
   "settings.title": "设置",
   "settings.autoSaveSubtitle": "修改将自动保存",
@@ -528,6 +531,8 @@
   "settings.reading.subtitle": "打开书籍时应用的默认排版设置",
   "settings.reading.defaultLayoutGroup": "默认排版",
   "settings.reading.pageTheme": "页面主题",
+  "settings.reading.adaptPdfColors": "适配 PDF 页面颜色",
+  "settings.reading.adaptPdfColorsHint": "在护眼、浅灰和深色模式下自动适配 PDF 页面，同时保留图片原色",
   "settings.reading.fontSizeRange": "{{min}}–{{max}} px",
   "settings.reading.decreaseFontSize": "减小字号",
   "settings.reading.increaseFontSize": "增大字号",
