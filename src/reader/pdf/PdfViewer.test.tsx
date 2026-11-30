@@ -114,6 +114,8 @@ vi.mock("./pdfjs", () => {
 
 import PdfViewer, { type PdfViewerProps } from "./PdfViewer";
 import { buildPdfRowPlan } from "./PdfPageView";
+import { DARK_HIGHLIGHT_COLOR_MAP, LIGHT_HIGHLIGHT_COLOR_MAP } from "../../lib/highlightPalette";
+import * as pdfThemeModule from "./pdfTheme";
 import type { ReaderViewerHandle } from "../types";
 import type { OpenedPdfDocument } from "./pdfTransport";
 
@@ -1265,5 +1267,253 @@ describe("PdfViewer", () => {
       expect.objectContaining({ cfi: "pdf:v1:p1", pageInfo: { current: 1, total: 8 } }),
     );
     expect(viewerRef.current!.history.canGoBack).toBe(false);
+  });
+
+  it("applies canvas-scoped Sepia/Gray tints without re-rendering, double-buffers Dark mode transforms, and switches highlight palettes", async () => {
+    const darkSpy = vi
+      .spyOn(pdfThemeModule, "applyImageSafeDarkTransform")
+      .mockReturnValue(true);
+    const mock = createMockPdf({ numPages: 2, deferRender: true });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      zoom: 100,
+      readingMode: "paginated",
+      theme: "original",
+      adaptPdfColors: true,
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+
+    try {
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} />);
+      });
+      await flushAsync();
+
+      const initialJob = mock.pendingRenders.get(1)![0];
+      const initialCanvas = mock.renderCalls[0].canvas;
+      await act(async () => {
+        initialJob.deferred.resolve();
+      });
+      await flushAsync();
+
+      const viewerEl = host.querySelector<HTMLDivElement>('[data-testid="pdf-viewer"]')!;
+      const page1Slot = host.querySelector<HTMLDivElement>('.quill-pdf-page[data-page-number="1"]')!;
+      expect(viewerEl.dataset.pdfTheme).toBe("original");
+      expect(viewerEl.style.getPropertyValue("--pdf-gutter-bg")).toBe("#EFEBF7");
+      expect(page1Slot.dataset.pdfPageTheme).toBe("original");
+      expect(page1Slot.dataset.pdfPageDark).toBe("false");
+      expect(page1Slot.dataset.pdfTint).toBeUndefined();
+      expect(page1Slot.style.getPropertyValue("--pdf-page-bg")).toBe("#FFFFFF");
+      expect(mock.renderCalls).toHaveLength(1);
+      expect(darkSpy).not.toHaveBeenCalled();
+
+      // Add a highlight on page 1 -> light multiply palette
+      await act(async () => {
+        await viewerRef.current!.addAnnotation({
+          value: "pdf:v1:p1;r=1:40,700,240,720",
+          color: "yellow",
+        });
+      });
+      const getHighlightGroup = () => page1Slot.querySelector<SVGGElement>(".quill-pdf-highlights g")!;
+      expect(getHighlightGroup().getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.yellow);
+      expect(getHighlightGroup().getAttribute("opacity")).toBe("0.7");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("multiply");
+
+      // Original -> Sepia -> Gray -> Sepia(adapt=false) -> Sepia(adapt=true) are instant per-page tints with ZERO canvas re-renders
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="paper" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(viewerEl.dataset.pdfTheme).toBe("paper");
+      expect(viewerEl.style.getPropertyValue("--pdf-gutter-bg")).toBe("#EAE0CC");
+      expect(page1Slot.dataset.pdfPageTheme).toBe("paper");
+      expect(page1Slot.dataset.pdfPageDark).toBe("false");
+      expect(page1Slot.dataset.pdfTint).toBe("paper");
+      expect(page1Slot.style.getPropertyValue("--pdf-canvas-tint")).toBe("#F4ECD8");
+      expect(mock.renderCalls).toHaveLength(1);
+
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="quiet" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(page1Slot.dataset.pdfTint).toBe("quiet");
+      expect(page1Slot.style.getPropertyValue("--pdf-canvas-tint")).toBe("#E4E4E8");
+      expect(mock.renderCalls).toHaveLength(1);
+
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="paper" adaptPdfColors={false} />);
+      });
+      await flushAsync();
+      expect(viewerEl.dataset.pdfTheme).toBe("paper");
+      expect(viewerEl.style.getPropertyValue("--pdf-gutter-bg")).toBe("#EAE0CC");
+      expect(page1Slot.dataset.pdfPageTheme).toBe("original");
+      expect(page1Slot.dataset.pdfTint).toBeUndefined();
+      expect(page1Slot.style.getPropertyValue("--pdf-page-bg")).toBe("#FFFFFF");
+      expect(mock.renderCalls).toHaveLength(1);
+
+      // Return to adapted Sepia before crossing into Dark
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="paper" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(page1Slot.dataset.pdfTint).toBe("paper");
+      expect(mock.renderCalls).toHaveLength(1);
+
+      // Adapted Sepia -> Dark (deferred): gutter turns #0F0E0D immediately, while the active page
+      // KEEPS its Sepia tint, light selection/surface, and multiply highlights until the Dark canvas swaps in.
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="dark" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(viewerEl.dataset.pdfTheme).toBe("dark");
+      expect(viewerEl.style.getPropertyValue("--pdf-gutter-bg")).toBe("#0F0E0D");
+      expect(page1Slot.querySelector("canvas")).toBe(initialCanvas);
+      expect(page1Slot.dataset.pdfPageTheme).toBe("paper");
+      expect(page1Slot.dataset.pdfPageDark).toBe("false");
+      expect(page1Slot.dataset.pdfTint).toBe("paper");
+      expect(page1Slot.style.getPropertyValue("--pdf-canvas-tint")).toBe("#F4ECD8");
+      expect(getHighlightGroup().getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.yellow);
+      expect(getHighlightGroup().getAttribute("opacity")).toBe("0.7");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("multiply");
+      expect(mock.renderCalls).toHaveLength(2);
+
+      // Complete Dark staging render -> runs applyImageSafeDarkTransform, swaps atomically, and commits dark surface + screen highlights
+      const darkJob = mock.pendingRenders.get(1)![1];
+      const darkCanvas = mock.renderCalls[1].canvas;
+      await act(async () => {
+        darkJob.deferred.resolve();
+      });
+      await flushAsync();
+      expect(darkSpy).toHaveBeenCalledTimes(1);
+      expect(darkSpy).toHaveBeenCalledWith(darkCanvas, null);
+      expect(page1Slot.querySelector("canvas")).toBe(darkCanvas);
+      expect(page1Slot.dataset.pdfPageTheme).toBe("dark");
+      expect(page1Slot.dataset.pdfPageDark).toBe("true");
+      expect(page1Slot.dataset.pdfTint).toBeUndefined();
+      expect(page1Slot.style.getPropertyValue("--pdf-page-bg")).toBe("#1A1816");
+      expect(getHighlightGroup().getAttribute("fill")).toBe(DARK_HIGHLIGHT_COLOR_MAP.yellow);
+      expect(getHighlightGroup().getAttribute("opacity")).toBe("0.42");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("screen");
+      expect(initialCanvas.width).toBe(0);
+      expect(initialCanvas.height).toBe(0);
+
+      // Toggle Adapt OFF in Dark mode (deferred): keeps dark surface & screen highlights while light canvas renders
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="dark" adaptPdfColors={false} />);
+      });
+      await flushAsync();
+      expect(viewerEl.dataset.pdfTheme).toBe("dark");
+      expect(viewerEl.style.getPropertyValue("--pdf-gutter-bg")).toBe("#0F0E0D");
+      expect(page1Slot.querySelector("canvas")).toBe(darkCanvas);
+      expect(page1Slot.dataset.pdfPageDark).toBe("true");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("screen");
+      expect(mock.renderCalls).toHaveLength(3);
+
+      // Swap light bitmap in -> commits untouched white surface and light multiply highlights atomically
+      const lightReturnJob = mock.pendingRenders.get(1)![2];
+      const lightReturnCanvas = mock.renderCalls[2].canvas;
+      await act(async () => {
+        lightReturnJob.deferred.resolve();
+      });
+      await flushAsync();
+      expect(darkSpy).toHaveBeenCalledTimes(1);
+      expect(page1Slot.querySelector("canvas")).toBe(lightReturnCanvas);
+      expect(page1Slot.dataset.pdfPageTheme).toBe("original");
+      expect(page1Slot.dataset.pdfPageDark).toBe("false");
+      expect(page1Slot.style.getPropertyValue("--pdf-page-bg")).toBe("#FFFFFF");
+      expect(getHighlightGroup().getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.yellow);
+      expect(getHighlightGroup().getAttribute("opacity")).toBe("0.7");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("multiply");
+      expect(darkCanvas.width).toBe(0);
+
+      // Rapid Light -> Dark -> Light before Dark finishes cancels the pending Dark render and keeps the active light canvas
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="dark" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(mock.renderCalls).toHaveLength(4);
+      const cancelledDarkJob = mock.pendingRenders.get(1)![3];
+      const cancelledDarkCanvas = mock.renderCalls[3].canvas;
+
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="original" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(cancelledDarkJob.cancel).toHaveBeenCalledTimes(1);
+      expect(cancelledDarkCanvas.width).toBe(0);
+      expect(page1Slot.querySelector("canvas")).toBe(lightReturnCanvas);
+      expect(mock.renderCalls).toHaveLength(4);
+    } finally {
+      darkSpy.mockRestore();
+    }
+  });
+
+  it("falls back to readable light surface and multiply highlights when applyImageSafeDarkTransform returns false", async () => {
+    const darkSpy = vi
+      .spyOn(pdfThemeModule, "applyImageSafeDarkTransform")
+      .mockReturnValue(false);
+    const mock = createMockPdf({ numPages: 1, deferRender: true });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      zoom: 100,
+      readingMode: "paginated",
+      theme: "paper",
+      adaptPdfColors: true,
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+
+    try {
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} />);
+      });
+      await flushAsync();
+
+      await act(async () => {
+        mock.pendingRenders.get(1)![0].deferred.resolve();
+      });
+      await flushAsync();
+
+      await act(async () => {
+        await viewerRef.current!.addAnnotation({
+          value: "pdf:v1:p1;r=1:40,700,240,720",
+          color: "yellow",
+        });
+      });
+
+      const page1Slot = host.querySelector<HTMLDivElement>('.quill-pdf-page[data-page-number="1"]')!;
+      const getHighlightGroup = () => page1Slot.querySelector<SVGGElement>(".quill-pdf-highlights g")!;
+
+      // Switch adapted Sepia -> Dark, where dark pixel transform fails (returns false)
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="dark" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(mock.renderCalls).toHaveLength(2);
+
+      await act(async () => {
+        mock.pendingRenders.get(1)![1].deferred.resolve();
+      });
+      await flushAsync();
+
+      expect(darkSpy).toHaveBeenCalledTimes(1);
+      // Installed white bitmap stays on a readable light surface with multiply highlights (never screen-on-white)
+      expect(page1Slot.dataset.pdfPageTheme).toBe("original");
+      expect(page1Slot.dataset.pdfPageDark).toBe("false");
+      expect(page1Slot.dataset.pdfTint).toBeUndefined();
+      expect(page1Slot.style.getPropertyValue("--pdf-page-bg")).toBe("#FFFFFF");
+      expect(getHighlightGroup().getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.yellow);
+      expect(getHighlightGroup().getAttribute("opacity")).toBe("0.7");
+      expect(getHighlightGroup().style.mixBlendMode).toBe("multiply");
+
+      // Switching back to Sepia reuses the fallback light canvas without re-rendering
+      await act(async () => {
+        root.render(<PdfViewer ref={viewerRef} {...props} theme="paper" adaptPdfColors />);
+      });
+      await flushAsync();
+      expect(page1Slot.dataset.pdfTint).toBe("paper");
+      expect(mock.renderCalls).toHaveLength(2);
+    } finally {
+      darkSpy.mockRestore();
+    }
   });
 });

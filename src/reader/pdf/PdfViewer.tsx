@@ -42,6 +42,7 @@ import {
   type PdfSelectionRegistry,
 } from "./PdfPageView";
 import { PdfRenderScheduler, type RenderPriority } from "./pdfRenderScheduler";
+import { resolvePdfThemeAppearance } from "./pdfTheme";
 import { openPdfDocument, type OpenedPdfDocument } from "./pdfTransport";
 import "./pdfViewer.css";
 
@@ -95,6 +96,7 @@ export interface PdfViewerProps {
   pageColumns: 1 | 2;
   zoom: number | "fit";
   theme: ReaderTheme;
+  adaptPdfColors?: boolean;
   onReady: (payload: ViewerReadyPayload) => void;
   onRelocate: (payload: ViewerRelocatePayload) => void;
   onFitPercentChange: (fitPercent: number) => void;
@@ -526,6 +528,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     pageColumns,
     zoom,
     theme,
+    adaptPdfColors = true,
     onReady,
     onRelocate,
     onFitPercentChange,
@@ -574,6 +577,8 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
   zoomRef.current = zoom;
   const themeRef = useRef<ReaderTheme>(theme);
   themeRef.current = theme;
+  const adaptPdfColorsRef = useRef<boolean>(adaptPdfColors);
+  adaptPdfColorsRef.current = adaptPdfColors;
   const initialCfiRef = useRef(initialCfi);
   initialCfiRef.current = initialCfi;
   const initialProgressRef = useRef(initialProgress);
@@ -1344,6 +1349,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
           linkService,
           selectionRegistry: eng.selectionController.registry,
           getTheme: () => themeRef.current,
+          getAdaptPdfColors: () => adaptPdfColorsRef.current,
           getAnnotationsForPage,
           onNaturalSizeMeasured: handleNaturalSizeMeasured,
         });
@@ -1925,14 +1931,35 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoom]);
 
-  // Redraw highlights when Reader paper theme changes.
+  // Update highlights and dark/light canvas mode when Reader paper theme or adaptPdfColors changes.
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng.pdf || eng.closed) return;
-    for (const ctrl of eng.controllers.values()) {
-      if (ctrl.isMounted) ctrl.redrawHighlights();
+
+    const scroller = scrollerRef.current;
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const viewHeight = scroller?.clientHeight || 800;
+    const viewCenter = scrollTop + viewHeight / 2;
+
+    const mounted: Array<{ ctrl: PdfPageController; prio: RenderPriority }> = [];
+    for (const [pageNum, ctrl] of eng.controllers) {
+      if (!ctrl.isMounted) continue;
+      const row = eng.rowByPage.get(pageNum);
+      const visible =
+        readingModeRef.current === "paginated" ||
+        Boolean(row && row.top + row.height > scrollTop && row.top < scrollTop + viewHeight);
+      const distanceFromCenter = row ? Math.abs(row.top + row.height / 2 - viewCenter) : 0;
+      mounted.push({ ctrl, prio: { visible, distanceFromCenter } });
     }
-  }, [theme]);
+
+    mounted.sort((a, b) => {
+      if (a.prio.visible !== b.prio.visible) return a.prio.visible ? -1 : 1;
+      return a.prio.distanceFromCenter - b.prio.distanceFromCenter;
+    });
+    for (const { ctrl, prio } of mounted) {
+      ctrl.updateTheme(prio);
+    }
+  }, [theme, adaptPdfColors]);
 
   // Observe scroller size changes (e.g. window resize, TOC / side panel open/close).
   useEffect(() => {
@@ -2171,11 +2198,21 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     });
   };
 
+  const themeAppearance = resolvePdfThemeAppearance(theme, adaptPdfColors);
+  const viewerStyle = {
+    "--pdf-gutter-bg": themeAppearance.gutterBg,
+    "--pdf-page-bg": themeAppearance.pageBg,
+  } as React.CSSProperties;
+
   return (
     <div
       ref={scrollerRef}
       data-testid="pdf-viewer"
+      data-pdf-theme={theme}
+      data-pdf-page-theme={themeAppearance.effectivePageTheme}
+      data-pdf-page-dark={String(themeAppearance.isDarkPage)}
       className={`quill-pdf-viewer${readingMode === "paginated" ? " is-paginated" : ""}`}
+      style={viewerStyle}
       onScroll={handleScroll}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}

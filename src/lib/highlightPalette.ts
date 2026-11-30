@@ -26,12 +26,28 @@ export function resolveHighlightAppearance(
   colorName: string,
   theme: ReaderTheme,
   isPdf: boolean,
+  isDarkPdfPage = false,
 ): HighlightAppearance {
-  const isDarkTheme = theme === "dark" && !isPdf;
+  if (isPdf) {
+    if (isDarkPdfPage) {
+      return {
+        fill: DARK_HIGHLIGHT_COLOR_MAP[colorName] || DARK_HIGHLIGHT_COLOR_MAP.yellow,
+        opacity: "0.42",
+        mixBlendMode: "screen",
+      };
+    }
+    return {
+      fill: LIGHT_HIGHLIGHT_COLOR_MAP[colorName] || LIGHT_HIGHLIGHT_COLOR_MAP.yellow,
+      opacity: "0.7",
+      mixBlendMode: "multiply",
+    };
+  }
+
+  const isDarkTheme = theme === "dark";
   const colorMap = isDarkTheme ? DARK_HIGHLIGHT_COLOR_MAP : LIGHT_HIGHLIGHT_COLOR_MAP;
   return {
     fill: colorMap[colorName] || colorMap.yellow,
-    opacity: isDarkTheme ? "0.38" : isPdf ? "0.7" : "0.9",
+    opacity: isDarkTheme ? "0.38" : "0.9",
     mixBlendMode: isDarkTheme ? "normal" : "multiply",
   };
 }
@@ -40,6 +56,7 @@ export function createAnnotationDrawCallback(
   annotationColor: string,
   getTheme: () => ReaderTheme,
   isPdf: boolean,
+  getIsDarkPdfPage?: () => boolean,
 ) {
   return (rects: ArrayLike<{ left: number; top: number; height: number; width: number }>) => {
     // Resolve theme dynamically inside the draw callback so Overlayer.redraw()
@@ -48,6 +65,7 @@ export function createAnnotationDrawCallback(
       annotationColor,
       getTheme(),
       isPdf,
+      getIsDarkPdfPage?.() ?? false,
     );
     const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("fill", fill);

@@ -489,6 +489,9 @@
   "readerSettings.themeSepia": "Sepia",
   "readerSettings.themeGray": "Gray",
   "readerSettings.themeDark": "Dark",
+  "readerSettings.adaptPdfColors": "Adapt page colors",
+  "readerSettings.adaptPdfColorsHintOn": "Keeps photos & figures natural",
+  "readerSettings.adaptPdfColorsHintOff": "Original white pages",
 
   "settings.title": "Settings",
   "settings.autoSaveSubtitle": "Changes save as you make them",
@@ -528,6 +531,8 @@
   "settings.reading.subtitle": "Defaults applied when you open a book",
   "settings.reading.defaultLayoutGroup": "Default layout",
   "settings.reading.pageTheme": "Page theme",
+  "settings.reading.adaptPdfColors": "Adapt PDF page colors",
+  "settings.reading.adaptPdfColorsHint": "Apply Sepia, Gray, and Dark to PDF pages while keeping images natural",
   "settings.reading.fontSizeRange": "{{min}}–{{max}} px",
   "settings.reading.decreaseFontSize": "Decrease font size",
   "settings.reading.increaseFontSize": "Increase font size",

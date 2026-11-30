@@ -65,6 +65,7 @@ function formatLineSpacing(val: number): string {
 export default function ReadingSettings({ settings, loading, save }: SettingsProps) {
   const { t } = useTranslation();
   const [readerTheme, setReaderTheme] = useState<ReaderTheme>(getDefaultReaderTheme());
+  const [adaptPdfColors, setAdaptPdfColors] = useState(true);
   const [fontFamily, setFontFamily] = useState("georgia");
   const [fontSize, setFontSize] = useState(26);
   const [lineSpacing, setLineSpacing] = useState(1.8);
@@ -76,6 +77,7 @@ export default function ReadingSettings({ settings, loading, save }: SettingsPro
   useEffect(() => {
     if (loading) return;
     setReaderTheme((settings.reader_theme as ReaderTheme) || getDefaultReaderTheme());
+    setAdaptPdfColors(settings.pdf_adapt_page_colors !== "false");
     if (settings.font_family) setFontFamily(settings.font_family);
     if (settings.font_size) {
       const parsed = Number.parseInt(settings.font_size, 10);
@@ -156,6 +158,23 @@ export default function ReadingSettings({ settings, loading, save }: SettingsPro
                 );
               })}
             </div>
+          </SettingsRow>
+
+          {/* Adapt PDF page colors */}
+          <SettingsRow
+            className="min-h-[73px] !px-[18px] bg-surface-tint/40"
+            title={<span className="text-[13.5px]">{t("settings.reading.adaptPdfColors")}</span>}
+            hint={<span className="text-[11.5px]">{t("settings.reading.adaptPdfColorsHint")}</span>}
+          >
+            <Switch
+              aria-label={t("settings.reading.adaptPdfColors")}
+              checked={adaptPdfColors}
+              trackClassName="w-[36px] h-[20px] p-[2px]"
+              onChange={(v) => {
+                setAdaptPdfColors(v);
+                void save("pdf_adapt_page_colors", String(v));
+              }}
+            />
           </SettingsRow>
 
           {/* Font */}

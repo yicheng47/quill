@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Sun, ScrollText, BookOpen, File, Files, Type } from "lucide-react";
 import Select from "./ui/Select";
 import Stepper from "./ui/Stepper";
+import Switch from "./ui/Switch";
 
 const themes = [
   {
@@ -80,6 +81,7 @@ export interface ReaderSettingsState {
   charSpacing: number; // percentage, 0 = normal
   wordSpacing: number; // percentage, 0 = normal
   margins: number; // pixels, 0 = none
+  pdfAdaptPageColors: boolean;
 }
 
 export function nudgeFontSize(fontSize: number, direction: 1 | -1): number {
@@ -98,9 +100,11 @@ export function nudgeIntRange(value: number, delta: number, min: number, max: nu
 export function getStoredReaderSettings(
   settings: ReaderSettingsState,
   hasFontSizeOverride: boolean,
+  hasPdfAdaptOverride = false,
 ): Partial<ReaderSettingsState> {
   const storedSettings: Partial<ReaderSettingsState> = { ...settings };
   if (!hasFontSizeOverride) delete storedSettings.fontSize;
+  if (!hasPdfAdaptOverride) delete storedSettings.pdfAdaptPageColors;
   return storedSettings;
 }
 
@@ -318,6 +322,42 @@ export default function ReaderSettings({
           );
         })}
       </div>
+
+      {/* Adapt page colors — PDF only, hidden on Original */}
+      {isPdf && settings.theme !== "original" && (
+        <div
+          className={`flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-[6px] border shrink-0 ${
+            settings.theme === "paper"
+              ? "bg-[#F7F0E1] border-[#E4D8BE]"
+              : "bg-surface-inset border-border-subtle"
+          }`}
+        >
+          <div className="flex flex-col gap-0.5 min-w-0">
+            <span
+              className={`text-[12.5px] font-medium leading-tight ${
+                settings.theme === "paper" ? "text-[#2B2116]" : "text-text-primary"
+              }`}
+            >
+              {t("readerSettings.adaptPdfColors")}
+            </span>
+            <span
+              className={`text-[10.5px] leading-tight ${
+                settings.theme === "paper" ? "text-[#7A6A55]" : "text-text-tertiary"
+              }`}
+            >
+              {settings.pdfAdaptPageColors
+                ? t("readerSettings.adaptPdfColorsHintOn")
+                : t("readerSettings.adaptPdfColorsHintOff")}
+            </span>
+          </div>
+          <Switch
+            aria-label={t("readerSettings.adaptPdfColors")}
+            checked={settings.pdfAdaptPageColors}
+            trackClassName="w-[34px] h-[20px] p-[2px]"
+            onChange={(v) => update({ pdfAdaptPageColors: v })}
+          />
+        </div>
+      )}
 
       <div className="h-px bg-border-subtle shrink-0" />
 

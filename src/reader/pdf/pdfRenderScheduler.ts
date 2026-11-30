@@ -69,7 +69,11 @@ export interface ScheduledRenderRequest {
 }
 
 export type ScheduledRenderResult =
-  | { status: "completed"; generation: number }
+  | {
+      status: "completed";
+      generation: number;
+      imageCoordinates?: ArrayLike<number> | null;
+    }
   | { status: "cancelled"; generation: number };
 
 interface QueuedRenderJob {
@@ -431,10 +435,12 @@ export class PdfRenderScheduler {
         return;
       }
 
+      const shouldRecordImages = !page.imageCoordinates;
       const task = page.render({
         canvas: job.canvas,
         viewport: job.viewport,
         transform: job.transform,
+        ...(shouldRecordImages ? { recordImages: true } : {}),
       });
       activeState.task = task;
 
@@ -453,7 +459,12 @@ export class PdfRenderScheduler {
         return;
       }
 
-      job.resolve({ status: "completed", generation: job.generation });
+      const imageCoordinates =
+        (page.imageCoordinates as ArrayLike<number> | null | undefined) ??
+        (task.imageCoordinates as ArrayLike<number> | null | undefined) ??
+        null;
+
+      job.resolve({ status: "completed", generation: job.generation, imageCoordinates });
     } catch (err) {
       if (
         this.disposed ||

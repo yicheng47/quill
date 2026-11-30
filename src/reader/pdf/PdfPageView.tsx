@@ -15,6 +15,11 @@ import {
   type RenderPriority,
 } from "./pdfRenderScheduler";
 import { findTextLayerMatchRange } from "./pdfTextMatch";
+import {
+  applyImageSafeDarkTransform,
+  resolvePdfThemeAppearance,
+  type PdfThemeAppearance,
+} from "./pdfTheme";
 
 export function buildPdfRowPlan(
   numPages: number,
@@ -83,6 +88,7 @@ export interface PdfPageViewOptions {
   linkService: PdfLinkServiceAdapter;
   selectionRegistry: PdfSelectionRegistry;
   getTheme: () => ReaderTheme;
+  getAdaptPdfColors?: () => boolean;
   getAnnotationsForPage: (pageNumber: number) => PdfHighlightOverlayItem[];
   onNaturalSizeMeasured?: (pageNumber: number, width: number, height: number) => void;
 }
@@ -119,6 +125,7 @@ export class PdfPageController {
   private readonly linkService: PdfLinkServiceAdapter;
   private readonly selectionRegistry: PdfSelectionRegistry;
   private readonly getTheme: () => ReaderTheme;
+  private readonly getAdaptPdfColors: () => boolean;
   private readonly getAnnotationsForPage: (pageNumber: number) => PdfHighlightOverlayItem[];
   private readonly onNaturalSizeMeasured?: (pageNumber: number, width: number, height: number) => void;
 
@@ -133,6 +140,7 @@ export class PdfPageController {
   private stagingCanvas: HTMLCanvasElement | null = null;
   private renderedCanvasKey: string | null = null;
   private pendingCanvasKey: string | null = null;
+  private displayedSurface: PdfThemeAppearance | null = null;
 
   private highlightSvg: SVGSVGElement | null = null;
   private hitBoxes: HitBoxEntry[] = [];
@@ -153,8 +161,40 @@ export class PdfPageController {
     this.linkService = options.linkService;
     this.selectionRegistry = options.selectionRegistry;
     this.getTheme = options.getTheme;
+    this.getAdaptPdfColors = options.getAdaptPdfColors ?? (() => true);
     this.getAnnotationsForPage = options.getAnnotationsForPage;
     this.onNaturalSizeMeasured = options.onNaturalSizeMeasured;
+  }
+
+  private getThemeAppearance(): PdfThemeAppearance {
+    return resolvePdfThemeAppearance(this.getTheme(), this.getAdaptPdfColors());
+  }
+
+  private getEffectiveDisplayedSurface(): PdfThemeAppearance {
+    return this.displayedSurface ?? this.getThemeAppearance();
+  }
+
+  private applyDisplayedSurface(surface: PdfThemeAppearance): void {
+    this.displayedSurface = surface;
+    this.container.dataset.pdfPageTheme = surface.effectivePageTheme;
+    this.container.dataset.pdfPageDark = String(surface.isDarkPage);
+    this.container.style.setProperty("--pdf-page-bg", surface.pageBg);
+    if (surface.canvasTint) {
+      this.container.dataset.pdfTint = surface.effectivePageTheme;
+      this.container.style.setProperty("--pdf-canvas-tint", surface.canvasTint);
+    } else {
+      delete this.container.dataset.pdfTint;
+      this.container.style.removeProperty("--pdf-canvas-tint");
+    }
+  }
+
+  private clearDisplayedSurface(): void {
+    this.displayedSurface = null;
+    delete this.container.dataset.pdfPageTheme;
+    delete this.container.dataset.pdfPageDark;
+    delete this.container.dataset.pdfTint;
+    this.container.style.removeProperty("--pdf-page-bg");
+    this.container.style.removeProperty("--pdf-canvas-tint");
   }
 
   get isMounted(): boolean {
@@ -183,6 +223,7 @@ export class PdfPageController {
     this.currentScale = scale;
     const gen = ++this.mountGeneration;
     this.container.dataset.mounted = "true";
+    this.applyDisplayedSurface(this.getThemeAppearance());
 
     this.scheduler.pinPage(this.pageNumber);
     this.container.style.setProperty("--scale-factor", String(scale));
@@ -238,6 +279,29 @@ export class PdfPageController {
     void this.renderCanvas(this.mountGeneration, viewport, priority);
   }
 
+  updateTheme(priority: RenderPriority): void {
+    if (!this.mounted) return;
+    const desired = this.getThemeAppearance();
+    if (!this.activeCanvas) {
+      this.applyDisplayedSurface(desired);
+      this.redrawHighlights();
+      if (this.page && this.viewport) {
+        void this.renderCanvas(this.mountGeneration, this.viewport, priority);
+      }
+      return;
+    }
+
+    // Keep tint, selection, and highlight palette tied to the currently displayed canvas
+    // across dark/light transitions until the replacement bitmap swaps in.
+    const displayedIsDark = this.displayedSurface?.isDarkPage ?? false;
+    if (displayedIsDark === desired.isDarkPage) {
+      this.applyDisplayedSurface(desired);
+      this.redrawHighlights();
+    }
+    if (!this.page || !this.viewport) return;
+    void this.renderCanvas(this.mountGeneration, this.viewport, priority);
+  }
+
   redrawHighlights(): void {
     if (!this.mounted || !this.highlightSvg || !this.viewport) return;
 
@@ -247,6 +311,7 @@ export class PdfPageController {
 
     const viewport = this.viewport;
     const theme = this.getTheme();
+    const { isDarkPage } = this.getEffectiveDisplayedSurface();
     const annotations = this.getAnnotationsForPage(this.pageNumber);
 
     for (const item of annotations) {
@@ -262,8 +327,12 @@ export class PdfPageController {
       if (viewportRects.length === 0) continue;
 
       const appearance = item.color.startsWith("#")
-        ? { fill: item.color, opacity: "0.45", mixBlendMode: "multiply" }
-        : resolveHighlightAppearance(item.color, theme, true);
+        ? {
+            fill: item.color,
+            opacity: "0.45",
+            mixBlendMode: isDarkPage ? "screen" : "multiply",
+          }
+        : resolveHighlightAppearance(item.color, theme, true, isDarkPage);
 
       const g = document.createElementNS(SVG_NS, "g");
       g.setAttribute("fill", appearance.fill);
@@ -370,6 +439,7 @@ export class PdfPageController {
 
     // Detach all page DOM layers while keeping the sized placeholder container.
     delete this.container.dataset.mounted;
+    this.clearDisplayedSurface();
     this.container.replaceChildren();
 
     this.scheduler.releasePage(this.pageNumber);
@@ -424,10 +494,18 @@ export class PdfPageController {
 
     const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
     const metrics = computeCanvasRenderMetrics(viewport.width, viewport.height, dpr);
-    const canvasKey = `${metrics.canvasWidth}x${metrics.canvasHeight}@${viewport.rotation}`;
+    const appearance = this.getThemeAppearance();
+    const canvasThemeMode = appearance.isDarkPage ? "dark" : "light";
+    const canvasKey = `${metrics.canvasWidth}x${metrics.canvasHeight}@${viewport.rotation}:${canvasThemeMode}`;
 
-    // Skip redundant canvas renders when effective pixel dimensions are already displayed or rendering.
-    if (this.activeCanvas && this.renderedCanvasKey === canvasKey && !this.stagingCanvas) {
+    // Skip redundant canvas renders when effective pixel dimensions and theme mode are already displayed or rendering.
+    if (this.activeCanvas && this.renderedCanvasKey === canvasKey) {
+      if (this.stagingCanvas) {
+        this.scheduler.cancelPage(this.pageNumber);
+        zeroCanvas(this.stagingCanvas);
+        this.stagingCanvas = null;
+        this.pendingCanvasKey = null;
+      }
       return;
     }
     if (this.stagingCanvas && this.pendingCanvasKey === canvasKey) {
@@ -471,7 +549,22 @@ export class PdfPageController {
         return;
       }
 
-      // Atomic double-buffered swap: attach new canvas, then release previous bitmap.
+      let committedSurface = this.getThemeAppearance();
+      let committedKey = canvasKey;
+      if (appearance.isDarkPage) {
+        const imageCoords =
+          result.imageCoordinates ??
+          (this.page?.imageCoordinates as ArrayLike<number> | null | undefined) ??
+          null;
+        const transformed = applyImageSafeDarkTransform(staging, imageCoords);
+        if (!transformed) {
+          // Canvas stays an untouched white bitmap if pixel remapping fails; fall back to light surface & highlights.
+          committedSurface = resolvePdfThemeAppearance(this.getTheme(), false);
+          committedKey = `${metrics.canvasWidth}x${metrics.canvasHeight}@${viewport.rotation}:light`;
+        }
+      }
+
+      // Atomic double-buffered swap: attach new canvas, commit displayed surface/highlights, then release previous bitmap.
       const previous = this.activeCanvas;
       this.canvasWrapper.append(staging);
       if (previous && previous !== staging) {
@@ -481,7 +574,9 @@ export class PdfPageController {
       this.activeCanvas = staging;
       this.stagingCanvas = null;
       this.pendingCanvasKey = null;
-      this.renderedCanvasKey = canvasKey;
+      this.renderedCanvasKey = committedKey;
+      this.applyDisplayedSurface(committedSurface);
+      this.redrawHighlights();
     } catch (err) {
       zeroCanvas(staging);
       if (this.stagingCanvas === staging) {

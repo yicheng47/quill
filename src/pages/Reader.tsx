@@ -43,6 +43,7 @@ import {
   getCurrentWindowLabel,
   getInitialReaderTheme,
   invoke,
+  listen,
   listenCurrentWindow,
   onWindowResized,
   setWindowBackgroundColor,
@@ -80,6 +81,7 @@ import {
   WORKSPACE_PADDING_X,
 } from "../lib/readerLayout";
 import PdfViewer from "../reader/pdf/PdfViewer";
+import { resolvePdfThemeAppearance } from "../reader/pdf/pdfTheme";
 import type {
   ReaderViewerHandle,
   TocChapter,
@@ -112,57 +114,8 @@ interface FoliateView extends HTMLElement {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
-export type PdfOverlay = { layers: React.CSSProperties[] } | null;
-
-function parseHexRgb(hex: string): [number, number, number] {
-  const clean = hex.replace(/^#/, "");
-  return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16),
-  ];
-}
-
-// Pre-divide ink by (1 - page) per sRGB channel so screen(page) lands black glyphs on `text` and white pages on `page`.
-function darkPdfInkColor(pageHex: string, textHex: string): string {
-  const page = parseHexRgb(pageHex);
-  const text = parseHexRgb(textHex);
-  return `#${page
-    .map((p, i) => {
-      const denom = 255 - p;
-      const channel = denom <= 0 ? 0 : ((text[i] - p) / denom) * 255;
-      return Math.max(0, Math.min(255, Math.round(channel)))
-        .toString(16)
-        .padStart(2, "0");
-    })
-    .join("")}`;
-}
-
-export function getPdfOverlays(theme: string): PdfOverlay {
-  switch (theme) {
-    case "paper": return { layers: [{
-      backgroundColor: getThemeStyles("paper").body,
-      mixBlendMode: "multiply",
-    }] };
-    case "quiet": return { layers: [{
-      backgroundColor: getThemeStyles("quiet").body,
-      mixBlendMode: "multiply",
-    }] };
-    case "dark": {
-      const dark = getThemeStyles("dark");
-      return { layers: [
-        { backgroundColor: "#ffffff", mixBlendMode: "difference" },
-        { backgroundColor: darkPdfInkColor(dark.body, dark.text), mixBlendMode: "multiply" },
-        { backgroundColor: dark.body, mixBlendMode: "screen" },
-      ] };
-    }
-    default: return null;
-  }
-}
-
-// PDF pages render as black ink on white beneath getPdfOverlays, which recolour the thumb with them.
-export function getReaderScrollbarVars(format: string, theme: ReaderTheme): Record<string, string> {
-  const ink = format === "pdf" ? "#000000" : getThemeStyles(theme).text;
+export function getReaderScrollbarVars(_format: string, theme: ReaderTheme): Record<string, string> {
+  const ink = getThemeStyles(theme).text;
   return { "--scrollbar-thumb": `${ink}33`, "--scrollbar-thumb-hover": `${ink}55` };
 }
 
@@ -302,6 +255,23 @@ function readInitialBookTheme(bookId: string | undefined): ReaderTheme {
     }
   }
   return normalizeReaderTheme(getInitialReaderTheme()) ?? "original";
+}
+
+function readInitialPdfAdaptPageColors(bookId: string | undefined): boolean {
+  if (bookId) {
+    try {
+      const raw = localStorage.getItem(`reader-settings-${bookId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { pdfAdaptPageColors?: unknown };
+        if (typeof parsed.pdfAdaptPageColors === "boolean") {
+          return parsed.pdfAdaptPageColors;
+        }
+      }
+    } catch {
+      // Ignore malformed localStorage state
+    }
+  }
+  return true;
 }
 
 // One-time migration of `reader-zoom-${bookId}` keys written by PR #199.
@@ -503,8 +473,16 @@ export default function Reader() {
     charSpacing: 0,
     wordSpacing: 0,
     margins: 0,
+    pdfAdaptPageColors: readInitialPdfAdaptPageColors(bookId),
   }));
   const [hasFontSizeOverride, setHasFontSizeOverride] = useState(false);
+  const [hasPdfAdaptOverride, setHasPdfAdaptOverride] = useState(false);
+  const hasPdfAdaptOverrideRef = useRef(hasPdfAdaptOverride);
+  hasPdfAdaptOverrideRef.current = hasPdfAdaptOverride;
+  const userTouchedPdfAdaptRef = useRef(false);
+  const bookFormatRef = useRef<Book["format"] | null>(null);
+  bookFormatRef.current = book?.format ?? null;
+  const dbSettingsLoaded = useRef(false);
 
   const settingsAnchorRef = useRef<HTMLButtonElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -665,6 +643,11 @@ export default function Reader() {
   useEffect(() => {
     if (!bookId) return;
     let cancelled = false;
+    dbSettingsLoaded.current = false;
+    hasPdfAdaptOverrideRef.current = false;
+    userTouchedPdfAdaptRef.current = false;
+    bookFormatRef.current = null;
+    setHasPdfAdaptOverride(false);
     setBook(null);
     setLoading(true);
     setBookReady(false);
@@ -714,14 +697,44 @@ export default function Reader() {
         if (!cancelled) setLoading(false);
       });
 
-    getAllSettings().then((globalSettings) => {
-      if (cancelled) return;
+    let settingsSeq = 0;
+
+    const applyGlobalSettingsSnapshot = (
+      g: Record<string, string>,
+      seq: number,
+      isInitial: boolean,
+    ) => {
+      if (cancelled || seq !== settingsSeq) return;
+      if (!isInitial) {
+        if (hasPdfAdaptOverrideRef.current) return;
+        if (bookFormatRef.current !== null && bookFormatRef.current !== "pdf") return;
+        const nextAdapt = g.pdf_adapt_page_colors !== "false";
+        setReaderSettings((prev) =>
+          prev.pdfAdaptPageColors === nextAdapt
+            ? prev
+            : { ...prev, pdfAdaptPageColors: nextAdapt },
+        );
+        return;
+      }
+
       const saved = localStorage.getItem(`reader-settings-${bookId}`);
-      const bookSettings = saved ? JSON.parse(saved) as Partial<ReaderSettingsState> : {};
-      const g = globalSettings;
+      let bookSettings: Partial<ReaderSettingsState> = {};
+      if (saved) {
+        try {
+          bookSettings = JSON.parse(saved) as Partial<ReaderSettingsState>;
+        } catch {
+          bookSettings = {};
+        }
+      }
       const globalFontSize = g.font_size ? parseInt(g.font_size) : readerSettingsRef.current.fontSize;
       globalFontSizeRef.current = globalFontSize;
+      const globalPdfAdapt = g.pdf_adapt_page_colors !== "false";
+      const hasSessionPdfAdapt = userTouchedPdfAdaptRef.current;
+      const hasStoredPdfAdapt = typeof bookSettings.pdfAdaptPageColors === "boolean";
+      const hasBookPdfAdapt = hasSessionPdfAdapt || hasStoredPdfAdapt;
+      hasPdfAdaptOverrideRef.current = hasBookPdfAdapt;
       setHasFontSizeOverride(bookSettings.fontSize !== undefined);
+      setHasPdfAdaptOverride(hasBookPdfAdapt);
       setReaderSettings((prev) => ({
         ...prev,
         theme: bookSettings.theme || (g.reader_theme as ReaderSettingsState["theme"]) || prev.theme,
@@ -734,6 +747,11 @@ export default function Reader() {
         charSpacing: bookSettings.charSpacing ?? (g.char_spacing ? parseInt(g.char_spacing) : prev.charSpacing),
         wordSpacing: bookSettings.wordSpacing ?? (g.word_spacing ? parseInt(g.word_spacing) : prev.wordSpacing),
         margins: bookSettings.margins ?? (g.margins ? parseInt(g.margins) : prev.margins),
+        pdfAdaptPageColors: hasSessionPdfAdapt
+          ? prev.pdfAdaptPageColors
+          : hasStoredPdfAdapt
+            ? bookSettings.pdfAdaptPageColors!
+            : globalPdfAdapt,
       }));
       const savedZoom = localStorage.getItem(`reader-zoom-${bookId}`);
       if (savedZoom === "fit") {
@@ -745,21 +763,50 @@ export default function Reader() {
         }
       }
       dbSettingsLoaded.current = true;
-    }).catch(() => {});
+    };
+
+    const fetchGlobalSettings = (isInitial: boolean) => {
+      const seq = ++settingsSeq;
+      getAllSettings()
+        .then((g) => applyGlobalSettingsSnapshot(g, seq, isInitial))
+        .catch(() => {});
+    };
+
+    // Subscribe before fetching initial settings so changes arriving while getBook() or the
+    // initial snapshot are in flight are never missed, and monotonic seq drops stale responses.
+    let unlistenSettings: (() => void) | undefined;
+    void listen("settings-changed", () => {
+      if (cancelled) return;
+      fetchGlobalSettings(!dbSettingsLoaded.current);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenSettings = fn;
+        }
+      })
+      .catch(() => {});
+
+    fetchGlobalSettings(true);
 
     return () => {
       cancelled = true;
+      unlistenSettings?.();
     };
   }, [bookId, resetHistoryState]);
 
   // Persist reader settings to localStorage when they change — only after load completes
   // to avoid overwriting saved values with defaults during initialization
-  const dbSettingsLoaded = useRef(false);
   useEffect(() => {
     if (!dbSettingsLoaded.current) return;
-    const storedSettings = getStoredReaderSettings(readerSettings, hasFontSizeOverride);
+    const storedSettings = getStoredReaderSettings(
+      readerSettings,
+      hasFontSizeOverride,
+      hasPdfAdaptOverride,
+    );
     localStorage.setItem(`reader-settings-${bookId}`, JSON.stringify(storedSettings));
-  }, [readerSettings, bookId, hasFontSizeOverride]);
+  }, [readerSettings, bookId, hasFontSizeOverride, hasPdfAdaptOverride]);
 
   // Persist per-book PDF zoom after load. Debounce to avoid thrashing during
   // rapid zoom-button clicks; only write once the user settles.
@@ -1230,6 +1277,12 @@ export default function Reader() {
     view.renderer.setAttribute("max-inline-size", `${Math.max(400, baseWidth - marginOffset)}px`);
   }, [readerSettings, book?.format, bookReady]);
 
+  // Redraw PDF highlight overlays when theme or page color adaptation changes.
+  useEffect(() => {
+    if (book?.format !== "pdf" || !bookReady) return;
+    viewerHandleRef.current?.redrawAnnotations();
+  }, [book?.format, bookReady, readerSettings.theme, readerSettings.pdfAdaptPageColors]);
+
   const zoomRef = useRef<number | "fit">(zoom);
   zoomRef.current = zoom;
 
@@ -1405,6 +1458,11 @@ export default function Reader() {
   const handleReaderSettingsChange = useCallback((settings: ReaderSettingsState) => {
     if (settings.fontSize !== readerSettingsRef.current.fontSize) {
       setHasFontSizeOverride(true);
+    }
+    if (settings.pdfAdaptPageColors !== readerSettingsRef.current.pdfAdaptPageColors) {
+      userTouchedPdfAdaptRef.current = true;
+      hasPdfAdaptOverrideRef.current = true;
+      setHasPdfAdaptOverride(true);
     }
     setReaderSettings(settings);
   }, []);
@@ -1802,10 +1860,15 @@ export default function Reader() {
           ? t("reader.pageOf", { current: pageInfo.current, total: pageInfo.total })
           : `${progress}%`;
 
+  const pdfAppearance = resolvePdfThemeAppearance(
+    readerSettings.theme,
+    readerSettings.pdfAdaptPageColors,
+  );
+
   const paperSurfaceStyle: React.CSSProperties = {
     backgroundColor:
-      book.format === "pdf" && readerSettings.theme === "original"
-        ? "#EFEBF7"
+      book.format === "pdf"
+        ? pdfAppearance.gutterBg
         : paperStyles.body,
     borderColor: paperStyles.border,
     color: paperStyles.text,
@@ -1969,9 +2032,7 @@ export default function Reader() {
             style={{
               backgroundColor:
                 book.format === "pdf"
-                  ? readerSettings.theme === "original"
-                    ? "#EFEBF7"
-                    : "#ffffff"
+                  ? pdfAppearance.gutterBg
                   : paperStyles.body,
               filter: `brightness(${readerSettings.brightness / 100})`,
             }}
@@ -1980,8 +2041,7 @@ export default function Reader() {
               <div
                 className="w-full flex-1 min-h-0"
                 style={{
-                  backgroundColor:
-                    readerSettings.theme === "original" ? "#EFEBF7" : "#ffffff",
+                  backgroundColor: pdfAppearance.gutterBg,
                 }}
               >
                 {book.available !== false && !initError && (
@@ -1995,6 +2055,7 @@ export default function Reader() {
                     pageColumns={readerSettings.pageColumns}
                     zoom={zoom}
                     theme={readerSettings.theme}
+                    adaptPdfColors={readerSettings.pdfAdaptPageColors}
                     onReady={handlePdfReady}
                     onRelocate={handlePdfRelocate}
                     onFitPercentChange={handlePdfFitPercentChange}
@@ -2014,17 +2075,6 @@ export default function Reader() {
               />
             )}
           </div>
-          {book.format === "pdf" && (() => {
-            const overlay = getPdfOverlays(readerSettings.theme);
-            if (!overlay) return null;
-            return overlay.layers.map((style, i) => (
-              <div
-                key={i}
-                className="z-10 pointer-events-none absolute inset-0"
-                style={style}
-              />
-            ));
-          })()}
 
           {initError && (
             <div className="absolute inset-0 z-20 flex items-center justify-center bg-paper/95">
