@@ -109,6 +109,8 @@ struct DeviceInjectedState {
     account_token: Option<Arc<dyn OpaqueAccountToken>>,
     /// Optional injected error returned by `current_account_token()`.
     account_token_error: Option<IcloudError>,
+    /// Optional hook invoked during `current_account_token()` (outside lock).
+    account_token_hook: Option<ObserverStartHook>,
     /// Relative paths evicted/placeholder on THIS device specifically.
     evicted_paths: BTreeSet<String>,
     /// Relative paths with stale local copy (`DownloadAvailability::Downloaded`).
@@ -163,6 +165,7 @@ impl Default for DeviceInjectedState {
         Self {
             account_token: None,
             account_token_error: None,
+            account_token_hook: None,
             evicted_paths: BTreeSet::new(),
             stale_downloaded_paths: BTreeSet::new(),
             downloading_paths: BTreeSet::new(),
@@ -361,6 +364,13 @@ impl InjectedIcloudBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .account_token_error = err;
+    }
+
+    pub fn set_account_token_hook(&self, hook: Option<ObserverStartHook>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .account_token_hook = hook;
     }
 
     pub fn set_metadata_gathering_finished(&self, finished: bool) {
@@ -623,6 +633,15 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
     }
 
     fn current_account_token(&self) -> Result<Option<Arc<dyn OpaqueAccountToken>>, IcloudError> {
+        let hook = self
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .account_token_hook
+            .clone();
+        if let Some(h) = hook {
+            h();
+        }
         let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = dev.account_token_error {
             return Err(err.clone());

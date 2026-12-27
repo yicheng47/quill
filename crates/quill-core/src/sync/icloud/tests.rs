@@ -5500,6 +5500,8 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     let (core_b, host_b) = boot_test_core(&dir.path().join("core-b"));
     let (token_b, bound_b, resolved_b) =
         capture_and_bind(&core_b.db, &core_b.secrets, backend.as_ref(), lib.clone());
+    let bound_b_clone = Arc::clone(&bound_b);
+    let resolved_b_clone = resolved_b.clone();
     let prov_b = build_provider(
         Arc::clone(&backend),
         resolved_b,
@@ -5554,7 +5556,9 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
         DestinationStatus::Active
     );
 
-    // Clear fault and retry disconnect -> succeeds cleanly!
+    // Clear fault, then verify that a pending disconnect retry blocked on the
+    // DB writer reserves `Stopping` and refuses concurrent `attach()` BEFORE
+    // finishing cleanly!
     core_b
         .db
         .conn
@@ -5562,8 +5566,51 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
         .unwrap()
         .execute_batch("DROP TRIGGER fail_sync_dest_disconnect;")
         .unwrap();
+    let (tx_b_lock, rx_b_lock) = std::sync::mpsc::channel();
+    let release_b_db = Arc::new(Barrier::new(2));
+    let release_b_db_t = Arc::clone(&release_b_db);
+    let db_b_holder = core_b.db.clone();
+    let locker_b = std::thread::spawn(move || {
+        let _guard = db_b_holder.conn.lock().unwrap();
+        let _ = tx_b_lock.send(());
+        release_b_db_t.wait();
+    });
+    rx_b_lock
+        .recv_timeout(Duration::from_secs(2))
+        .expect("locker_b must acquire db.conn");
+
+    let worker_b_retry = Arc::clone(&core_b.sync_worker);
+    let retry_disc_thread =
+        std::thread::spawn(move || worker_b_retry.disconnect(Duration::from_secs(2)));
+    assert!(
+        wait_until(Duration::from_secs(2), || core_b.sync_worker.is_stopping()),
+        "pending disconnect retry must hold RuntimeSlot::Stopping while blocked on DB"
+    );
+    let prov_b_overlap = build_provider(
+        Arc::clone(&backend),
+        resolved_b_clone,
+        lib.clone(),
+        bound_b_clone,
+        dir.path().join("stage-b-overlap"),
+    );
+    let retry_overlap_err = core_b
+        .sync_worker
+        .attach(
+            token_b.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_b_overlap,
+            default_fast_worker_config(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(retry_overlap_err, IcloudError::Io { ref code } if code == "previous_worker_still_stopping"),
+        "attach during blocked pending disconnect retry must fail with previous_worker_still_stopping, got {retry_overlap_err:?}"
+    );
+    release_b_db.wait();
+    locker_b.join().unwrap();
     assert_eq!(
-        core_b.sync_worker.disconnect(Duration::from_secs(2)).unwrap(),
+        retry_disc_thread.join().unwrap().unwrap(),
         ShutdownOutcome::NotRunning
     );
     assert_eq!(core_b.sync_worker.status().state, WorkerState::Disconnected);
@@ -5686,7 +5733,7 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     let prov_e = build_provider(
         Arc::clone(&backend),
         resolved_d,
-        lib,
+        lib.clone(),
         bound_d,
         dir.path().join("stage-e"),
     );
@@ -5732,8 +5779,77 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
         DestinationStatus::Active
     );
 
+    // Part F: Block existing provider's `verify_or_pause_account_in_db`
+    // preflight via `backend.set_account_token_hook`, call `shutdown()`, then
+    // release the check -> MUST abort attach cleanly with zero active runtime,
+    // zero observers, and zero launch pass!
+    let (core_f, _host_f) = boot_test_core(&dir.path().join("core-f"));
+    let (token_f, bound_f, resolved_f) =
+        capture_and_bind(&core_f.db, &core_f.secrets, backend.as_ref(), lib.clone());
+    seed_book_with_files(
+        &core_f.db,
+        "book-preflight-abort",
+        BookFormat::Epub,
+        "Preflight Book",
+        "Author P",
+        b"PK\x03\x04preflight-abort-bytes",
+        None,
+        5,
+        Some("epubcfi(/6/2!/1)"),
+    );
+    let prov_f = build_provider(
+        Arc::clone(&backend),
+        resolved_f,
+        lib,
+        bound_f,
+        dir.path().join("stage-f"),
+    );
+    let (tx_pf, rx_pf) = std::sync::mpsc::channel();
+    let tx_pf_slot = Arc::new(Mutex::new(Some(tx_pf)));
+    let release_pf = Arc::new(Barrier::new(2));
+    let tx_pf_h = Arc::clone(&tx_pf_slot);
+    let release_pf_h = Arc::clone(&release_pf);
+    backend.set_account_token_hook(Some(Arc::new(move || {
+        if let Some(tx) = tx_pf_h.lock().unwrap().take() {
+            let _ = tx.send(());
+            release_pf_h.wait();
+        }
+    })));
+    let worker_f = Arc::clone(&core_f.sync_worker);
+    let attach_f_thread = std::thread::spawn(move || {
+        worker_f.attach(
+            token_f,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_f,
+            SyncWorkerConfig {
+                run_launch_pass: true,
+                ..default_fast_worker_config()
+            },
+        )
+    });
+    rx_pf
+        .recv_timeout(Duration::from_secs(2))
+        .expect("attach must enter verify_or_pause_account_in_db preflight");
+
+    let shut_f_out = core_f.sync_worker.shutdown(Duration::from_millis(120));
+    assert_eq!(shut_f_out, ShutdownOutcome::TimedOut);
+
+    release_pf.wait();
+    assert_eq!(
+        attach_f_thread.join().unwrap(),
+        Err(IcloudError::Cancelled),
+        "shutdown during preflight must cancel attach before installing worker"
+    );
+    backend.set_account_token_hook(None);
+    assert!(!core_f.sync_worker.is_active());
+    assert_eq!(backend.active_observer_count(), 0);
+    assert_eq!(core_f.sync_worker.status().state, WorkerState::Disabled);
+    assert_eq!(core_f.sync_worker.status().completed_passes, 0);
+
     core.shutdown();
     core_b.shutdown();
     core_c.shutdown();
     core_d.shutdown();
+    core_f.shutdown();
 }
