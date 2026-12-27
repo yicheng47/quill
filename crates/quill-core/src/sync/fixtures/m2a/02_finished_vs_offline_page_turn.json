@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "id": "finished_vs_offline_page_turn",
+  "description": "Marking a 42% book finished on one device while another turns pages offline retains both complete positions without mixing fields and projects Finished first.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 1
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {
+      "book-dune": {
+        "book_id": "book-dune",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 42,
+                "locator": "epubcfi(/6/14!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {}
+  },
+  "edits": [
+    {
+      "kind": "mark_finished",
+      "replica": "mac_a",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-dune",
+      "progress": 55,
+      "locator": "epubcfi(/6/18!/4/2/1:0)"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_b", "mac_a", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 2,
+      "mac_b": 1
+    },
+    "state": {
+      "reading_states": {
+        "book-dune": {
+          "book_id": "book-dune",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 55,
+                  "locator": "epubcfi(/6/18!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              },
+              {
+                "value": {
+                  "status": "finished",
+                  "progress": 100,
+                  "locator": "epubcfi(/6/14!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 2
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {}
+    },
+    "projected": {
+      "reading_states": {
+        "book-dune": {
+          "projected": {
+            "status": "finished",
+            "progress": 100,
+            "locator": "epubcfi(/6/14!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "10000000-0000-4000-8000-000000000001",
+              "counter": 2
+            }
+          ],
+          "alternates": [
+            {
+              "position": {
+                "status": "reading",
+                "progress": 55,
+                "locator": "epubcfi(/6/18!/4/2/1:0)"
+              },
+              "authors": [
+                {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                }
+              ]
+            }
+          ],
+          "has_conflict": true
+        }
+      },
+      "highlights": {}
+    }
+  }
+}

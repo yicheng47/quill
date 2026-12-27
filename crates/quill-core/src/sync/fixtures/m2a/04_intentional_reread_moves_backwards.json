@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "id": "intentional_reread_moves_backwards",
+  "description": "A causally later intentional reread supersedes Finished at 100% and moves progress and locator backwards cleanly.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {
+      "book-dune": {
+        "book_id": "book-dune",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "finished",
+                "progress": 100,
+                "locator": "epubcfi(/6/28!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {
+                "10000000-0000-4000-8000-000000000001": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {}
+  },
+  "edits": [
+    {
+      "kind": "reread_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-dune",
+      "progress": 12,
+      "locator": "epubcfi(/6/6!/4/2/1:0)"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_a", "mac_b", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 2,
+      "mac_b": 1
+    },
+    "state": {
+      "reading_states": {
+        "book-dune": {
+          "book_id": "book-dune",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 12,
+                  "locator": "epubcfi(/6/6!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {}
+    },
+    "projected": {
+      "reading_states": {
+        "book-dune": {
+          "projected": {
+            "status": "reading",
+            "progress": 12,
+            "locator": "epubcfi(/6/6!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "7fffffff-0000-4000-8000-000000000002",
+              "counter": 1
+            }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {}
+    }
+  }
+}
