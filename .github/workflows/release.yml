@@ -103,11 +103,12 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD PROVISIONING_PROFILE APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             test -n "${!var}" || { echo "error: missing required secret $var" >&2; exit 1; }
           done
 
@@ -122,13 +123,17 @@ jobs:
       - name: Build Electron and renderer bundles
         run: npm run build
 
-      - name: Prepare Apple certificate
+      - name: Prepare Apple certificate and provisioning profile
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
         run: |
           cert_path="$RUNNER_TEMP/apple-cert.p12"
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_path"
           test -s "$cert_path"
+          mkdir -p build
+          printf '%s' "$PROVISIONING_PROFILE" | base64 --decode > build/embedded.provisionprofile
+          test -s build/embedded.provisionprofile
           echo "CSC_CERT_PATH=$cert_path" >> "$GITHUB_ENV"
 
       - name: Download production offline dictionary
@@ -154,7 +159,7 @@ jobs:
           version="${{ needs.prepare.outputs.version }}"
           arch="${{ matrix.arch }}"
           app="dist-electron/${{ matrix.mac_dir }}/Quill.app"
-          node scripts/validate-pack.mjs --platform darwin --arch "$arch" --require-app-update true
+          node scripts/validate-pack.mjs --platform darwin --arch "$arch" --require-app-update true --expect-provisioning-profile true
           test ! -e "$app/Contents/Resources/app.asar.unpacked"
           test ! -e dist-electron/latest.json
           test -s "dist-electron/Quill-${version}-${arch}.dmg"
@@ -175,22 +180,65 @@ jobs:
             test "$team" = "$APPLE_TEAM_ID" || { echo "error: unexpected TeamIdentifier ($team) on $bin" >&2; exit 1; }
           done
 
-          test ! -e "$app/Contents/embedded.provisionprofile"
+          test -s "$app/Contents/embedded.provisionprofile"
 
-          app_ent=$(codesign -d --entitlements :- "$app")
-          if printf '%s\n' "$app_ent" | grep -Eq 'com\.apple\.developer\.(icloud|ubiquity)|com\.apple\.application-identifier'; then
-            echo "error: app $app must not carry iCloud, ubiquity, or application-identifier entitlements" >&2
-            exit 1
-          fi
+          python3 - "$app" "$APPLE_TEAM_ID" <<'PY'
+          import glob, os, plistlib, subprocess, sys
 
-          for helper in "$app"/Contents/Frameworks/Quill\ Helper*.app; do
-            test -d "$helper" || continue
-            helper_ent=$(codesign -d --entitlements :- "$helper")
-            if printf '%s\n' "$helper_ent" | grep -Eq 'com\.apple\.developer\.(icloud|ubiquity)|com\.apple\.application-identifier'; then
-              echo "error: helper $helper must not carry iCloud, ubiquity, or application-identifier entitlements" >&2
-              exit 1
-            fi
-          done
+          app, team_id = sys.argv[1], sys.argv[2]
+
+          def read_entitlements(target):
+              raw = subprocess.check_output(
+                  ["codesign", "-d", "--entitlements", "-", "--xml", target],
+                  stderr=subprocess.DEVNULL,
+              )
+              return plistlib.loads(raw) if raw.strip() else {}
+
+          restricted_prefixes = (
+              "com.apple.developer.icloud",
+              "com.apple.developer.ubiquity",
+              "com.apple.application-identifier",
+              "com.apple.developer.team-identifier",
+          )
+
+          app_ent = read_entitlements(app)
+          expected = {
+              "com.apple.application-identifier": f"{team_id}.com.wycstudios.quill",
+              "com.apple.developer.team-identifier": team_id,
+              "com.apple.developer.icloud-services": ["CloudDocuments"],
+              "com.apple.developer.icloud-container-identifiers": ["iCloud.com.wycstudios.quill"],
+              "com.apple.developer.ubiquity-container-identifiers": ["iCloud.com.wycstudios.quill"],
+              "com.apple.developer.icloud-container-environment": "Production",
+          }
+          actual_restricted = {
+              k: v for k, v in app_ent.items() if k.startswith(restricted_prefixes)
+          }
+          if actual_restricted != expected:
+              extra = sorted(set(actual_restricted) - set(expected))
+              missing = sorted(set(expected) - set(actual_restricted))
+              mismatched = sorted(
+                  k for k in expected if k in actual_restricted and actual_restricted[k] != expected[k]
+              )
+              raise SystemExit(
+                  f"error: main app restricted entitlements mismatch (extra={extra}, missing={missing}, mismatched={mismatched})"
+              )
+
+          helpers = sorted(glob.glob(os.path.join(app, "Contents", "Frameworks", "Quill Helper*.app")))
+          if not helpers:
+              raise SystemExit(f"error: no Quill Helper*.app bundles found under {app}")
+
+          isolated_targets = [
+              *helpers,
+              os.path.join(app, "Contents", "Resources", "quill-mcp"),
+              os.path.join(app, "Contents", "Resources", "libpdfium.dylib"),
+              os.path.join(app, "Contents", "Resources", "quill-node", "index.node"),
+          ]
+          for target in isolated_targets:
+              ent = read_entitlements(target)
+              forbidden = [k for k in ent if k.startswith(restricted_prefixes)]
+              if forbidden:
+                  raise SystemExit(f"error: {target} must not carry restricted entitlements: {forbidden}")
+          PY
 
           mkdir -p dist-electron/stage
           cp "dist-electron/Quill-${version}-${arch}.dmg" dist-electron/stage/
@@ -203,7 +251,7 @@ jobs:
 
       - name: Clean up signing secrets from runner workspace
         if: always()
-        run: rm -f "$RUNNER_TEMP/apple-cert.p12"
+        run: rm -f "$RUNNER_TEMP/apple-cert.p12" build/embedded.provisionprofile
 
       - name: Upload macOS artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4

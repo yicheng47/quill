@@ -37,7 +37,12 @@ jobs:
           export SMOKE_DIR
           node -e '
           const path = require("path");
-          const { QuillCore, resolveDefaultLogDir } = require("./crates/quill-node/index.node");
+          const {
+            QuillCore,
+            probeIcloudContainer,
+            probeIcloudContainerSync,
+            resolveDefaultLogDir,
+          } = require("./crates/quill-node/index.node");
           const tmp = process.env.SMOKE_DIR;
           (async () => {
             const core = await QuillCore.boot({
@@ -49,7 +54,27 @@ jobs:
             await core.dispatch("set_setting", JSON.stringify({ key: "theme", value: "dark" }));
             const theme = JSON.parse(await core.dispatch("get_setting", JSON.stringify({ key: "theme" })));
             const roots = await core.allowedMediaRoots();
-            if (theme !== "dark" || !Array.isArray(roots) || roots.length === 0 || !resolveDefaultLogDir(true)) {
+            const devProbe = await probeIcloudContainer(true);
+            const nonDevProbe = await probeIcloudContainer(false);
+            const syncDevProbe = probeIcloudContainerSync(true);
+            const syncNonDevProbe = probeIcloudContainerSync(false);
+            const expectedNonDevStatus = process.platform === "darwin" ? "refused_unbundled" : "unsupported_platform";
+            if (
+              theme !== "dark" ||
+              !Array.isArray(roots) ||
+              roots.length === 0 ||
+              !resolveDefaultLogDir(true) ||
+              devProbe.status !== "refused_in_dev" ||
+              devProbe.containerId !== "iCloud.com.wycstudios.quill" ||
+              devProbe.offMainThread !== true ||
+              nonDevProbe.status !== expectedNonDevStatus ||
+              nonDevProbe.containerId !== "iCloud.com.wycstudios.quill" ||
+              syncDevProbe.status !== "refused_in_dev" ||
+              syncDevProbe.containerId !== "iCloud.com.wycstudios.quill" ||
+              syncDevProbe.offMainThread !== true ||
+              syncNonDevProbe.status !== expectedNonDevStatus ||
+              syncNonDevProbe.containerId !== "iCloud.com.wycstudios.quill"
+            ) {
               process.exit(1);
             }
           })();

@@ -7,10 +7,12 @@
 //!   lossless writer rotation (M3a).
 //! - `capture`: durable incremental SQLite local history capture and initial
 //!   library seeding (M3a).
+//! - `icloud_probe`: isolated opt-in macOS ubiquity container resolution check (M4a).
 
 pub mod blob;
 pub mod capture;
 pub mod device;
+pub mod icloud_probe;
 pub mod identity;
 pub mod merge;
 

@@ -117,6 +117,27 @@ if (platform === "darwin") {
     }
   }
 
+  const profilePath = path.join(contentsDir, "embedded.provisionprofile");
+  const expectProfile = args["expect-provisioning-profile"] === "true";
+  if (expectProfile) {
+    if (!fs.existsSync(profilePath) || fs.statSync(profilePath).size === 0) {
+      throw new Error(`Missing or empty embedded provisioning profile at ${profilePath}`);
+    }
+  } else if (fs.existsSync(profilePath)) {
+    throw new Error(`Unexpected embedded provisioning profile found in unsigned/unprofiled bundle at ${profilePath}`);
+  }
+
+  const frameworksDir = path.join(contentsDir, "Frameworks");
+  if (fs.existsSync(frameworksDir)) {
+    for (const entry of fs.readdirSync(frameworksDir)) {
+      if (!entry.startsWith("Quill Helper") || !entry.endsWith(".app")) continue;
+      const helperProfile = path.join(frameworksDir, entry, "Contents", "embedded.provisionprofile");
+      if (fs.existsSync(helperProfile)) {
+        throw new Error(`Helper bundle must not contain an embedded provisioning profile: ${helperProfile}`);
+      }
+    }
+  }
+
   const dictDbPath = path.join(resourcesDir, "dict.db");
   const appUpdateYmlPath = path.join(resourcesDir, "app-update.yml");
   if (args["require-app-update"] === "true") {

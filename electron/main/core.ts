@@ -32,6 +32,12 @@ export interface QuillCoreInstance {
   shutdown(): void;
 }
 
+export interface IcloudProbeOutcome {
+  status: string;
+  containerId: string;
+  offMainThread: boolean;
+}
+
 interface QuillNodeModule {
   QuillCore: {
     boot(
@@ -40,6 +46,8 @@ interface QuillNodeModule {
     ): Promise<QuillCoreInstance>;
   };
   resolveDefaultLogDir(isDev: boolean): string;
+  probeIcloudContainer(isDev: boolean): Promise<IcloudProbeOutcome>;
+  probeIcloudContainerSync(isDev: boolean): IcloudProbeOutcome;
 }
 
 const require = createRequire(import.meta.url);
@@ -82,6 +90,10 @@ function getModule(): QuillNodeModule {
 
 export function getLogDir(isDev: boolean): string {
   return getModule().resolveDefaultLogDir(isDev);
+}
+
+export function probeIcloudContainerSync(isDev: boolean): IcloudProbeOutcome {
+  return getModule().probeIcloudContainerSync(isDev);
 }
 
 export async function bootQuillCore(callbacks: HostCallbacks): Promise<QuillCoreInstance> {
