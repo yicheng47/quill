@@ -1,0 +1,362 @@
+{
+  "cases": [
+    {
+      "id": "01_unsupported_format_version",
+      "description": "Manifest carrying unsupported format_version 3 with a future field fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "01_unsupported_format_version.json",
+      "extra_objects": {},
+      "expected_error_tag": "unsupported_format_version"
+    },
+    {
+      "id": "02_unsupported_protection_mode",
+      "description": "Manifest carrying unsupported protection_mode fails closed without fallback.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "02_unsupported_protection_mode.json",
+      "extra_objects": {},
+      "expected_error_tag": "unsupported_protection_mode"
+    },
+    {
+      "id": "03_chunk_digest_mismatch",
+      "description": "Chunk with matching byte length but mutated content fails SHA-256 verification.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "03_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-3d3031ddfaa67ac65d52e7e8819d230d2d269ee2bad9c7ba07a782fddf09a678.json": "03_catalog.json",
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-f3bf5e227c23d56fc3353fceb4888dddd5815bac3a941715d336f0782323a86d.json": "03_reading_state_flipped.json"
+      },
+      "expected_error_tag": "digest_mismatch"
+    },
+    {
+      "id": "04_chunk_length_mismatch",
+      "description": "Chunk whose actual byte length differs from manifest declaration fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "04_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-3d3031ddfaa67ac65d52e7e8819d230d2d269ee2bad9c7ba07a782fddf09a678.json": "04_catalog.json",
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-f3bf5e227c23d56fc3353fceb4888dddd5815bac3a941715d336f0782323a86d.json": "04_reading_state_longer.json"
+      },
+      "expected_error_tag": "byte_length_mismatch"
+    },
+    {
+      "id": "05_blob_digest_mismatch",
+      "description": "Shared blob with matching length but corrupt SHA-256 fails closed.",
+      "kind": "blob_verify",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "",
+      "extra_objects": {},
+      "blob_key": "v2/libraries/lib-neg-01/blobs/sha256-acfec1912d5e48699cf6ad2f6af3a5e3c99d713f7ea784acdbd64a0838f36b65",
+      "blob_file": "05_tampered_blob.bin",
+      "blob_expected_digest": "sha256:acfec1912d5e48699cf6ad2f6af3a5e3c99d713f7ea784acdbd64a0838f36b65",
+      "blob_expected_length": 21,
+      "expected_error_tag": "digest_mismatch"
+    },
+    {
+      "id": "06_blob_length_mismatch",
+      "description": "Truncated shared blob fails byte-length verification.",
+      "kind": "blob_verify",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "",
+      "extra_objects": {},
+      "blob_key": "v2/libraries/lib-neg-01/blobs/sha256-acfec1912d5e48699cf6ad2f6af3a5e3c99d713f7ea784acdbd64a0838f36b65",
+      "blob_file": "06_truncated_blob.bin",
+      "blob_expected_digest": "sha256:acfec1912d5e48699cf6ad2f6af3a5e3c99d713f7ea784acdbd64a0838f36b65",
+      "blob_expected_length": 21,
+      "expected_error_tag": "byte_length_mismatch"
+    },
+    {
+      "id": "07_cross_library_chunk",
+      "description": "Chunk envelope authored for lib-other-99 placed into lib-neg-01 fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "07_cross_library_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-41f28ce0f1246a5e52e22c5d57c3133a2edad24f959d910f8668e14a8f91275c.json": "07_cross_library_chunk.json"
+      },
+      "expected_error_tag": "cross_library_object"
+    },
+    {
+      "id": "08_cross_writer_chunk",
+      "description": "Chunk envelope owned by writer B referenced by writer A fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "08_cross_writer_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-b74924cc80035fbbb9043a0df5f46424937b67c62a59043bf1a8b974d90c6eda.json": "08_cross_writer_chunk.json"
+      },
+      "expected_error_tag": "cross_writer_object"
+    },
+    {
+      "id": "09_misplaced_manifest_generation",
+      "description": "Generation-1 manifest body placed at generation-2 manifest key fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000002.json",
+      "manifest_file": "09_misplaced_gen1_at_gen2.json",
+      "extra_objects": {},
+      "expected_error_tag": "misplaced_object"
+    },
+    {
+      "id": "10_invalid_object_key_traversal",
+      "description": "Object key containing '..' traversal segment fails closed.",
+      "kind": "object_key",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/../lib-other/blobs/sha256-0000000000000000000000000000000000000000000000000000000000000000",
+      "manifest_file": "",
+      "extra_objects": {},
+      "expected_error_tag": "invalid_object_key"
+    },
+    {
+      "id": "11_nested_duplicate_keys",
+      "description": "Duplicate key inside nested supersedes object fails closed before map insertion.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "11_nested_dup_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-875034900423a317774ca7a47ee3a9a6e9b7854bec97f0afc538a3963103d1a6.json": "11_nested_dup_chunk.json"
+      },
+      "expected_error_tag": "duplicate_json_key"
+    },
+    {
+      "id": "12_escaped_duplicate_keys",
+      "description": "Duplicate map key disguised with \\uXXXX escape fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "12_escaped_dup_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-1a1026e9acfda8db8ee19c1b0c5b82a88b8474f752a3cc4df27763ec56a56770.json": "12_escaped_dup_chunk.json"
+      },
+      "expected_error_tag": "duplicate_json_key"
+    },
+    {
+      "id": "13_invalid_wire_id_non_ascii",
+      "description": "Non-ASCII entity ID in map key fails closed before map insertion.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "13_non_ascii_id_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-9e620b0f30fffdae5a814585f0c29e66b42e5ce279797f96c4637cbe4ff439bf.json": "13_non_ascii_id_chunk.json"
+      },
+      "expected_error_tag": "invalid_entity_id"
+    },
+    {
+      "id": "14_non_canonical_uppercase_writer_uuid",
+      "description": "Uppercase writer UUID in author.writer fails closed without normalizing.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "14_upper_writer_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-92d8653da004690c0e9ad3883c6a311e8b83759c4d1dae370263e1603d1fc9d0.json": "14_upper_writer_chunk.json"
+      },
+      "expected_error_tag": "invalid_writer_id"
+    },
+    {
+      "id": "15_non_positive_counter",
+      "description": "Authoring counter 0 fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "15_zero_counter_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-faed303c8af538e0a7d2773927512bad3b302b7af1ef5bdda3798fdba1fec395.json": "15_zero_counter_chunk.json"
+      },
+      "expected_error_tag": "non_positive_value"
+    },
+    {
+      "id": "16_integer_overflow_above_i64_max",
+      "description": "Generation i64::MAX + 1 fails exact integer bounds check.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "16_integer_overflow_manifest.json",
+      "extra_objects": {},
+      "expected_error_tag": "integer_out_of_bounds"
+    },
+    {
+      "id": "17_fractional_json_number",
+      "description": "Fractional number 1.0 fails exact integer validation.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "17_fractional_number_manifest.json",
+      "extra_objects": {},
+      "expected_error_tag": "non_integer_json_number"
+    },
+    {
+      "id": "18_forbidden_private_field",
+      "description": "Catalog book injecting local file_path fails closed via deny_unknown_fields.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "18_forbidden_private_field_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-f0985e241bec382fcf722bb818a71d9215687e10459d877e30007caa3a31a299.json": "18_forbidden_private_field_chunk.json"
+      },
+      "expected_error_tag": "malformed_json"
+    },
+    {
+      "id": "19_duplicate_cross_chunk_chat",
+      "description": "Same chat_id present in two different per-book chat chunks fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "19_dup_chat_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-0fa6c948b99911ce18a084f6b6a9ef6e0a5c8fbcb86c051b6c2038737418d1c5.json": "19_dup_chat_a.json",
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-fdf53958a60328f57e1bbf6786903be6260708d892cc2b980301d84f9792af9b.json": "19_dup_chat_b.json"
+      },
+      "expected_error_tag": "duplicate_cross_chunk_record"
+    },
+    {
+      "id": "20_misplaced_orphan_chat_message",
+      "description": "Orphan chat message referencing a chat present in chat_histories fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "20_misplaced_orphan_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-d3c53adca8433ea47ee378705ff97e51ca79d3f9bd2e1ed20b37920550a340d4.json": "20_misplaced_orphan_chat.json",
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/orphan_chats/sha256-5003f0d58aaaeeee7f6910899542b2c793594a75acbd1593d8810c7fd871391a.json": "20_misplaced_orphan_msg.json"
+      },
+      "expected_error_tag": "misplaced_orphan_chat_message"
+    },
+    {
+      "id": "21_raw_sqlite_header_bytes",
+      "description": "Raw SQLite database bytes placed at a metadata key fail closed immediately.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "21_raw_sqlite_header.bin",
+      "extra_objects": {},
+      "expected_error_tag": "malformed_json"
+    },
+    {
+      "id": "22_manifest_missing_live_blob",
+      "description": "Manifest omitting an alive book's required blob reference fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "22_missing_live_blob_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-3d3031ddfaa67ac65d52e7e8819d230d2d269ee2bad9c7ba07a782fddf09a678.json": "22_missing_live_blob_catalog.json"
+      },
+      "expected_error_tag": "manifest_blob_inventory_mismatch"
+    },
+    {
+      "id": "23_blob_sqlite_database_header",
+      "description": "Shared blob carrying a SQLite database header fails closed even when byte length and SHA-256 match.",
+      "kind": "blob_verify",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "",
+      "extra_objects": {},
+      "blob_key": "v2/libraries/lib-neg-01/blobs/sha256-4a6c096b9be17298336db8f1042063ae31605911a2705deb7bb5e91569c6da44",
+      "blob_file": "23_sqlite_db_blob.bin",
+      "blob_expected_digest": "sha256:4a6c096b9be17298336db8f1042063ae31605911a2705deb7bb5e91569c6da44",
+      "blob_expected_length": 36,
+      "expected_error_tag": "forbidden_database_blob"
+    },
+    {
+      "id": "24_blob_sqlite_wal_header",
+      "description": "Shared blob carrying a SQLite WAL header fails closed even when byte length and SHA-256 match.",
+      "kind": "blob_verify",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "",
+      "extra_objects": {},
+      "blob_key": "v2/libraries/lib-neg-01/blobs/sha256-3dc3adcc088c095d6b7906ed9b52c942de27d750686be29f1213c263668eba4e",
+      "blob_file": "24_sqlite_wal_blob.bin",
+      "blob_expected_digest": "sha256:3dc3adcc088c095d6b7906ed9b52c942de27d750686be29f1213c263668eba4e",
+      "blob_expected_length": 41,
+      "expected_error_tag": "forbidden_database_blob"
+    },
+    {
+      "id": "25_positional_array_for_chunks_struct",
+      "description": "Manifest replacing required chunks object with a positional JSON array fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "25_positional_array_chunks.json",
+      "extra_objects": {},
+      "expected_error_tag": "malformed_json"
+    },
+    {
+      "id": "26_missing_nullable_fields_in_chunks",
+      "description": "Manifest omitting declared nullable fields from chunks fails closed rather than defaulting to null.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "26_missing_nullable_chunks.json",
+      "extra_objects": {},
+      "expected_error_tag": "malformed_json"
+    },
+    {
+      "id": "27_missing_nullable_field_in_nested_record",
+      "description": "Nested ReadingPosition omitting declared nullable locator field fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "27_missing_nested_nullable_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-9563a8ccafd7f9593cbd503f684c175c77480de80de96e919cbf92eee05f305c.json": "27_missing_nested_nullable_chunk.json"
+      },
+      "expected_error_tag": "malformed_json"
+    },
+    {
+      "id": "28_positional_array_for_nested_author_struct",
+      "description": "Nested AuthoringPair encoded as a positional JSON array fails closed.",
+      "kind": "reconstruct",
+      "library_id": "lib-neg-01",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "28_positional_nested_author_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-neg-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-b60de6290dfa33744db37db59b4993778cd1d45643a171af2e9cc6d0fd43d6fe.json": "28_positional_nested_author_chunk.json"
+      },
+      "expected_error_tag": "malformed_json"
+    }
+  ]
+}

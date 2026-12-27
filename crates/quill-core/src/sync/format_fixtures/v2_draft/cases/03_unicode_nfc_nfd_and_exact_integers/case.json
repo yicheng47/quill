@@ -1,0 +1,405 @@
+{
+  "id": "03_unicode_nfc_nfd_and_exact_integers",
+  "description": "Preserves verbatim mixed-case Swift uppercase UUID and desktop lowercase UUID entity IDs, distinct NFC vs NFD strings across highlight notes, annotations, and locators, and exact i64/i32 boundary integers.",
+  "library_id": "lib-unicode-01",
+  "objects": [
+    {
+      "file": "blob_01.bin",
+      "object_key": "v2/libraries/lib-unicode-01/blobs/sha256-54c515ba164a79916b15d3c4760cb31504aa369be9c289554ef8682a536d6ba3",
+      "byte_length": 24,
+      "digest": "sha256:54c515ba164a79916b15d3c4760cb31504aa369be9c289554ef8682a536d6ba3"
+    },
+    {
+      "file": "annotations_0001.json",
+      "object_key": "v2/libraries/lib-unicode-01/writers/10000000-0000-4000-8000-000000000001/chunks/annotations/sha256-1522d0422db47ad23209238df9ea612bf8cdc747952fb537b7d68e843bc25dc8.json",
+      "byte_length": 1812,
+      "digest": "sha256:1522d0422db47ad23209238df9ea612bf8cdc747952fb537b7d68e843bc25dc8"
+    },
+    {
+      "file": "catalog_0001.json",
+      "object_key": "v2/libraries/lib-unicode-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-c2f88e71158ff1da36f848c7f9f2c531e87d4d99180233305c4da7903f1e5572.json",
+      "byte_length": 1609,
+      "digest": "sha256:c2f88e71158ff1da36f848c7f9f2c531e87d4d99180233305c4da7903f1e5572"
+    },
+    {
+      "file": "reading_state_0001.json",
+      "object_key": "v2/libraries/lib-unicode-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-2019ca01a76037c4ef7556e317eebfb01fa3aa12bf35f675b316852d5ce372f0.json",
+      "byte_length": 687,
+      "digest": "sha256:2019ca01a76037c4ef7556e317eebfb01fa3aa12bf35f675b316852d5ce372f0"
+    },
+    {
+      "file": "manifest_0001_g1.json",
+      "object_key": "v2/libraries/lib-unicode-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 1352,
+      "digest": "sha256:ba1ce9941b63faca13c40c47bdf5e33e2a4804f05eeda4eda9696f90ce364223"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-unicode-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1352,
+      "manifest_digest": "sha256:ba1ce9941b63faca13c40c47bdf5e33e2a4804f05eeda4eda9696f90ce364223",
+      "expected_state": {
+        "books": {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F": {
+            "id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:54c515ba164a79916b15d3c4760cb31504aa369be9c289554ef8682a536d6ba3",
+              "byte_length": 24,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": null,
+            "created_at": -9223372036854775808,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "café vs café 読書",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "café",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F": {
+            "book_id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 50,
+                    "locator": "epubcfi(/6/4[café]!/4/2)"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 9223372036854775806
+                  },
+                  "supersedes": {}
+                },
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 50,
+                    "locator": "epubcfi(/6/4[café]!/4/2)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "550e8400-e29b-41d4-a716-446655440000": {
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "book_id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi_range": "epubcfi(/6/4[café]!/4/2/1:0,/4/2/1:4)",
+            "text_content": "Text café/café",
+            "created_at": 9223372036854775807,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "blue",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "café",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 9223372036854775806
+                  },
+                  "supersedes": {}
+                },
+                {
+                  "value": "café",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {
+          "vw-exact": {
+            "id": "vw-exact",
+            "book_id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "word": "café",
+            "definition": "café",
+            "context_sentence": "café café",
+            "context_explanation": null,
+            "cfi": "pdf:v1:p1:1,2,3,4:café",
+            "created_at": 9223372036854775807,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "schedule": {
+              "candidates": [
+                {
+                  "value": {
+                    "mastery": "mastered",
+                    "next_review_at": -9223372036854775808
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "reviews": {
+              "base_count": 9223372036854775805,
+              "writer_increments": {
+                "10000000-0000-4000-8000-000000000001": 2
+              }
+            }
+          }
+        },
+        "collections": {
+          "col-min": {
+            "id": "col-min",
+            "created_at": 0,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "name": {
+              "candidates": [
+                {
+                  "value": "café",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "sort_order": {
+              "candidates": [
+                {
+                  "value": -2147483648,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships": {},
+        "chats": {},
+        "chat_messages": {}
+      },
+      "expected_projection": {
+        "books": {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F": {
+            "id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:54c515ba164a79916b15d3c4760cb31504aa369be9c289554ef8682a536d6ba3",
+              "byte_length": 24,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": null,
+            "created_at": -9223372036854775808,
+            "title": "café vs café 読書",
+            "author": "café",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F": {
+            "projected": {
+              "status": "reading",
+              "progress": 50,
+              "locator": "epubcfi(/6/4[café]!/4/2)"
+            },
+            "projected_authors": [
+              {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 9223372036854775806
+              }
+            ],
+            "alternates": [
+              {
+                "position": {
+                  "status": "reading",
+                  "progress": 50,
+                  "locator": "epubcfi(/6/4[café]!/4/2)"
+                },
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  }
+                ]
+              }
+            ],
+            "has_conflict": true
+          }
+        },
+        "highlights": {
+          "550e8400-e29b-41d4-a716-446655440000": {
+            "color": "blue",
+            "note": "café",
+            "note_variants": [
+              {
+                "value": "café",
+                "authors": [
+                  {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 9223372036854775806
+                  }
+                ]
+              },
+              {
+                "value": "café",
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9223372036854775807
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": true
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {
+          "vw-exact": {
+            "id": "vw-exact",
+            "book_id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "word": "café",
+            "definition": "café",
+            "context_sentence": "café café",
+            "context_explanation": null,
+            "cfi": "pdf:v1:p1:1,2,3,4:café",
+            "mastery": "mastered",
+            "next_review_at": -9223372036854775808,
+            "review_count": 9223372036854775807,
+            "created_at": 9223372036854775807
+          }
+        },
+        "collections": {
+          "col-min": {
+            "id": "col-min",
+            "name": "café",
+            "sort_order": -2147483648,
+            "created_at": 0,
+            "book_ids": []
+          }
+        },
+        "collection_order": [
+          "col-min"
+        ],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:54c515ba164a79916b15d3c4760cb31504aa369be9c289554ef8682a536d6ba3",
+            "byte_length": 24,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    }
+  ]
+}

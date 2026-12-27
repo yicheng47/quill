@@ -1768,3 +1768,90 @@ fn add_chat_message_overflow_at_u64_max_leaves_state_and_counter_unchanged() {
     assert_eq!(rep.counter(), counter_before);
     assert_eq!(rep.state(), &state_before);
 }
+
+#[test]
+fn i1_parity_counter_overflow_leaves_state_and_counter_intact() {
+    let w_a = WriterId::parse("10000000-0000-4000-8000-000000000001").unwrap();
+    let mut rep = Replica::new(w_a, u64::MAX - 1, ReplicaState::new()).unwrap();
+    let state_before = rep.state().clone();
+
+    // Creating a book needs 3 counters (lifecycle, title, author) and must fail atomically.
+    let err = rep
+        .create_book(
+            "b1".to_string(),
+            BookFormat::Epub,
+            ContentRef::new("sha256:b1", 100, "application/epub+zip").unwrap(),
+            None,
+            1000,
+            "Book".to_string(),
+            "Author".to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err, MergeError::InvalidCounter(0));
+    assert_eq!(rep.counter(), u64::MAX - 1);
+    assert_eq!(*rep.state(), state_before);
+
+    let mut at_max = Replica::new(w_a, u64::MAX, ReplicaState::new()).unwrap();
+    let err = at_max
+        .create_collection("col-1".to_string(), "Favorites".to_string(), 0, 1000)
+        .unwrap_err();
+    assert_eq!(err, MergeError::InvalidCounter(0));
+    assert_eq!(at_max.counter(), u64::MAX);
+    assert!(at_max.state().collections.is_empty());
+}
+
+#[test]
+fn i1_parity_nfc_and_nfd_text_remain_distinct_across_notes_and_locators() {
+    let w_a = WriterId::parse("10000000-0000-4000-8000-000000000001").unwrap();
+    let w_b = WriterId::parse("7fffffff-0000-4000-8000-000000000002").unwrap();
+    let nfc = "caf\u{00e9}";
+    let nfd = "cafe\u{0301}";
+    assert_ne!(nfc.as_bytes(), nfd.as_bytes());
+
+    let mut seed = Replica::new(w_a, 0, ReplicaState::new()).unwrap();
+    seed.create_book(
+        "b1".to_string(),
+        BookFormat::Epub,
+        ContentRef::new("sha256:b1", 100, "application/epub+zip").unwrap(),
+        None,
+        1000,
+        nfc.to_string(),
+        "Author".to_string(),
+        None,
+        None,
+        Some(ReadingPosition::new(ReadingStatus::Reading, 10, Some(format!("epubcfi(/6/2[{nfc}])"))).unwrap()),
+    )
+    .unwrap();
+    seed.create_highlight(
+        "h1".to_string(),
+        "b1".to_string(),
+        format!("epubcfi(/6/4[{nfc}]!/4/2)"),
+        Some(nfc.to_string()),
+        "yellow".to_string(),
+        None,
+        Some(1000),
+    )
+    .unwrap();
+
+    let mut rep_a = seed.clone();
+    let mut rep_b = Replica::new(w_b, 0, seed.state().clone()).unwrap();
+
+    assert!(rep_a.set_highlight_note("h1", Some(nfc.to_string())).unwrap());
+    assert!(rep_b.set_highlight_note("h1", Some(nfd.to_string())).unwrap());
+    assert!(rep_a
+        .relocate_reading_state("b1", 40, Some(format!("epubcfi(/6/4[{nfc}])")))
+        .unwrap());
+    assert!(rep_b
+        .relocate_reading_state("b1", 40, Some(format!("epubcfi(/6/4[{nfd}])")))
+        .unwrap());
+
+    rep_a.merge_from(rep_b.state()).unwrap();
+    let proj = rep_a.project();
+    assert!(proj.highlights["h1"].has_note_conflict);
+    assert_eq!(proj.highlights["h1"].note_variants.len(), 2);
+    assert!(proj.reading_states["b1"].has_conflict);
+    assert_eq!(proj.reading_states["b1"].alternates.len(), 1);
+}

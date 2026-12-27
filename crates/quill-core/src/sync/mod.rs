@@ -7,14 +7,18 @@
 //!   lossless writer rotation (M3a).
 //! - `capture`: durable incremental SQLite local history capture and initial
 //!   library seeding (M3a).
+//! - `format`: draft versioned offline library wire format and fail-closed validator (M3b).
+//! - `publish`: minimal simulated object provider and resumable publication planner (M3b).
 //! - `icloud_probe`: isolated opt-in macOS ubiquity container resolution check (M4a).
 
 pub mod blob;
 pub mod capture;
 pub mod device;
+pub mod format;
 pub mod icloud_probe;
 pub mod identity;
 pub mod merge;
+pub mod publish;
 
 #[cfg(test)]
 mod capture_tests;

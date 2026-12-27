@@ -1,0 +1,758 @@
+{
+  "id": "04_two_writer_merge_and_remote_book_reuse",
+  "description": "Two independent writers with isolated writer-owned metadata chunks referencing shared library blobs under blobs/, converging deterministically on merge.",
+  "library_id": "lib-two-writers",
+  "objects": [
+    {
+      "file": "blob_01.bin",
+      "object_key": "v2/libraries/lib-two-writers/blobs/sha256-0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+      "byte_length": 24,
+      "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd"
+    },
+    {
+      "file": "blob_02.bin",
+      "object_key": "v2/libraries/lib-two-writers/blobs/sha256-8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+      "byte_length": 33,
+      "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a"
+    },
+    {
+      "file": "blob_03.bin",
+      "object_key": "v2/libraries/lib-two-writers/blobs/sha256-c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+      "byte_length": 27,
+      "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134"
+    },
+    {
+      "file": "catalog_0001.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-798ce26b5453c16a25842bdda1018290aa812d29c8ea1c7b3aab52dc6982466d.json",
+      "byte_length": 1135,
+      "digest": "sha256:798ce26b5453c16a25842bdda1018290aa812d29c8ea1c7b3aab52dc6982466d"
+    },
+    {
+      "file": "reading_state_0001.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-019dceeb8630c5653825fc9e4b253befb71756e87d159ad670d3e481704c8009.json",
+      "byte_length": 424,
+      "digest": "sha256:019dceeb8630c5653825fc9e4b253befb71756e87d159ad670d3e481704c8009"
+    },
+    {
+      "file": "manifest_0001_g1.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 1297,
+      "digest": "sha256:568bc7fd71826b1f804a46ee23ccc96656bc62ab97ba851aa0d36964c281505b"
+    },
+    {
+      "file": "catalog_0002.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/7fffffff-0000-4000-8000-000000000002/chunks/catalog/sha256-6132c0fda5caab9d85cd05523403a719d30900661aa442b5e06817c78b2ce4af.json",
+      "byte_length": 1816,
+      "digest": "sha256:6132c0fda5caab9d85cd05523403a719d30900661aa442b5e06817c78b2ce4af"
+    },
+    {
+      "file": "reading_state_0002.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/7fffffff-0000-4000-8000-000000000002/chunks/reading_state/sha256-1d92aad9a55edbf57773fb3b73db2978529e388cfdb85ceaaed4f6c4af9ed84b.json",
+      "byte_length": 656,
+      "digest": "sha256:1d92aad9a55edbf57773fb3b73db2978529e388cfdb85ceaaed4f6c4af9ed84b"
+    },
+    {
+      "file": "manifest_0002_g1.json",
+      "object_key": "v2/libraries/lib-two-writers/writers/7fffffff-0000-4000-8000-000000000002/manifests/00000000000000000001.json",
+      "byte_length": 1521,
+      "digest": "sha256:4fd31eab1292350429f11f0e081660194aa03253e505c1fc238b27229d344ce5"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-two-writers/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1297,
+      "manifest_digest": "sha256:568bc7fd71826b1f804a46ee23ccc96656bc62ab97ba851aa0d36964c281505b",
+      "expected_state": {
+        "books": {
+          "book-remote": {
+            "id": "book-remote",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+              "byte_length": 27,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+              "byte_length": 24,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000040000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Remote Classic (2nd Ed)",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 2
+                  }
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Author A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-remote": {
+            "book_id": "book-remote",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 40,
+                    "locator": "epubcfi(/6/8!/4/2)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_memberships": {},
+        "chats": {},
+        "chat_messages": {}
+      },
+      "expected_projection": {
+        "books": {
+          "book-remote": {
+            "id": "book-remote",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+              "byte_length": 27,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+              "byte_length": 24,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000040000,
+            "title": "Remote Classic (2nd Ed)",
+            "author": "Author A",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-remote": {
+            "projected": {
+              "status": "reading",
+              "progress": 40,
+              "locator": "epubcfi(/6/8!/4/2)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 4
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_order": [],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+            "byte_length": 24,
+            "media_type": "image/png"
+          },
+          {
+            "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+            "byte_length": 27,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    },
+    {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-two-writers/writers/7fffffff-0000-4000-8000-000000000002/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1521,
+      "manifest_digest": "sha256:4fd31eab1292350429f11f0e081660194aa03253e505c1fc238b27229d344ce5",
+      "expected_state": {
+        "books": {
+          "book-local": {
+            "id": "book-local",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+              "byte_length": 33,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000041000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Local Notes",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Author B",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          },
+          "book-remote": {
+            "id": "book-remote",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+              "byte_length": 27,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+              "byte_length": 24,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000040000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Remote Classic",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Author A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-local": {
+            "book_id": "book-local",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 15,
+                    "locator": "pdf:v1:p3:0,0,200,300"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-remote": {
+            "book_id": "book-remote",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 40,
+                    "locator": "epubcfi(/6/8!/4/2)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_memberships": {},
+        "chats": {},
+        "chat_messages": {}
+      },
+      "expected_projection": {
+        "books": {
+          "book-local": {
+            "id": "book-local",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+              "byte_length": 33,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000041000,
+            "title": "Local Notes",
+            "author": "Author B",
+            "description": null,
+            "genre": null
+          },
+          "book-remote": {
+            "id": "book-remote",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+              "byte_length": 27,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+              "byte_length": 24,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000040000,
+            "title": "Remote Classic",
+            "author": "Author A",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-local": {
+            "projected": {
+              "status": "reading",
+              "progress": 15,
+              "locator": "pdf:v1:p3:0,0,200,300"
+            },
+            "projected_authors": [
+              {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 4
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          },
+          "book-remote": {
+            "projected": {
+              "status": "reading",
+              "progress": 40,
+              "locator": "epubcfi(/6/8!/4/2)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 4
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_order": [],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+            "byte_length": 24,
+            "media_type": "image/png"
+          },
+          {
+            "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+            "byte_length": 33,
+            "media_type": "application/pdf"
+          },
+          {
+            "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+            "byte_length": 27,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    }
+  ],
+  "expected_merged_state": {
+    "books": {
+      "book-local": {
+        "id": "book-local",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+          "byte_length": 33,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000041000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": {
+                "kind": "alive"
+              },
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Local Notes",
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author B",
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 3
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": {
+          "candidates": []
+        },
+        "genre": {
+          "candidates": []
+        }
+      },
+      "book-remote": {
+        "id": "book-remote",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+          "byte_length": 27,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+          "byte_length": 24,
+          "media_type": "image/png"
+        },
+        "created_at": 1700000040000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": {
+                "kind": "alive"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Remote Classic (2nd Ed)",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 5
+              },
+              "supersedes": {
+                "10000000-0000-4000-8000-000000000001": 2
+              }
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author A",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 3
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": {
+          "candidates": []
+        },
+        "genre": {
+          "candidates": []
+        }
+      }
+    },
+    "reading_states": {
+      "book-local": {
+        "book_id": "book-local",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 15,
+                "locator": "pdf:v1:p3:0,0,200,300"
+              },
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 4
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-remote": {
+        "book_id": "book-remote",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 40,
+                "locator": "epubcfi(/6/8!/4/2)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 4
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "expected_merged_projection": {
+    "books": {
+      "book-local": {
+        "id": "book-local",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+          "byte_length": 33,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000041000,
+        "title": "Local Notes",
+        "author": "Author B",
+        "description": null,
+        "genre": null
+      },
+      "book-remote": {
+        "id": "book-remote",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+          "byte_length": 27,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+          "byte_length": 24,
+          "media_type": "image/png"
+        },
+        "created_at": 1700000040000,
+        "title": "Remote Classic (2nd Ed)",
+        "author": "Author A",
+        "description": null,
+        "genre": null
+      }
+    },
+    "reading_states": {
+      "book-local": {
+        "projected": {
+          "status": "reading",
+          "progress": 15,
+          "locator": "pdf:v1:p3:0,0,200,300"
+        },
+        "projected_authors": [
+          {
+            "writer": "7fffffff-0000-4000-8000-000000000002",
+            "counter": 4
+          }
+        ],
+        "alternates": [],
+        "has_conflict": false
+      },
+      "book-remote": {
+        "projected": {
+          "status": "reading",
+          "progress": 40,
+          "locator": "epubcfi(/6/8!/4/2)"
+        },
+        "projected_authors": [
+          {
+            "writer": "10000000-0000-4000-8000-000000000001",
+            "counter": 4
+          }
+        ],
+        "alternates": [],
+        "has_conflict": false
+      }
+    },
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_order": [],
+    "collection_memberships": [],
+    "chats": {},
+    "chat_messages": {},
+    "content_refs": [
+      {
+        "digest": "sha256:0e40226fb2fa2883e18181dc5849005007ce799cd1b6fdecd21525e252bb92bd",
+        "byte_length": 24,
+        "media_type": "image/png"
+      },
+      {
+        "digest": "sha256:8e472dbb8845b66401a1db20a259733d2d955d2876c26f21a6ef780c257daf2a",
+        "byte_length": 33,
+        "media_type": "application/pdf"
+      },
+      {
+        "digest": "sha256:c75564dd13d91ecdf699c1935a71948be80a8ea43880749033ab189dffa9f134",
+        "byte_length": 27,
+        "media_type": "application/epub+zip"
+      }
+    ],
+    "suppressed_entities": [],
+    "unresolved_children": []
+  }
+}
