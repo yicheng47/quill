@@ -31,6 +31,7 @@ pub use collection::{
     CollectionRecord, MembershipState,
 };
 pub use highlight::{HighlightProjection, HighlightRecord, NoteVariant};
+pub(crate) use lifecycle::author_keep;
 pub use lifecycle::{
     DeletionSurvival, EntityRef, LifecycleState, SurvivalCause, UnresolvedChild,
 };

@@ -474,7 +474,7 @@ fn populated_v14_upgrade_preserves_data_legacy_tables_device_json_and_idempotent
 
     // Upgrade through desktop Db::init.
     let db1 = Db::init(dir.path()).unwrap();
-    assert_eq!(db1.schema_version(), 16);
+    assert_eq!(db1.schema_version(), 17);
 
     // device.json untouched and separate from replica writer_id.
     let device_after = DeviceIdentity::load_or_create(dir.path()).unwrap();

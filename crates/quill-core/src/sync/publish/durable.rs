@@ -63,8 +63,8 @@ use crate::sync::merge::{
 };
 
 use super::planner::{
-    plan_publication_with_resolver, reconstruct_generation_from_provider,
-    reconstruct_latest_complete_generation, stream_verify_and_optionally_copy_blob,
+    plan_publication_with_resolver, reconstruct_generation_from_manifest_bytes,
+    reconstruct_latest_complete_generation_with_bytes, stream_verify_and_optionally_copy_blob,
     validate_protection_mode_for_runtime, BlobPayloadSource, PublicationRuntimeMode, PublishError,
     ReconstructError,
 };
@@ -482,14 +482,14 @@ pub(crate) fn ensure_publication_schema_ready_on(conn: &Connection) -> DurablePu
 /// of `(library_id, writer_id, generation)`, used per-destination to detect
 /// whether that destination is behind current local state even if global
 /// `sync_dirty_revisions` was cleared by another destination.
-fn compute_state_fingerprint(state: &ReplicaState) -> DurablePublishResult<Sha256Digest> {
+pub(crate) fn compute_state_fingerprint(state: &ReplicaState) -> DurablePublishResult<Sha256Digest> {
     let sentinel_lib = LibraryId::parse("state-fingerprint")?;
     let sentinel_writer = WriterId::from_uuid(Uuid::nil());
     let encoded = encode_writer_generation(&sentinel_lib, sentinel_writer, 1, state)?;
     Ok(encoded.manifest_digest)
 }
 
-fn replica_state_is_empty(state: &ReplicaState) -> bool {
+pub(crate) fn replica_state_is_empty(state: &ReplicaState) -> bool {
     state.books.is_empty()
         && state.reading_states.is_empty()
         && state.highlights.is_empty()
@@ -501,7 +501,7 @@ fn replica_state_is_empty(state: &ReplicaState) -> bool {
         && state.chat_messages.is_empty()
 }
 
-fn load_destination_on(
+pub(crate) fn load_destination_on(
     conn: &Connection,
     dest: &DestinationKey,
 ) -> DurablePublishResult<Option<DestinationRecord>> {
@@ -539,7 +539,7 @@ fn load_destination_on(
     .transpose()
 }
 
-fn load_active_destination_on(conn: &Connection) -> DurablePublishResult<Option<DestinationRecord>> {
+pub(crate) fn load_active_destination_on(conn: &Connection) -> DurablePublishResult<Option<DestinationRecord>> {
     conn.query_row(
         "SELECT provider, account_id, library_id, binding_epoch, status, is_active,
                 protection_mode, pause_reason, updated_at
@@ -696,7 +696,7 @@ pub fn load_staged_generation_summary(
     Ok(out)
 }
 
-fn load_staged_generation_summary_on(
+pub(crate) fn load_staged_generation_summary_on(
     conn: &Connection,
     dest: &DestinationKey,
 ) -> DurablePublishResult<Option<StagedGenerationSummary>> {
@@ -765,7 +765,7 @@ fn load_staged_generation_summary_on(
     }))
 }
 
-fn verify_active_binding_on(
+pub(crate) fn verify_active_binding_on(
     conn: &Connection,
     token: &BindingToken,
     runtime_mode: PublicationRuntimeMode,
@@ -1257,13 +1257,33 @@ struct StagedRevisionRow {
 }
 
 #[derive(Debug, Clone)]
-struct VerifiedRemoteBranch {
-    writer_id: WriterId,
-    generation: u64,
-    manifest_key: ObjectKey,
-    manifest_digest: Sha256Digest,
-    state: ReplicaState,
-    verified_blobs: Vec<(Sha256Digest, u64, ObjectKey)>,
+pub(crate) struct VerifiedRemoteBranch {
+    pub(crate) writer_id: WriterId,
+    pub(crate) generation: u64,
+    pub(crate) manifest_key: ObjectKey,
+    pub(crate) manifest_digest: Sha256Digest,
+    pub(crate) manifest_bytes: Vec<u8>,
+    pub(crate) state: ReplicaState,
+    pub(crate) verified_blobs: Vec<(Sha256Digest, u64, ObjectKey)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedDirectFork {
+    pub(crate) old_writer: WriterId,
+    pub(crate) reason: String,
+    pub(crate) branches: Vec<VerifiedRemoteBranch>,
+    pub(crate) rescued_shadowed_conflict: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannedRemoteCheck {
+    pub(crate) active_writer: WriterId,
+    pub(crate) direct_fork: Option<PlannedDirectFork>,
+    pub(crate) prior_writer_branches: Vec<VerifiedRemoteBranch>,
+    pub(crate) abandoned_stale_staged_generation: Option<(WriterId, u64)>,
+    pub(crate) dedup_listed: BTreeMap<ObjectKey, ObjectMeta>,
+    pub(crate) fetched_manifest_bytes: BTreeMap<ObjectKey, Vec<u8>>,
+    pub(crate) transient_peer_manifests: BTreeMap<ObjectKey, String>,
 }
 
 fn validate_pinned_rel_path(rel: &str) -> DurablePublishResult<()> {
@@ -1288,7 +1308,7 @@ fn validate_pinned_rel_path(rel: &str) -> DurablePublishResult<()> {
 
 /// Delete ONLY the exact pinned blob files owned by a retired or failed stage;
 /// never sweeps unrelated files or concurrent pins from `.sync-staging/blobs/`.
-fn remove_owned_pinned_files(data_dir: &Path, rel_paths: &[String]) {
+pub(crate) fn remove_owned_pinned_files(data_dir: &Path, rel_paths: &[String]) {
     for rel in rel_paths {
         if validate_pinned_rel_path(rel).is_ok() {
             let _ = fs::remove_file(data_dir.join(rel));
@@ -1300,7 +1320,7 @@ fn remove_owned_pinned_files(data_dir: &Path, rel_paths: &[String]) {
 /// exact matching `(byte_length, digest)` — consulting `head` first and falling
 /// back to `confirmation_status == Confirmed` when `head` is temporarily hidden
 /// under partial visibility. Never trusts `Staged`, `Failed`, or `Missing`.
-fn is_blob_remotely_confirmed<P: SyncObjectProvider>(
+pub(crate) fn is_blob_remotely_confirmed<P: SyncObjectProvider>(
     provider: &P,
     blob_ref: &BlobRef,
 ) -> DurablePublishResult<bool> {
@@ -1705,7 +1725,7 @@ fn verify_staged_generation_integrity(
     Ok(manifest)
 }
 
-fn delete_staged_rows_in_tx(
+pub(crate) fn delete_staged_rows_in_tx(
     tx: &Transaction<'_>,
     dest: &DestinationKey,
 ) -> DurablePublishResult<Vec<String>> {
@@ -1742,7 +1762,7 @@ fn delete_staged_rows_in_tx(
     Ok(retired_pins)
 }
 
-fn record_abandoned_receipt_in_tx(
+pub(crate) fn record_abandoned_receipt_in_tx(
     tx: &Transaction<'_>,
     dest: &DestinationKey,
     writer_id: WriterId,
@@ -1771,7 +1791,7 @@ fn record_abandoned_receipt_in_tx(
     Ok(())
 }
 
-fn record_remote_blobs_in_tx(
+pub(crate) fn record_remote_blobs_in_tx(
     tx: &Transaction<'_>,
     dest: &DestinationKey,
     blobs: &[(Sha256Digest, u64, ObjectKey)],
@@ -1800,7 +1820,7 @@ fn record_remote_blobs_in_tx(
     Ok(())
 }
 
-fn merge_remote_branch_in_tx(
+pub(crate) fn merge_remote_branch_in_tx(
     tx: &Transaction<'_>,
     dest: &DestinationKey,
     branch: &VerifiedRemoteBranch,
@@ -1948,7 +1968,7 @@ fn check_lifecycle_coverage_relayed_fork(
 /// another peer's full view) contains any edits, counters, lifecycle coverage,
 /// or review increments authored by `current_writer` that conflict with our
 /// local unpublished history or exceed what `current_writer` published locally.
-fn detect_relayed_writer_fork(
+pub(crate) fn detect_relayed_writer_fork(
     current_writer: WriterId,
     local_state: &ReplicaState,
     dirty_revisions: &[DirtyRevision],
@@ -2605,7 +2625,7 @@ fn advance_entity_lifecycle_coverage(
 
 /// Return `true` iff our exact staged manifest (`manifest_key`, `manifest_length`,
 /// `manifest_digest`) is currently `Staged` or `Confirmed` remotely on `provider`.
-fn is_exact_staged_manifest_in_flight<P: SyncObjectProvider>(
+pub(crate) fn is_exact_staged_manifest_in_flight<P: SyncObjectProvider>(
     provider: &P,
     staged: &StagedGenerationSummary,
 ) -> DurablePublishResult<bool> {
@@ -2623,7 +2643,7 @@ fn is_exact_staged_manifest_in_flight<P: SyncObjectProvider>(
 
 /// Load a writer's confirmed/merged generation ceiling together with all of its
 /// recorded `'abandoned'` manifest receipts `(generation -> digest)` for `dest`.
-fn load_writer_confirmed_ceiling_and_abandoned_on(
+pub(crate) fn load_writer_confirmed_ceiling_and_abandoned_on(
     conn: &Connection,
     dest: &DestinationKey,
     writer_id: WriterId,
@@ -2698,7 +2718,7 @@ fn load_writer_confirmed_ceiling_and_abandoned_on(
 /// `'abandoned'` manifest receipt above `max_confirmed_gen` (never superseded
 /// by a later confirmed generation of `writer_id`) whose exact manifest is
 /// currently `Staged` or `Confirmed` remotely on `provider`.
-fn ensure_no_live_unsuperseded_abandoned_manifest<P: SyncObjectProvider>(
+pub(crate) fn ensure_no_live_unsuperseded_abandoned_manifest<P: SyncObjectProvider>(
     provider: &P,
     library_id: &LibraryId,
     writer_id: WriterId,
@@ -2859,14 +2879,46 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
         });
     }
 
-    // Prior writer's staged generation ALREADY confirmed remotely! Reconstruct
-    // its verified bytes outside the write lock (fail closed if temporarily
-    // hidden so we never abandon and double-count confirmed reviews!).
-    let confirmed_gen = match reconstruct_generation_from_provider(
+    // Prior writer's staged generation ALREADY confirmed remotely! Fetch its
+    // manifest ONCE, verify exact length and digest against our locally pinned
+    // `manifest_bytes` (preserving unavailable-object behavior when hidden),
+    // and reconstruct strictly from those exact verified bytes so a stale body
+    // can never credit the stage while dropping edits or reviews.
+    let fetched_manifest = match provider.get(&staged.manifest_key) {
+        Ok(b) => b,
+        Err(ProviderError::NotFound { .. }) => {
+            return Err(DurablePublishError::CompetingGenerationUnavailable {
+                object_key: staged.manifest_key.as_str(),
+                detail: "prior writer's confirmed staged generation is temporarily hidden"
+                    .to_string(),
+            });
+        }
+        Err(other) => return Err(DurablePublishError::Provider(other)),
+    };
+    let expected_manifest_meta = ObjectMeta::from_bytes(&manifest_bytes);
+    let actual_manifest_meta = ObjectMeta::from_bytes(&fetched_manifest);
+    if actual_manifest_meta.byte_length != expected_manifest_meta.byte_length {
+        return Err(DurablePublishError::Format(
+            FormatError::ByteLengthMismatch {
+                object_key: staged.manifest_key.as_str(),
+                expected: expected_manifest_meta.byte_length,
+                actual: actual_manifest_meta.byte_length,
+            },
+        ));
+    }
+    if actual_manifest_meta.digest != expected_manifest_meta.digest {
+        return Err(DurablePublishError::Format(FormatError::DigestMismatch {
+            object_key: staged.manifest_key.as_str(),
+            expected: expected_manifest_meta.digest.as_prefixed_str(),
+            actual: actual_manifest_meta.digest.as_prefixed_str(),
+        }));
+    }
+    let confirmed_gen = match reconstruct_generation_from_manifest_bytes(
         provider,
         &token.destination.library_id,
         Some(staged.writer_id),
         &staged.manifest_key,
+        &fetched_manifest,
     ) {
         Ok(g) => g,
         Err(ReconstructError::Provider(ProviderError::NotFound { .. }))
@@ -3294,7 +3346,7 @@ fn rotate_abandon_and_merge_branches<P: SyncObjectProvider>(
 // Phase 1: Remote Compatibility & Fork Detection / Recovery
 // -----------------------------------------------------------------------------
 
-fn pause_destination_unsupported(
+pub(crate) fn pause_destination_unsupported(
     db: &Db,
     token: &BindingToken,
     reason: &str,
@@ -3350,23 +3402,48 @@ fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
     library_id: &LibraryId,
     writer_id: WriterId,
     manifest_key: &ObjectKey,
+    expected_meta: Option<&ObjectMeta>,
+    cached_bytes: Option<&[u8]>,
 ) -> DurablePublishResult<VerifiedRemoteBranch> {
-    let manifest_bytes = match provider.get(manifest_key) {
-        Ok(b) => b,
-        Err(ProviderError::NotFound { .. }) => {
-            return Err(DurablePublishError::CompetingGenerationUnavailable {
-                object_key: manifest_key.as_str(),
-                detail: "competing manifest is not readable".to_string(),
-            });
+    let manifest_bytes = if let Some(bytes) = cached_bytes {
+        bytes.to_vec()
+    } else {
+        match provider.get(manifest_key) {
+            Ok(b) => b,
+            Err(ProviderError::NotFound { .. }) => {
+                return Err(DurablePublishError::CompetingGenerationUnavailable {
+                    object_key: manifest_key.as_str(),
+                    detail: "competing manifest is not readable".to_string(),
+                });
+            }
+            Err(other) => return Err(DurablePublishError::Provider(other)),
         }
-        Err(other) => return Err(DurablePublishError::Provider(other)),
     };
-    let manifest_digest = Sha256Digest::from_bytes(&manifest_bytes);
-    let reconstructed = match reconstruct_generation_from_provider(
+    let actual_meta = ObjectMeta::from_bytes(&manifest_bytes);
+    if let Some(meta) = expected_meta {
+        if actual_meta.byte_length != meta.byte_length {
+            return Err(DurablePublishError::Format(
+                FormatError::ByteLengthMismatch {
+                    object_key: manifest_key.as_str(),
+                    expected: meta.byte_length,
+                    actual: actual_meta.byte_length,
+                },
+            ));
+        }
+        if actual_meta.digest != meta.digest {
+            return Err(DurablePublishError::Format(FormatError::DigestMismatch {
+                object_key: manifest_key.as_str(),
+                expected: meta.digest.as_prefixed_str(),
+                actual: actual_meta.digest.as_prefixed_str(),
+            }));
+        }
+    }
+    let reconstructed = match reconstruct_generation_from_manifest_bytes(
         provider,
         library_id,
         Some(writer_id),
         manifest_key,
+        &manifest_bytes,
     ) {
         Ok(r) => r,
         Err(ReconstructError::Provider(ProviderError::NotFound { .. }))
@@ -3383,7 +3460,8 @@ fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
         writer_id,
         generation: reconstructed.manifest.generation,
         manifest_key: manifest_key.clone(),
-        manifest_digest,
+        manifest_digest: actual_meta.digest,
+        manifest_bytes,
         state: reconstructed.state,
         verified_blobs,
     })
@@ -3393,14 +3471,19 @@ fn verify_and_reconstruct_remote_branch<P: SyncObjectProvider>(
     provider: &P,
     library_id: &LibraryId,
     writer_id: WriterId,
+    cached_manifests: &BTreeMap<ObjectKey, Vec<u8>>,
 ) -> DurablePublishResult<Option<VerifiedRemoteBranch>> {
-    let scan = reconstruct_latest_complete_generation(provider, library_id, writer_id)?;
-    let Some(reconstructed) = scan.selected else {
+    let (scan, selected_raw) = reconstruct_latest_complete_generation_with_bytes(
+        provider,
+        library_id,
+        writer_id,
+        cached_manifests,
+    )?;
+    let (Some(reconstructed), Some((manifest_key, manifest_bytes, manifest_digest))) =
+        (scan.selected, selected_raw)
+    else {
         return Ok(None);
     };
-    let manifest_key = reconstructed.manifest.object_key()?;
-    let manifest_bytes = provider.get(&manifest_key)?;
-    let manifest_digest = Sha256Digest::from_bytes(&manifest_bytes);
     let verified_blobs = collect_verified_blobs_for_manifest(provider, &reconstructed.manifest)?;
 
     Ok(Some(VerifiedRemoteBranch {
@@ -3408,6 +3491,7 @@ fn verify_and_reconstruct_remote_branch<P: SyncObjectProvider>(
         generation: reconstructed.manifest.generation,
         manifest_key,
         manifest_digest,
+        manifest_bytes,
         state: reconstructed.state,
         verified_blobs,
     }))
@@ -3436,6 +3520,155 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
     runtime_mode: PublicationRuntimeMode,
     provider: &P,
 ) -> DurablePublishResult<RemoteCheckOutcome> {
+    let planned =
+        plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, false)?;
+
+    let mut active_writer = planned.active_writer;
+    let mut rotated_from = None;
+    let mut fork_reason = None;
+    let mut merged_remote_generations = Vec::new();
+
+    if let Some(df) = planned.direct_fork {
+        let mut all_branches = df.branches;
+        all_branches.extend(planned.prior_writer_branches);
+        let merged_pairs: Vec<(WriterId, u64)> = all_branches
+            .iter()
+            .map(|b| (b.writer_id, b.generation))
+            .collect();
+        let rotated_state = rotate_abandon_and_merge_branches(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            df.old_writer,
+            &all_branches,
+            df.rescued_shadowed_conflict,
+        )?;
+        rotated_from = Some(df.old_writer);
+        active_writer = rotated_state.writer_id;
+        fork_reason = Some(df.reason.clone());
+        merged_remote_generations.extend(merged_pairs);
+        log::info!(
+            "sync::publish: recovered from writer fork ({}): rotated {} -> {}",
+            df.reason,
+            df.old_writer,
+            active_writer
+        );
+    } else if !planned.prior_writer_branches.is_empty() {
+        // Check EVERY individual prior-writer branch for relayed history
+        // authored by our current writer BEFORE merging!
+        let (local_before, dirty_before) = {
+            let mut conn = db.reader();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+            let replica = load_replica_state_on(&tx)?;
+            let dirty = list_dirty_revisions_on(&tx)?;
+            tx.commit()?;
+            (replica, dirty)
+        };
+        let relayed_reason = planned.prior_writer_branches.iter().find_map(|branch| {
+            detect_relayed_writer_fork(active_writer, &local_before, &dirty_before, &branch.state)
+        });
+        if let Some(reason) = relayed_reason {
+            let old_writer = active_writer;
+            let merged_pairs: Vec<(WriterId, u64)> = planned
+                .prior_writer_branches
+                .iter()
+                .map(|b| (b.writer_id, b.generation))
+                .collect();
+            let rotated_state = rotate_abandon_and_merge_branches(
+                db,
+                token,
+                runtime_mode,
+                provider,
+                old_writer,
+                &planned.prior_writer_branches,
+                true,
+            )?;
+            rotated_from = Some(old_writer);
+            active_writer = rotated_state.writer_id;
+            fork_reason = Some(reason.clone());
+            merged_remote_generations.extend(merged_pairs);
+            log::info!(
+                "sync::publish: rotated {} -> {} on relayed fork in prior-writer branch ({reason})",
+                old_writer,
+                active_writer
+            );
+        } else {
+            let branch_fps: Vec<Sha256Digest> = planned
+                .prior_writer_branches
+                .iter()
+                .map(|b| compute_state_fingerprint(&b.state))
+                .collect::<DurablePublishResult<Vec<_>>>()?;
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut conn = db
+                .conn
+                .lock()
+                .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+            let cur_local = load_replica_state_on(&tx)?;
+            let cur_dirty = list_dirty_revisions_on(&tx)?;
+            for branch in &planned.prior_writer_branches {
+                if let Some(reason) =
+                    detect_relayed_writer_fork(active_writer, &cur_local, &cur_dirty, &branch.state)
+                {
+                    return Err(DurablePublishError::ConcurrentStateChange {
+                        detail: format!(
+                            "relayed fork emerged concurrently in prior-writer branch: {reason}"
+                        ),
+                    });
+                }
+            }
+            for (branch, branch_fp) in planned.prior_writer_branches.iter().zip(branch_fps.iter()) {
+                let merged_local = merge_remote_branch_in_tx(&tx, &token.destination, branch, now)?;
+                if list_dirty_revisions_on(&tx)?.is_empty() && merged_local == branch.state {
+                    tx.execute(
+                        "UPDATE sync_destinations
+                         SET last_synced_state_digest = ?1, updated_at = ?2
+                         WHERE provider = ?3 AND account_id = ?4 AND library_id = ?5",
+                        params![
+                            branch_fp.as_prefixed_str(),
+                            now,
+                            token.destination.provider,
+                            token.destination.account_id,
+                            token.destination.library_id.as_str(),
+                        ],
+                    )?;
+                }
+                merged_remote_generations.push((branch.writer_id, branch.generation));
+            }
+            tx.commit()?;
+        }
+    }
+
+    Ok(RemoteCheckOutcome {
+        active_writer,
+        rotated_from,
+        fork_reason,
+        merged_remote_generations,
+        abandoned_stale_staged_generation: planned.abandoned_stale_staged_generation,
+    })
+}
+
+/// Read-only remote compatibility, direct-fork, and prior-writer planning pass.
+///
+/// Never commits remote branch merges or writer rotations into SQLite so M3c
+/// can check every individual branch for relayed forks and commit branch
+/// merges, visible projection, receipts, and download queue updates inside ONE
+/// atomic `BEGIN IMMEDIATE` transaction (or roll back all of them on error).
+///
+/// When `allow_transient_peer_errors` is true, transient read errors on
+/// unrelated peer writers' manifests are isolated into
+/// `transient_peer_manifests` so healthy writers can still receive while local
+/// publication remains fail-closed.
+pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &P,
+    allow_transient_peer_errors: bool,
+) -> DurablePublishResult<PlannedRemoteCheck> {
     let mut local_state = ensure_or_rotate_identity(db)?;
     {
         let conn = db.reader();
@@ -3480,86 +3713,170 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
         "v2/libraries/{}/writers/",
         token.destination.library_id.as_str()
     );
-    let listed = provider.list_prefix(&writers_prefix)?;
+    let raw_listed = provider.list_prefix(&writers_prefix)?;
 
-    // Validate EVERY visible manifest across ALL writers for compatibility.
-    let mut visible_manifests_by_writer: BTreeMap<WriterId, Vec<(u64, ObjectKey, Sha256Digest)>> =
-        BTreeMap::new();
-    for entry in listed {
-        let ObjectKey::Manifest {
-            library_id: ref key_lib,
-            writer_id,
-            generation,
-        } = entry.key
-        else {
-            continue;
-        };
-        if *key_lib != token.destination.library_id {
-            continue;
-        }
-        let bytes = match provider.get(&entry.key) {
-            Ok(b) => b,
-            Err(ProviderError::NotFound { .. }) => continue,
-            Err(e) => return Err(DurablePublishError::Provider(e)),
-        };
-        let actual_meta = ObjectMeta::from_bytes(&bytes);
-        if actual_meta.byte_length != entry.meta.byte_length {
+    // Deduplicate listing entries deterministically and fail closed on
+    // cross-library objects or conflicting metadata for the same key.
+    let mut dedup_listed: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
+    for entry in raw_listed {
+        if entry.key.library_id() != &token.destination.library_id {
             return Err(DurablePublishError::Format(
-                FormatError::ByteLengthMismatch {
+                FormatError::CrossLibraryObject {
+                    expected: token.destination.library_id.as_str().to_string(),
+                    actual: entry.key.library_id().as_str().to_string(),
                     object_key: entry.key.as_str(),
-                    expected: entry.meta.byte_length,
-                    actual: actual_meta.byte_length,
                 },
             ));
         }
-        if actual_meta.digest != entry.meta.digest {
-            return Err(DurablePublishError::Format(FormatError::DigestMismatch {
-                object_key: entry.key.as_str(),
-                expected: entry.meta.digest.as_prefixed_str(),
-                actual: actual_meta.digest.as_prefixed_str(),
-            }));
-        }
-        match decode_manifest(
-            &token.destination.library_id,
-            Some(writer_id),
-            &entry.key,
-            &bytes,
-        ) {
-            Ok(manifest) => {
-                validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)?;
-                visible_manifests_by_writer
-                    .entry(writer_id)
-                    .or_default()
-                    .push((generation, entry.key, actual_meta.digest));
+        if let Some(prev) = dedup_listed.get(&entry.key) {
+            if prev.byte_length != entry.meta.byte_length {
+                return Err(DurablePublishError::Format(
+                    FormatError::ByteLengthMismatch {
+                        object_key: entry.key.as_str(),
+                        expected: prev.byte_length,
+                        actual: entry.meta.byte_length,
+                    },
+                ));
             }
-            Err(
-                err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
-            ) => {
-                let detail = err.to_string();
-                pause_destination_unsupported(db, token, &detail)?;
-                return Err(DurablePublishError::RemoteFormatUnsupported {
+            if prev.digest != entry.meta.digest {
+                return Err(DurablePublishError::Format(FormatError::DigestMismatch {
                     object_key: entry.key.as_str(),
-                    detail,
-                });
+                    expected: prev.digest.as_prefixed_str(),
+                    actual: entry.meta.digest.as_prefixed_str(),
+                }));
             }
-            Err(other) => return Err(DurablePublishError::Format(other)),
+        } else {
+            dedup_listed.insert(entry.key, entry.meta);
         }
     }
 
-    // Load our receipts, allocated ceiling, staged generation, and prior writers.
+    // Load our receipts, allocated ceiling, staged generation, verified
+    // receipts, and prior writers in ONE read snapshot before fetching manifests
+    // so we know which writers are local/prior vs unrelated peers.
     struct WriterCheckSnapshot {
         self_receipts: BTreeMap<u64, Sha256Digest>,
         abandoned_receipts: BTreeMap<u64, Sha256Digest>,
         last_allocated_generation: u64,
         staged_summary: Option<StagedGenerationSummary>,
         prior_writers: BTreeMap<WriterId, (u64, BTreeMap<u64, Sha256Digest>)>,
+        verified_receipts: BTreeMap<ObjectKey, Sha256Digest>,
     }
 
     let snap = {
         let mut conn = db.reader();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+
+        let mut verified_receipts: BTreeMap<ObjectKey, Sha256Digest> = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT manifest_key, manifest_digest
+                 FROM sync_writer_manifest_receipts
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND receipt_kind IN ('self_confirmed', 'remote_merged')",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        token.destination.provider,
+                        token.destination.account_id,
+                        token.destination.library_id.as_str(),
+                    ],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (k_raw, d_raw) in rows {
+                if let (Ok(k), Ok(d)) =
+                    (ObjectKey::parse(&k_raw), Sha256Digest::parse_canonical(&d_raw))
+                {
+                    verified_receipts.insert(k, d);
+                }
+            }
+            // Also recognize already-verified rescued/received manifests from
+            // `sync_writer_receive_state` for non-local writers (e.g. a
+            // same-number divergent fork rescued before rotation) so idle
+            // passes skip re-fetching them while local-writer self-receipts
+            // still detect forks on the active writer.
+            let has_receive_state_table: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_writer_receive_state')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_receive_state_table {
+                let mut stmt = tx.prepare(
+                    "SELECT writer_id, last_applied_manifest_key, last_applied_manifest_digest
+                     FROM sync_writer_receive_state
+                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                       AND last_applied_manifest_key IS NOT NULL
+                       AND last_applied_manifest_digest IS NOT NULL",
+                )?;
+                let recv_rows = stmt
+                    .query_map(
+                        params![
+                            token.destination.provider,
+                            token.destination.account_id,
+                            token.destination.library_id.as_str(),
+                        ],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (w_raw, k_raw, d_raw) in recv_rows {
+                    if let (Ok(w), Ok(k), Ok(d)) = (
+                        WriterId::parse(&w_raw),
+                        ObjectKey::parse(&k_raw),
+                        Sha256Digest::parse_canonical(&d_raw),
+                    ) {
+                        if w != local_state.writer_id {
+                            verified_receipts.insert(k, d);
+                        }
+                    }
+                }
+            }
+            let staged_row: Option<(String, String, String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT writer_id, manifest_key, manifest_digest, manifest_bytes
+                     FROM sync_staged_generations
+                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                    params![
+                        token.destination.provider,
+                        token.destination.account_id,
+                        token.destination.library_id.as_str(),
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((w_raw, k_raw, d_raw, m_bytes)) = staged_row {
+                if let (Ok(w), Ok(k), Ok(d)) = (
+                    WriterId::parse(&w_raw),
+                    ObjectKey::parse(&k_raw),
+                    Sha256Digest::parse_canonical(&d_raw),
+                ) {
+                    if Sha256Digest::from_bytes(&m_bytes) == d
+                        && decode_manifest(&token.destination.library_id, Some(w), &k, &m_bytes)
+                            .and_then(|m| {
+                                validate_protection_mode_for_runtime(
+                                    m.protection_mode,
+                                    runtime_mode,
+                                )
+                                .map_err(|_| FormatError::UnsupportedProtectionMode {
+                                    mode: m.protection_mode.as_str().to_string(),
+                                })
+                            })
+                            .is_ok()
+                    {
+                        verified_receipts.insert(k, d);
+                    }
+                }
+            }
+        }
 
         let mut self_receipts: BTreeMap<u64, Sha256Digest> = BTreeMap::new();
         let mut abandoned_receipts: BTreeMap<u64, Sha256Digest> = BTreeMap::new();
@@ -3652,8 +3969,89 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
             last_allocated_generation,
             staged_summary,
             prior_writers,
+            verified_receipts,
         }
     };
+
+    // Validate EVERY visible manifest across ALL writers for compatibility.
+    let mut visible_manifests_by_writer: BTreeMap<WriterId, Vec<(u64, ObjectKey, Sha256Digest)>> =
+        BTreeMap::new();
+    let mut fetched_manifest_bytes: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+    let mut transient_peer_manifests: BTreeMap<ObjectKey, String> = BTreeMap::new();
+    for (key, meta) in &dedup_listed {
+        let ObjectKey::Manifest {
+            writer_id,
+            generation,
+            ..
+        } = *key
+        else {
+            continue;
+        };
+        if snap.verified_receipts.get(key) == Some(&meta.digest) {
+            visible_manifests_by_writer
+                .entry(writer_id)
+                .or_default()
+                .push((generation, key.clone(), meta.digest.clone()));
+            continue;
+        }
+        let is_unrelated_peer =
+            writer_id != local_state.writer_id && !snap.prior_writers.contains_key(&writer_id);
+        let bytes = match provider.get(key) {
+            Ok(b) => b,
+            Err(ProviderError::NotFound { .. }) => continue,
+            Err(ProviderError::Transient { reason, .. })
+                if allow_transient_peer_errors && is_unrelated_peer =>
+            {
+                transient_peer_manifests.insert(key.clone(), reason);
+                continue;
+            }
+            Err(e) => return Err(DurablePublishError::Provider(e)),
+        };
+        let actual_meta = ObjectMeta::from_bytes(&bytes);
+        if actual_meta.byte_length != meta.byte_length {
+            return Err(DurablePublishError::Format(
+                FormatError::ByteLengthMismatch {
+                    object_key: key.as_str(),
+                    expected: meta.byte_length,
+                    actual: actual_meta.byte_length,
+                },
+            ));
+        }
+        if actual_meta.digest != meta.digest {
+            return Err(DurablePublishError::Format(FormatError::DigestMismatch {
+                object_key: key.as_str(),
+                expected: meta.digest.as_prefixed_str(),
+                actual: actual_meta.digest.as_prefixed_str(),
+            }));
+        }
+        match decode_manifest(
+            &token.destination.library_id,
+            Some(writer_id),
+            key,
+            &bytes,
+        ) {
+            Ok(manifest) => {
+                validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)?;
+                visible_manifests_by_writer
+                    .entry(writer_id)
+                    .or_default()
+                    .push((generation, key.clone(), actual_meta.digest));
+                fetched_manifest_bytes.insert(key.clone(), bytes);
+            }
+            Err(
+                err @ (FormatError::UnsupportedFormatVersion { .. }
+                | FormatError::UnsupportedProtectionMode { .. }),
+            ) => {
+                let detail = err.to_string();
+                pause_destination_unsupported(db, token, &detail)?;
+                return Err(DurablePublishError::RemoteFormatUnsupported {
+                    object_key: key.as_str(),
+                    detail,
+                });
+            }
+            Err(other) => return Err(DurablePublishError::Format(other)),
+        }
+    }
 
     // Detect ALL conflicting/unexplained generations for `local_state.writer_id`:
     // 1. Visible remote manifests not matching our self-confirmed, abandoned, or active staged receipts.
@@ -3796,19 +4194,12 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
         }
     }
 
-    let mut rotated_from = None;
-    let mut active_writer = local_state.writer_id;
-    let mut merged_remote_generations = Vec::new();
-
-    if let Some(ref reason) = fork_reason {
+    let mut direct_fork = None;
+    if let Some(reason) = fork_reason {
         let old_writer = local_state.writer_id;
 
-        // Before abandoning our active staged generation and rotating
-        // `old_writer`, apply the same exact-stage observation and
-        // unresolved-stage guard used for relayed forks: credit our own
-        // already-confirmed staged generation ONCE first (so only remaining
-        // truly unpublished edits rotate onto the new writer), or fail closed
-        // if our exact staged manifest is still in flight remotely!
+        // Credit our own already-confirmed active staged generation first (or
+        // fail closed if still in flight) before planning rotation.
         let mut newly_confirmed_gen = 0u64;
         if let Some(ref staged) = snap.staged_summary {
             if staged.writer_id == old_writer && staged.status != "conflicted" {
@@ -3832,17 +4223,19 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
             }
         }
 
-        // Reconstruct EVERY actual conflicting generation directly (NEVER
-        // assuming `latest` includes an earlier shadowed competing generation!).
-        // Fails closed with `CompetingGenerationUnavailable` if ANY divergent
-        // generation is hidden or missing chunks.
         let mut branches_to_merge: Vec<VerifiedRemoteBranch> = Vec::new();
         for conflict_key in conflicting_keys.values() {
+            let expected_meta = match dedup_listed.get(conflict_key).cloned() {
+                Some(m) => Some(m),
+                None => provider.head(conflict_key)?,
+            };
             let branch = verify_and_reconstruct_specific_branch(
                 provider,
                 &token.destination.library_id,
                 old_writer,
                 conflict_key,
+                expected_meta.as_ref(),
+                fetched_manifest_bytes.get(conflict_key).map(Vec::as_slice),
             )?;
             branches_to_merge.push(branch);
         }
@@ -3858,34 +4251,18 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
             .iter()
             .any(|b| b.generation < max_self_confirmed);
 
-        let merged_pairs: Vec<(WriterId, u64)> = branches_to_merge
-            .iter()
-            .map(|b| (b.writer_id, b.generation))
-            .collect();
-
-        let rotated_state = rotate_abandon_and_merge_branches(
-            db,
-            token,
-            runtime_mode,
-            provider,
+        direct_fork = Some(PlannedDirectFork {
             old_writer,
-            &branches_to_merge,
+            reason,
+            branches: branches_to_merge,
             rescued_shadowed_conflict,
-        )?;
-        rotated_from = Some(old_writer);
-        active_writer = rotated_state.writer_id;
-        merged_remote_generations.extend(merged_pairs);
-        log::info!(
-            "sync::publish: recovered from writer fork ({reason}): rotated {old_writer} -> {active_writer}"
-        );
+        });
     }
 
-    // Reconcile any prior writer of this destination (for example after M3a
-    // rotated a restored backup) that advanced remotely past our recorded receipts.
+    // Plan reconciliation of any prior writer of this destination that advanced
+    // remotely past our recorded receipts (without committing yet!).
+    let mut prior_writer_branches = Vec::new();
     for (prior_writer, (recorded_max, prior_abandoned)) in snap.prior_writers {
-        // Block BEFORE merging prior-writer history if an earlier abandoned
-        // manifest of `prior_writer` above `recorded_max` is still Staged or
-        // Confirmed remotely without provenance or a superseding confirmation.
         ensure_no_live_unsuperseded_abandoned_manifest(
             provider,
             &token.destination.library_id,
@@ -3905,6 +4282,7 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
             provider,
             &token.destination.library_id,
             prior_writer,
+            &fetched_manifest_bytes,
         )?
         else {
             continue;
@@ -3919,40 +4297,17 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
                 object_key: branch.manifest_key.as_str(),
             });
         }
-        // Precompute fingerprint OUTSIDE SQLite's write lock!
-        let branch_fp = compute_state_fingerprint(&branch.state)?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let mut conn = db
-            .conn
-            .lock()
-            .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
-        let merged_local = merge_remote_branch_in_tx(&tx, &token.destination, &branch, now)?;
-        if list_dirty_revisions_on(&tx)?.is_empty() && merged_local == branch.state {
-            tx.execute(
-                "UPDATE sync_destinations
-                 SET last_synced_state_digest = ?1, updated_at = ?2
-                 WHERE provider = ?3 AND account_id = ?4 AND library_id = ?5",
-                params![
-                    branch_fp.as_prefixed_str(),
-                    now,
-                    token.destination.provider,
-                    token.destination.account_id,
-                    token.destination.library_id.as_str(),
-                ],
-            )?;
-        }
-        tx.commit()?;
-        merged_remote_generations.push((branch.writer_id, branch.generation));
+        prior_writer_branches.push(branch);
     }
 
-    Ok(RemoteCheckOutcome {
-        active_writer,
-        rotated_from,
-        fork_reason,
-        merged_remote_generations,
+    Ok(PlannedRemoteCheck {
+        active_writer: local_state.writer_id,
+        direct_fork,
+        prior_writer_branches,
         abandoned_stale_staged_generation,
+        dedup_listed,
+        fetched_manifest_bytes,
+        transient_peer_manifests,
     })
 }
 
@@ -3992,6 +4347,7 @@ pub fn merge_verified_remote_peer<P: SyncObjectProvider>(
         provider,
         &token.destination.library_id,
         peer_writer,
+        &BTreeMap::new(),
     ) {
         Ok(b) => b,
         Err(DurablePublishError::Reconstruct(ReconstructError::Format(
@@ -6086,13 +6442,98 @@ pub fn publish_cycle<P: SyncObjectProvider>(
     runtime_mode: PublicationRuntimeMode,
     provider: &mut P,
 ) -> DurablePublishResult<PublishCycleOutcome> {
-    let mut remote_check =
-        check_remote_compatibility_and_forks(db, token, runtime_mode, provider)?;
+    publish_cycle_with_remote_check(
+        db,
+        token,
+        runtime_mode,
+        provider,
+        |db, token, runtime_mode, provider| {
+            check_remote_compatibility_and_forks(db, token, runtime_mode, provider)
+                .map(|rc| (rc, None))
+        },
+    )
+}
+
+/// Read-only check for whether the local replica has any staged work, dirty
+/// revisions, or unsynced state that requires publishing to `token`.
+fn has_pending_local_publication(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+) -> DurablePublishResult<bool> {
+    let mut conn = db.reader();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+    if load_staged_generation_summary_on(&tx, &token.destination)?.is_some() {
+        tx.commit()?;
+        return Ok(true);
+    }
+    if !list_dirty_revisions_on(&tx)?.is_empty() {
+        tx.commit()?;
+        return Ok(true);
+    }
+    let state = load_replica_state_on(&tx)?;
+    let last_synced_raw: Option<String> = tx
+        .query_row(
+            "SELECT last_synced_state_digest FROM sync_destinations
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+            params![
+                token.destination.provider,
+                token.destination.account_id,
+                token.destination.library_id.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    tx.commit()?;
+    if replica_state_is_empty(&state) {
+        return Ok(false);
+    }
+    let fp = compute_state_fingerprint(&state)?;
+    let synced = last_synced_raw
+        .as_deref()
+        .and_then(|raw| Sha256Digest::parse_canonical(raw).ok())
+        .is_some_and(|d| d == fp);
+    Ok(!synced)
+}
+
+/// Composed publication cycle parameterized by `run_remote_check` so M3c can
+/// route both initial and mid-publish (`GenerationConflict`) remote checks
+/// through atomic receive+projection+download-queue commits AND guard unsafe
+/// publication when any peer manifest had a transient read error.
+pub(crate) fn publish_cycle_with_remote_check<P, E, F>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    mut run_remote_check: F,
+) -> Result<PublishCycleOutcome, E>
+where
+    P: SyncObjectProvider,
+    E: From<DurablePublishError>,
+    F: FnMut(
+        &Db,
+        &BindingToken,
+        PublicationRuntimeMode,
+        &mut P,
+    ) -> Result<(RemoteCheckOutcome, Option<ProviderError>), E>,
+{
+    let (mut remote_check, mut publish_guard_err) =
+        run_remote_check(db, token, runtime_mode, provider)?;
     let mut total_pinned_blob_reads = 0usize;
     let mut abandoned_generations = Vec::new();
 
     for _ in 0..MAX_PUBLISH_CYCLE_ITERATIONS {
-        let stage = stage_or_resume_local_inner(db, token, runtime_mode, provider)?;
+        if let Some(guard_err) = publish_guard_err.take() {
+            if has_pending_local_publication(db, token, runtime_mode).map_err(E::from)? {
+                return Err(E::from(DurablePublishError::Provider(guard_err)));
+            }
+            return Ok(PublishCycleOutcome::UpToDate { remote_check });
+        }
+
+        let stage = stage_or_resume_local_inner(db, token, runtime_mode, provider)
+            .map_err(E::from)?;
         let (summary, resumed) = match stage {
             StageLocalOutcome::UpToDate => {
                 return Ok(PublishCycleOutcome::UpToDate { remote_check });
@@ -6113,11 +6554,14 @@ pub fn publish_cycle<P: SyncObjectProvider>(
 
         // On resume, observe remote confirmation FIRST before retrying writes!
         if resumed {
-            match observe_and_confirm_staged(db, token, runtime_mode, provider, None)? {
+            match observe_and_confirm_staged(db, token, runtime_mode, provider, None)
+                .map_err(E::from)?
+            {
                 ConfirmOutcome::NoStagedGeneration => continue,
                 ConfirmOutcome::GenerationConflict { .. } => {
-                    remote_check =
-                        check_remote_compatibility_and_forks(db, token, runtime_mode, provider)?;
+                    let (rc, guard) = run_remote_check(db, token, runtime_mode, provider)?;
+                    remote_check = rc;
+                    publish_guard_err = guard;
                     continue;
                 }
                 ConfirmOutcome::PendingConfirmation {
@@ -6157,14 +6601,13 @@ pub fn publish_cycle<P: SyncObjectProvider>(
                         abandoned_generations,
                     });
                 }
-                ConfirmOutcome::NeedsRetry { .. } => {
-                    // Fall through to upload_staged_to_provider_inner (which also
-                    // re-checks invalidation before retrying missing/failed objects).
-                }
+                ConfirmOutcome::NeedsRetry { .. } => {}
             }
         }
 
-        match upload_staged_to_provider_inner(db, token, runtime_mode, provider)? {
+        match upload_staged_to_provider_inner(db, token, runtime_mode, provider)
+            .map_err(E::from)?
+        {
             UploadOutcome::NoStagedGeneration => continue,
             UploadOutcome::AbandonedInvalidated {
                 abandoned_generation,
@@ -6173,8 +6616,9 @@ pub fn publish_cycle<P: SyncObjectProvider>(
                 continue;
             }
             UploadOutcome::GenerationConflict { .. } => {
-                remote_check =
-                    check_remote_compatibility_and_forks(db, token, runtime_mode, provider)?;
+                let (rc, guard) = run_remote_check(db, token, runtime_mode, provider)?;
+                remote_check = rc;
+                publish_guard_err = guard;
                 continue;
             }
             UploadOutcome::NeedsRetry {
@@ -6195,13 +6639,16 @@ pub fn publish_cycle<P: SyncObjectProvider>(
             UploadOutcome::StagedAllDependenciesAndManifest { .. } => {}
         }
 
-        match observe_and_confirm_staged(db, token, runtime_mode, provider, None)? {
+        match observe_and_confirm_staged(db, token, runtime_mode, provider, None)
+            .map_err(E::from)?
+        {
             ConfirmOutcome::NoStagedGeneration => {
                 return Ok(PublishCycleOutcome::UpToDate { remote_check });
             }
             ConfirmOutcome::GenerationConflict { .. } => {
-                remote_check =
-                    check_remote_compatibility_and_forks(db, token, runtime_mode, provider)?;
+                let (rc, guard) = run_remote_check(db, token, runtime_mode, provider)?;
+                remote_check = rc;
+                publish_guard_err = guard;
                 continue;
             }
             ConfirmOutcome::PendingConfirmation {
@@ -6259,5 +6706,5 @@ pub fn publish_cycle<P: SyncObjectProvider>(
         }
     }
 
-    Err(DurablePublishError::CycleRetryLimitExceeded)
+    Err(E::from(DurablePublishError::CycleRetryLimitExceeded))
 }

@@ -19,9 +19,9 @@ use crate::sync::identity::{
     prepare_write_guard, CaptureState, LocalSyncState,
 };
 use crate::sync::merge::{
-    AuthoringPair, BookFormat, BookRecord, BookmarkRecord, ChatMessageRecord, ChatRecord,
-    CollectionMembershipRecord, CollectionRecord, ContentRef, FieldCandidate, FieldRegister,
-    HighlightRecord, LifecycleState, MembershipState, MergeError, ReadingPosition,
+    author_keep, AuthoringPair, BookFormat, BookRecord, BookmarkRecord, ChatMessageRecord,
+    ChatRecord, CollectionMembershipRecord, CollectionRecord, ContentRef, FieldCandidate,
+    FieldRegister, HighlightRecord, LifecycleState, MembershipState, MergeError, ReadingPosition,
     ReadingStateRecord, ReadingStatus, ReplicaState, ReviewCounter, SyncDomain, VersionVector,
     VocabMastery, VocabSchedule, VocabWordRecord, WriterId,
 };
@@ -3347,4 +3347,501 @@ pub(crate) fn mark_revisions_published_up_to(db: &Db, max_revision_seq: u64) -> 
 pub fn dirty_domains(db: &Db) -> AppResult<BTreeSet<SyncDomain>> {
     let dirty = list_dirty_revisions(db)?;
     Ok(dirty.into_iter().map(|d| d.domain).collect())
+}
+
+// -----------------------------------------------------------------------------
+// Explicit Keep & Conflict Resolution (reusing M2b causal rules in SQLite)
+// -----------------------------------------------------------------------------
+
+impl SyncTxContext {
+    /// Explicitly Keep a book that survived a concurrent deletion, superseding
+    /// only `shown_deletions` so unseen concurrent deletions are preserved and
+    /// later removing the surviving descendant cannot hide the book.
+    pub fn record_keep_book(
+        &mut self,
+        tx: &Transaction<'_>,
+        book_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_book(tx, book_id)? else {
+            return Err(AppError::Other(format!("Book not found in sync_books: {book_id}")));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(&mut record.lifecycle, "book", book_id, author, shown_deletions)
+            .map_err(|e| to_app_err("record_keep_book", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_book(tx, &record, false)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Books,
+            book_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    pub fn record_keep_highlight(
+        &mut self,
+        tx: &Transaction<'_>,
+        highlight_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_highlight(tx, highlight_id)? else {
+            return Err(AppError::Other(format!(
+                "Highlight not found in sync_highlights: {highlight_id}"
+            )));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(
+            &mut record.lifecycle,
+            "highlight",
+            highlight_id,
+            author,
+            shown_deletions,
+        )
+        .map_err(|e| to_app_err("record_keep_highlight", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_highlight(tx, &record)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Highlights,
+            highlight_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    pub fn record_keep_bookmark(
+        &mut self,
+        tx: &Transaction<'_>,
+        bookmark_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_bookmark(tx, bookmark_id)? else {
+            return Err(AppError::Other(format!(
+                "Bookmark not found in sync_bookmarks: {bookmark_id}"
+            )));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(
+            &mut record.lifecycle,
+            "bookmark",
+            bookmark_id,
+            author,
+            shown_deletions,
+        )
+        .map_err(|e| to_app_err("record_keep_bookmark", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_bookmark(tx, &record)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Bookmarks,
+            bookmark_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    pub fn record_keep_vocab_word(
+        &mut self,
+        tx: &Transaction<'_>,
+        vocab_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_vocab(tx, vocab_id)? else {
+            return Err(AppError::Other(format!(
+                "Vocab word not found in sync_vocab_words: {vocab_id}"
+            )));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(
+            &mut record.lifecycle,
+            "vocab_word",
+            vocab_id,
+            author,
+            shown_deletions,
+        )
+        .map_err(|e| to_app_err("record_keep_vocab_word", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_vocab(tx, &record)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::VocabWords,
+            vocab_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    pub fn record_keep_collection(
+        &mut self,
+        tx: &Transaction<'_>,
+        collection_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_collection(tx, collection_id)? else {
+            return Err(AppError::Other(format!(
+                "Collection not found in sync_collections: {collection_id}"
+            )));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(
+            &mut record.lifecycle,
+            "collection",
+            collection_id,
+            author,
+            shown_deletions,
+        )
+        .map_err(|e| to_app_err("record_keep_collection", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_collection(tx, &record)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Collections,
+            collection_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    pub fn record_keep_chat(
+        &mut self,
+        tx: &Transaction<'_>,
+        chat_id: &str,
+        shown_deletions: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let Some(mut record) = Self::load_chat(tx, chat_id)? else {
+            return Err(AppError::Other(format!(
+                "Chat not found in sync_chats: {chat_id}"
+            )));
+        };
+        let author = self.peek_next_author()?;
+        let cand = author_keep(&mut record.lifecycle, "chat", chat_id, author, shown_deletions)
+            .map_err(|e| to_app_err("record_keep_chat", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_chat(tx, &record)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Chats,
+            chat_id,
+            "",
+            "lifecycle",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        Ok(true)
+    }
+
+    /// Resolve a multi-value reading position conflict following M2's exact
+    /// liveness, effective-basis, empty-basis, and no-op rules: supersedes ONLY
+    /// `shown_authors` (plus already-covered deleted competitors), never
+    /// resurrects a deleted/suppressed book, leaves counters unchanged on
+    /// rejection or no-op, and projects the actual M2 winner to `books`.
+    pub fn record_resolve_reading_position(
+        &mut self,
+        tx: &Transaction<'_>,
+        book_id: &str,
+        chosen: ReadingPosition,
+        shown_authors: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        chosen
+            .validate()
+            .map_err(|e| to_app_err("resolve reading position", e))?;
+        let state = load_replica_state_on(tx)?;
+        let Some(book) = state.books.get(book_id) else {
+            return Err(to_app_err(
+                "record_resolve_reading_position",
+                MergeError::MissingEntity {
+                    kind: "book",
+                    id: book_id.to_string(),
+                },
+            ));
+        };
+        let projection = state.project();
+        if !projection.books.contains_key(book_id) {
+            return Err(to_app_err(
+                "record_resolve_reading_position",
+                MergeError::EntityDeleted {
+                    kind: "book",
+                    id: book_id.to_string(),
+                },
+            ));
+        }
+        let Some(mut rs) = state.reading_states.get(book_id).cloned() else {
+            return Err(to_app_err(
+                "record_resolve_reading_position",
+                MergeError::MissingEntity {
+                    kind: "reading_state",
+                    id: book_id.to_string(),
+                },
+            ));
+        };
+
+        let covered = carried_coverage(&book.lifecycle).remove("reading_state");
+        let (should_emit, basis) = {
+            let effective = rs.position.effective_register(covered.as_ref());
+            let eff_candidates = effective.candidates();
+            if !eff_candidates.is_empty() && shown_authors.is_empty() {
+                return Err(to_app_err(
+                    "record_resolve_reading_position",
+                    MergeError::EmptyResolutionBasis {
+                        entity_id: book_id.to_string(),
+                        field: "reading_state",
+                    },
+                ));
+            }
+            for pair in shown_authors {
+                if !eff_candidates.iter().any(|c| c.author == *pair) {
+                    return Err(to_app_err(
+                        "record_resolve_reading_position",
+                        MergeError::MissingBaseCandidate {
+                            entity_id: book_id.to_string(),
+                            author: *pair,
+                        },
+                    ));
+                }
+            }
+            let emit = !(eff_candidates.len() == 1
+                && shown_authors
+                    .iter()
+                    .all(|pair| *pair == eff_candidates[0].author)
+                && eff_candidates[0].value == chosen);
+            let mut basis: Vec<AuthoringPair> = shown_authors.to_vec();
+            for c in rs.position.candidates() {
+                if !eff_candidates.iter().any(|ec| ec.author == c.author)
+                    && !basis.contains(&c.author)
+                {
+                    basis.push(c.author);
+                }
+            }
+            (emit, basis)
+        };
+
+        if !should_emit {
+            return Ok(false);
+        }
+
+        let author = self.peek_next_author()?;
+        let cand = rs
+            .position
+            .author_based_on(book_id, author, chosen, &basis)
+            .map_err(|e| to_app_err("record_resolve_reading_position", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_reading_state(tx, &rs)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::ReadingStates,
+            book_id,
+            "",
+            "position",
+            cand.author,
+            &cand.supersedes,
+        )?;
+
+        // Project the ACTUAL M2 winner (an unseen concurrent variant may still
+        // outrank `chosen`!).
+        let projected = rs.project_with_coverage(covered.as_ref());
+        let (status, progress, locator) = projected
+            .projected
+            .as_ref()
+            .map(|p| (p.status.as_str(), i32::from(p.progress), p.locator.as_deref()))
+            .unwrap_or(("unread", 0, None));
+        tx.execute(
+            "UPDATE books SET status = ?1, progress = ?2, current_cfi = ?3, updated_at = ?4 WHERE id = ?5",
+            params![status, progress, locator, self.now, book_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Resolve competing highlight note texts following M2's exact liveness,
+    /// effective-basis, empty-basis, and no-op rules: supersedes ONLY
+    /// `shown_authors` (plus already-covered deleted competitors), never
+    /// resurrects a deleted highlight or suppressed parent book, leaves
+    /// counters unchanged on rejection or no-op, and projects the actual M2
+    /// winner to `highlights`.
+    pub fn record_resolve_highlight_note(
+        &mut self,
+        tx: &Transaction<'_>,
+        highlight_id: &str,
+        chosen_note: Option<String>,
+        shown_authors: &[AuthoringPair],
+    ) -> AppResult<bool> {
+        if !self.is_recording() {
+            return Ok(false);
+        }
+        let state = load_replica_state_on(tx)?;
+        if !state.highlights.contains_key(highlight_id) {
+            return Err(to_app_err(
+                "record_resolve_highlight_note",
+                MergeError::MissingEntity {
+                    kind: "highlight",
+                    id: highlight_id.to_string(),
+                },
+            ));
+        }
+        let projection = state.project();
+        if !projection.highlights.contains_key(highlight_id) {
+            return Err(to_app_err(
+                "record_resolve_highlight_note",
+                MergeError::EntityDeleted {
+                    kind: "highlight",
+                    id: highlight_id.to_string(),
+                },
+            ));
+        }
+        let mut hl = state.highlights[highlight_id].clone();
+        let covered = carried_coverage(&hl.lifecycle);
+        let (should_emit, basis) = {
+            let effective = hl.note.effective_register(covered.get("note"));
+            let eff_candidates = effective.candidates();
+            if !eff_candidates.is_empty() && shown_authors.is_empty() {
+                return Err(to_app_err(
+                    "record_resolve_highlight_note",
+                    MergeError::EmptyResolutionBasis {
+                        entity_id: highlight_id.to_string(),
+                        field: "highlight.note",
+                    },
+                ));
+            }
+            for pair in shown_authors {
+                if !eff_candidates.iter().any(|c| c.author == *pair) {
+                    return Err(to_app_err(
+                        "record_resolve_highlight_note",
+                        MergeError::MissingBaseCandidate {
+                            entity_id: highlight_id.to_string(),
+                            author: *pair,
+                        },
+                    ));
+                }
+            }
+            let emit = !(eff_candidates.len() == 1
+                && shown_authors
+                    .iter()
+                    .all(|pair| *pair == eff_candidates[0].author)
+                && eff_candidates[0].value == chosen_note);
+            let mut basis: Vec<AuthoringPair> = shown_authors.to_vec();
+            for c in hl.note.candidates() {
+                if !eff_candidates.iter().any(|ec| ec.author == c.author)
+                    && !basis.contains(&c.author)
+                {
+                    basis.push(c.author);
+                }
+            }
+            (emit, basis)
+        };
+
+        if !should_emit {
+            return Ok(false);
+        }
+
+        let author = self.peek_next_author()?;
+        let cand = hl
+            .note
+            .author_based_on(highlight_id, author, chosen_note, &basis)
+            .map_err(|e| to_app_err("record_resolve_highlight_note", e))?;
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+        self.save_highlight(tx, &hl)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::Highlights,
+            highlight_id,
+            "",
+            "note",
+            cand.author,
+            &cand.supersedes,
+        )?;
+
+        // Project the ACTUAL M2 winner (an unseen concurrent variant may still
+        // outrank `chosen_note`!).
+        let projected = hl.project();
+        tx.execute(
+            "UPDATE highlights SET note = ?1, updated_at = ?2 WHERE id = ?3",
+            params![projected.note, self.now, highlight_id],
+        )?;
+        Ok(true)
+    }
+}
+
+/// Atomically persist an explicit `Keep` choice on a book that survived deletion.
+pub fn keep_book(db: &Db, book_id: &str, shown_deletions: &[AuthoringPair]) -> AppResult<bool> {
+    with_synced_tx(db, |tx, ctx| ctx.record_keep_book(tx, book_id, shown_deletions))
+}
+
+/// Atomically persist an explicit `Keep` choice on a highlight that survived deletion.
+pub fn keep_highlight(
+    db: &Db,
+    highlight_id: &str,
+    shown_deletions: &[AuthoringPair],
+) -> AppResult<bool> {
+    with_synced_tx(db, |tx, ctx| {
+        ctx.record_keep_highlight(tx, highlight_id, shown_deletions)
+    })
+}
+
+/// Atomically resolve a divergent reading position conflict in SQLite.
+pub fn resolve_reading_position(
+    db: &Db,
+    book_id: &str,
+    chosen: ReadingPosition,
+    shown_authors: &[AuthoringPair],
+) -> AppResult<bool> {
+    with_synced_tx(db, |tx, ctx| {
+        ctx.record_resolve_reading_position(tx, book_id, chosen.clone(), shown_authors)
+    })
+}
+
+/// Atomically resolve competing highlight note texts in SQLite.
+pub fn resolve_highlight_note(
+    db: &Db,
+    highlight_id: &str,
+    chosen_note: Option<String>,
+    shown_authors: &[AuthoringPair],
+) -> AppResult<bool> {
+    with_synced_tx(db, |tx, ctx| {
+        ctx.record_resolve_highlight_note(tx, highlight_id, chosen_note.clone(), shown_authors)
+    })
 }
