@@ -1,0 +1,894 @@
+{
+  "schema_version": 2,
+  "id": "delete_vs_concurrent_metadata_reading_and_chat_reply",
+  "description": "Concurrent metadata edit, reading-state page turn, chat reply (multi-level chat -> book ancestor survival), and vocabulary review each keep their deleted target and required ancestors alive with exact survival causes and content references.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 19
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-chat": {
+        "id": "book-chat",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:chat-epub",
+          "byte_length": 600000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000003000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Chat Book",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author C",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-meta": {
+        "id": "book-meta",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:meta-epub",
+          "byte_length": 400000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Meta Old",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author M",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-progress": {
+        "id": "book-progress",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:prog-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Prog Book",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author P",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-vocab": {
+        "id": "book-vocab",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:vocab-epub",
+          "byte_length": 700000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000004000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Vocab Book",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author V",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-progress": {
+        "book_id": "book-progress",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 40, "locator": "epubcfi(/6/12!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {
+      "vocab-1": {
+        "id": "vocab-1",
+        "book_id": "book-vocab",
+        "word": "ephemeral",
+        "definition": "Lasting for a very short time.",
+        "context_sentence": null,
+        "context_explanation": null,
+        "cfi": "epubcfi(/6/4!/4/2/1:0)",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "schedule": {
+          "candidates": [
+            {
+              "value": { "mastery": "learning", "next_review_at": 1700100000000 },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 19 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "reviews": {
+          "base_count": 1,
+          "writer_increments": {}
+        }
+      }
+    },
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {
+      "chat-1": {
+        "id": "chat-1",
+        "book_id": "book-chat",
+        "model": "gpt-4o",
+        "metadata": null,
+        "created_at": 1700000008000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Discussion",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "pinned": {
+          "candidates": [
+            {
+              "value": false,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages": {
+      "msg-1": {
+        "id": "msg-1",
+        "chat_id": "chat-1",
+        "role": "user",
+        "content": "Initial question.",
+        "context": null,
+        "metadata": null,
+        "order": 1,
+        "created_at": 1700000009000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-meta"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-progress"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-chat"
+    },
+    {
+      "kind": "delete_vocab_word",
+      "replica": "mac_a",
+      "vocab_id": "vocab-1"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-meta",
+      "title": "Meta Revised"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-progress",
+      "progress": 75,
+      "locator": "epubcfi(/6/24!/4/2/1:0)"
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "mac_b",
+      "id": "msg-2",
+      "chat_id": "chat-1",
+      "role": "assistant",
+      "content": "Offline reply keeps thread alive.",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000050000
+    },
+    {
+      "kind": "review_vocab_word",
+      "replica": "mac_b",
+      "vocab_id": "vocab-1",
+      "mastery": "mastered",
+      "next_review_at": 1700500000000
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 25,
+      "mac_b": 4
+    },
+    "state": {
+      "books": {
+        "book-chat": {
+          "id": "book-chat",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:chat-epub",
+            "byte_length": 600000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 10 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 9 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 22 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 8 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Chat Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author C",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-meta": {
+          "id": "book-meta",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:meta-epub",
+            "byte_length": 400000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 2 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 20 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 1 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Meta Revised",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 2 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author M",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-progress": {
+          "id": "book-progress",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:prog-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 6 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 7 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 5 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 21 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 4 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Prog Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author P",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-vocab": {
+          "id": "book-vocab",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:vocab-epub",
+            "byte_length": 700000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000004000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Vocab Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author V",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-progress": {
+          "book_id": "book-progress",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 75, "locator": "epubcfi(/6/24!/4/2/1:0)" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {
+        "vocab-1": {
+          "id": "vocab-1",
+          "book_id": "book-vocab",
+          "word": "ephemeral",
+          "definition": "Lasting for a very short time.",
+          "context_sentence": null,
+          "context_explanation": null,
+          "cfi": "epubcfi(/6/4!/4/2/1:0)",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "schedule": { "10000000-0000-4000-8000-000000000001": 19 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 25 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 18 }
+              }
+            ]
+          },
+          "schedule": {
+            "candidates": [
+              {
+                "value": { "mastery": "mastered", "next_review_at": 1700500000000 },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 19 }
+              }
+            ]
+          },
+          "reviews": {
+            "base_count": 1,
+            "writer_increments": {
+              "7fffffff-0000-4000-8000-000000000002": 1
+            }
+          }
+        }
+      },
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {
+        "chat-1": {
+          "id": "chat-1",
+          "book_id": "book-chat",
+          "model": "gpt-4o",
+          "metadata": null,
+          "created_at": 1700000008000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "pinned": { "10000000-0000-4000-8000-000000000001": 13 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 12 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 23 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 11 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Discussion",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "pinned": {
+            "candidates": [
+              {
+                "value": false,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "chat_messages": {
+        "msg-1": {
+          "id": "msg-1",
+          "chat_id": "chat-1",
+          "role": "user",
+          "content": "Initial question.",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000009000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {}
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 24 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 14 }
+              }
+            ]
+          }
+        },
+        "msg-2": {
+          "id": "msg-2",
+          "chat_id": "chat-1",
+          "role": "assistant",
+          "content": "Offline reply keeps thread alive.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000050000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "books": {
+        "book-chat": {
+          "id": "book-chat",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:chat-epub",
+            "byte_length": 600000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "title": "Chat Book",
+          "author": "Author C",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 22 }
+            ],
+            "causes": [
+              {
+                "kind": "surviving_descendant",
+                "entity": { "kind": "chat", "id": "chat-1" }
+              }
+            ]
+          }
+        },
+        "book-meta": {
+          "id": "book-meta",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:meta-epub",
+            "byte_length": 400000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Meta Revised",
+          "author": "Author M",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 20 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "title",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 }
+              }
+            ]
+          }
+        },
+        "book-progress": {
+          "id": "book-progress",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:prog-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Prog Book",
+          "author": "Author P",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 21 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "reading_state",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 }
+              }
+            ]
+          }
+        },
+        "book-vocab": {
+          "id": "book-vocab",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:vocab-epub",
+            "byte_length": 700000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000004000,
+          "title": "Vocab Book",
+          "author": "Author V",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {
+        "book-progress": {
+          "projected": { "status": "reading", "progress": 75, "locator": "epubcfi(/6/24!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {
+        "vocab-1": {
+          "id": "vocab-1",
+          "book_id": "book-vocab",
+          "word": "ephemeral",
+          "definition": "Lasting for a very short time.",
+          "context_sentence": null,
+          "context_explanation": null,
+          "cfi": "epubcfi(/6/4!/4/2/1:0)",
+          "mastery": "mastered",
+          "next_review_at": 1700500000000,
+          "review_count": 2,
+          "created_at": 1700000010000,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 25 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "schedule",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              },
+              {
+                "kind": "concurrent_review",
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "count": 1
+              }
+            ]
+          }
+        }
+      },
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {
+        "chat-1": {
+          "id": "chat-1",
+          "book_id": "book-chat",
+          "title": "Discussion",
+          "model": "gpt-4o",
+          "pinned": false,
+          "metadata": null,
+          "created_at": 1700000008000,
+          "message_ids": ["msg-2"],
+          "message_count": 1,
+          "last_message_id": "msg-2",
+          "last_message": "Offline reply keeps thread alive.",
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 23 }
+            ],
+            "causes": [
+              {
+                "kind": "surviving_descendant",
+                "entity": { "kind": "chat_message", "id": "msg-2" }
+              }
+            ]
+          }
+        }
+      },
+      "chat_messages": {
+        "msg-2": {
+          "id": "msg-2",
+          "chat_id": "chat-1",
+          "role": "assistant",
+          "content": "Offline reply keeps thread alive.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000050000
+        }
+      },
+      "content_refs": [
+        {
+          "digest": "sha256:chat-epub",
+          "byte_length": 600000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:meta-epub",
+          "byte_length": 400000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:prog-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:vocab-epub",
+          "byte_length": 700000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "chat_message", "id": "msg-1" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}

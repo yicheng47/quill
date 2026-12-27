@@ -1,0 +1,563 @@
+{
+  "schema_version": 2,
+  "id": "late_parent_arrival_and_empty_replica_no_implicit_delete",
+  "description": "Progress and child records delivered before their parent book and collection converge to the exact single book at the updated reading position once the parent arrives, and merging an empty or reset third replica never creates an implicit deletion.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0,
+      "starts_empty": true
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 0,
+      "starts_empty": true
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0,
+      "starts_empty": true
+    }
+  },
+  "initial_state": {
+    "books": {},
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "create_book",
+      "replica": "mac_a",
+      "id": "book-1",
+      "format": "epub",
+      "file_ref": {
+        "digest": "sha256:late-book",
+        "byte_length": 1000000,
+        "media_type": "application/epub+zip"
+      },
+      "cover_ref": {
+        "digest": "sha256:late-cover",
+        "byte_length": 24000,
+        "media_type": "image/png"
+      },
+      "created_at": 1700000001000,
+      "title": "Late Book",
+      "author": "Author L",
+      "description": null,
+      "genre": null,
+      "initial_position": {
+        "status": "reading",
+        "progress": 35,
+        "locator": "epubcfi(/6/12!/4/2/1:0)"
+      }
+    },
+    {
+      "kind": "create_highlight",
+      "replica": "mac_a",
+      "id": "hl-1",
+      "book_id": "book-1",
+      "cfi_range": "epubcfi(/6/12!/4/2/1:0,/4/2/1:15)",
+      "text_content": "Early quote",
+      "color": "yellow",
+      "note": "Note 1",
+      "created_at": 1700000002000
+    },
+    {
+      "kind": "create_bookmark",
+      "replica": "mac_a",
+      "id": "bm-1",
+      "book_id": "book-1",
+      "cfi": "epubcfi(/6/12!/4/2/1:0)",
+      "label": "Mark 1",
+      "created_at": 1700000003000
+    },
+    {
+      "kind": "create_vocab_word",
+      "replica": "mac_a",
+      "id": "vocab-1",
+      "book_id": "book-1",
+      "word": "quiescent",
+      "definition": "In a state of inactivity.",
+      "context_sentence": null,
+      "context_explanation": null,
+      "cfi": "epubcfi(/6/12!/4/2/1:0)",
+      "created_at": 1700000004000
+    },
+    {
+      "kind": "create_collection",
+      "replica": "mac_a",
+      "id": "col-1",
+      "name": "Favorites",
+      "sort_order": 0,
+      "created_at": 1700000005000
+    },
+    {
+      "kind": "add_book_to_collection",
+      "replica": "mac_a",
+      "collection_id": "col-1",
+      "book_id": "book-1"
+    },
+    {
+      "kind": "create_chat",
+      "replica": "mac_a",
+      "id": "chat-1",
+      "book_id": "book-1",
+      "title": "Questions",
+      "model": "gpt-4o",
+      "pinned": false,
+      "metadata": null,
+      "created_at": 1700000006000
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "mac_a",
+      "id": "msg-1",
+      "chat_id": "chat-1",
+      "role": "user",
+      "content": "Summarize so far.",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000007000
+    },
+    {
+      "kind": "sync_domains",
+      "from": "mac_a",
+      "to": "mac_b",
+      "domains": [
+        "reading_states",
+        "highlights",
+        "bookmarks",
+        "vocab_words",
+        "collection_memberships",
+        "chats",
+        "chat_messages"
+      ]
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-1",
+      "progress": 58,
+      "locator": "epubcfi(/6/20!/4/2/1:0)"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-1",
+      "note": "Updated before parent arrived"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_b", "iphone_c", "mac_a"],
+    ["mac_a", "iphone_c", "mac_b"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["iphone_c", "mac_a", "mac_b"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["mac_a", "mac_b", "iphone_c"],
+    ["mac_b", "mac_a", "iphone_c", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 19,
+      "mac_b": 2
+    },
+    "state": {
+      "books": {
+        "book-1": {
+          "id": "book-1",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:late-book",
+            "byte_length": 1000000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:late-cover",
+            "byte_length": 24000,
+            "media_type": "image/png"
+          },
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Late Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author L",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-1": {
+          "book_id": "book-1",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 58, "locator": "epubcfi(/6/20!/4/2/1:0)" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 4 }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {
+        "hl-1": {
+          "id": "hl-1",
+          "book_id": "book-1",
+          "cfi_range": "epubcfi(/6/12!/4/2/1:0,/4/2/1:15)",
+          "text_content": "Early quote",
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Updated before parent arrived",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {
+        "bm-1": {
+          "id": "bm-1",
+          "book_id": "book-1",
+          "cfi": "epubcfi(/6/12!/4/2/1:0)",
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Mark 1",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "vocab_words": {
+        "vocab-1": {
+          "id": "vocab-1",
+          "book_id": "book-1",
+          "word": "quiescent",
+          "definition": "In a state of inactivity.",
+          "context_sentence": null,
+          "context_explanation": null,
+          "cfi": "epubcfi(/6/12!/4/2/1:0)",
+          "created_at": 1700000004000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "schedule": {
+            "candidates": [
+              {
+                "value": { "mastery": "new", "next_review_at": null },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "reviews": {
+            "base_count": 0,
+            "writer_increments": {}
+          }
+        }
+      },
+      "collections": {
+        "col-1": {
+          "id": "col-1",
+          "created_at": 1700000005000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Favorites",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "collection_memberships": {
+        "col-1": {
+          "book-1": {
+            "collection_id": "col-1",
+            "book_id": "book-1",
+            "state": {
+              "candidates": [
+                {
+                  "value": "present",
+                  "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "chats": {
+        "chat-1": {
+          "id": "chat-1",
+          "book_id": "book-1",
+          "model": "gpt-4o",
+          "metadata": null,
+          "created_at": 1700000006000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Questions",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "pinned": {
+            "candidates": [
+              {
+                "value": false,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "chat_messages": {
+        "msg-1": {
+          "id": "msg-1",
+          "chat_id": "chat-1",
+          "role": "user",
+          "content": "Summarize so far.",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000007000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 19 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "books": {
+        "book-1": {
+          "id": "book-1",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:late-book",
+            "byte_length": 1000000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:late-cover",
+            "byte_length": 24000,
+            "media_type": "image/png"
+          },
+          "created_at": 1700000001000,
+          "title": "Late Book",
+          "author": "Author L",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {
+        "book-1": {
+          "projected": { "status": "reading", "progress": 58, "locator": "epubcfi(/6/20!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {
+        "hl-1": {
+          "color": "yellow",
+          "note": "Updated before parent arrived",
+          "note_variants": [
+            {
+              "value": "Updated before parent arrived",
+              "authors": [
+                { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 }
+              ]
+            }
+          ],
+          "has_note_conflict": false
+        }
+      },
+      "bookmarks": {
+        "bm-1": {
+          "id": "bm-1",
+          "book_id": "book-1",
+          "cfi": "epubcfi(/6/12!/4/2/1:0)",
+          "label": "Mark 1",
+          "created_at": 1700000003000
+        }
+      },
+      "vocab_words": {
+        "vocab-1": {
+          "id": "vocab-1",
+          "book_id": "book-1",
+          "word": "quiescent",
+          "definition": "In a state of inactivity.",
+          "context_sentence": null,
+          "context_explanation": null,
+          "cfi": "epubcfi(/6/12!/4/2/1:0)",
+          "mastery": "new",
+          "next_review_at": null,
+          "review_count": 0,
+          "created_at": 1700000004000
+        }
+      },
+      "collections": {
+        "col-1": {
+          "id": "col-1",
+          "name": "Favorites",
+          "sort_order": 0,
+          "created_at": 1700000005000,
+          "book_ids": ["book-1"]
+        }
+      },
+      "collection_order": ["col-1"],
+      "collection_memberships": [
+        { "collection_id": "col-1", "book_id": "book-1" }
+      ],
+      "chats": {
+        "chat-1": {
+          "id": "chat-1",
+          "book_id": "book-1",
+          "title": "Questions",
+          "model": "gpt-4o",
+          "pinned": false,
+          "metadata": null,
+          "created_at": 1700000006000,
+          "message_ids": ["msg-1"],
+          "message_count": 1,
+          "last_message_id": "msg-1",
+          "last_message": "Summarize so far."
+        }
+      },
+      "chat_messages": {
+        "msg-1": {
+          "id": "msg-1",
+          "chat_id": "chat-1",
+          "role": "user",
+          "content": "Summarize so far.",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000007000
+        }
+      },
+      "content_refs": [
+        {
+          "digest": "sha256:late-book",
+          "byte_length": 1000000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:late-cover",
+          "byte_length": 24000,
+          "media_type": "image/png"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

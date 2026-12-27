@@ -1,0 +1,524 @@
+{
+  "schema_version": 2,
+  "id": "delete_collection_vs_concurrent_membership_and_keep",
+  "description": "Deleting a collection removes observed memberships while an unseen concurrent book addition keeps the collection alive with its survival reason (leaving books untouched), and explicit Keep clears a collection delete-versus-rename survival conflict.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 13
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-1": {
+        "id": "book-1",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:book-1",
+          "byte_length": 300000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Book 1",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author 1",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-2": {
+        "id": "book-2",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:book-2",
+          "byte_length": 350000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Book 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {
+      "col-kept": {
+        "id": "col-kept",
+        "created_at": 1700000020000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "History",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 1,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "col-survive": {
+        "id": "col-survive",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "Sci-Fi",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 0,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "collection_memberships": {
+      "col-survive": {
+        "book-1": {
+          "collection_id": "col-survive",
+          "book_id": "book-1",
+          "state": {
+            "candidates": [
+              {
+                "value": "present",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "delete_collection",
+      "replica": "mac_a",
+      "collection_id": "col-survive"
+    },
+    {
+      "kind": "add_book_to_collection",
+      "replica": "mac_b",
+      "collection_id": "col-survive",
+      "book_id": "book-2"
+    },
+    {
+      "kind": "delete_collection",
+      "replica": "mac_a",
+      "collection_id": "col-kept"
+    },
+    {
+      "kind": "rename_collection",
+      "replica": "mac_b",
+      "collection_id": "col-kept",
+      "name": "World History"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_b",
+      "to": "mac_a"
+    },
+    {
+      "kind": "keep_collection",
+      "replica": "mac_a",
+      "collection_id": "col-kept",
+      "shown_deletions": [
+        { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 }
+      ]
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 17,
+      "mac_b": 2
+    },
+    "state": {
+      "books": {
+        "book-1": {
+          "id": "book-1",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:book-1",
+            "byte_length": 300000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Book 1",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author 1",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-2": {
+          "id": "book-2",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:book-2",
+            "byte_length": 350000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Book 2",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author 2",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {
+        "col-kept": {
+          "id": "col-kept",
+          "created_at": 1700000020000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "alive",
+                  "suppressed_fields": {
+                    "name": { "10000000-0000-4000-8000-000000000001": 11 },
+                    "sort_order": { "10000000-0000-4000-8000-000000000001": 12 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 16 }
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "World History",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 11 }
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 1,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "col-survive": {
+          "id": "col-survive",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "name": { "10000000-0000-4000-8000-000000000001": 8 },
+                    "sort_order": { "10000000-0000-4000-8000-000000000001": 9 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Sci-Fi",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "collection_memberships": {
+        "col-survive": {
+          "book-1": {
+            "collection_id": "col-survive",
+            "book_id": "book-1",
+            "state": {
+              "candidates": [
+                {
+                  "value": "removed",
+                  "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                  "supersedes": { "10000000-0000-4000-8000-000000000001": 13 }
+                }
+              ]
+            }
+          },
+          "book-2": {
+            "collection_id": "col-survive",
+            "book_id": "book-2",
+            "state": {
+              "candidates": [
+                {
+                  "value": "present",
+                  "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-1": {
+          "id": "book-1",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:book-1",
+            "byte_length": 300000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Book 1",
+          "author": "Author 1",
+          "description": null,
+          "genre": null
+        },
+        "book-2": {
+          "id": "book-2",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:book-2",
+            "byte_length": 350000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Book 2",
+          "author": "Author 2",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {
+        "col-kept": {
+          "id": "col-kept",
+          "name": "World History",
+          "sort_order": 1,
+          "created_at": 1700000020000,
+          "book_ids": []
+        },
+        "col-survive": {
+          "id": "col-survive",
+          "name": "Sci-Fi",
+          "sort_order": 0,
+          "created_at": 1700000010000,
+          "book_ids": ["book-2"],
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 }
+            ],
+            "causes": [
+              {
+                "kind": "surviving_descendant",
+                "entity": {
+                  "kind": "collection_membership",
+                  "collection_id": "col-survive",
+                  "book_id": "book-2"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "collection_order": ["col-survive", "col-kept"],
+      "collection_memberships": [
+        { "collection_id": "col-survive", "book_id": "book-2" }
+      ],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:book-1",
+          "byte_length": 300000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:book-2",
+          "byte_length": 350000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

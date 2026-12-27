@@ -44,8 +44,37 @@ pub enum MergeError {
     },
     #[error("missing {kind} entity: {id}")]
     MissingEntity { kind: &'static str, id: String },
+    #[error("duplicate {kind} entity id: {id}")]
+    DuplicateEntityId { kind: &'static str, id: String },
+    #[error("{kind} entity {id} is deleted")]
+    EntityDeleted { kind: &'static str, id: String },
     #[error("highlight anchor mismatch for id {id}")]
     HighlightAnchorMismatch { id: String },
+    #[error("{kind} anchor mismatch for id {id}")]
+    EntityAnchorMismatch { kind: &'static str, id: String },
+    #[error("invalid content reference: {reason}")]
+    InvalidContentRef { reason: &'static str },
+    #[error("invalid chat message order {0}: message order must be >= 1")]
+    InvalidMessageOrder(u64),
+    #[error("invalid chat message role for {id}: role must not be empty")]
+    InvalidMessageRole { id: String },
+    #[error("review count overflow for vocab word {id}")]
+    ReviewCountOverflow { id: String },
+    #[error("{kind} entity {id} has an empty lifecycle register")]
+    EmptyLifecycle { kind: &'static str, id: String },
+    #[error("keep on {kind} {id} requires at least one shown deletion marker")]
+    EmptyKeepBasis { kind: &'static str, id: String },
+    #[error("keep on {kind} {id} referenced non-deletion lifecycle candidate {author}")]
+    KeepBasisNotDeletion {
+        kind: &'static str,
+        id: String,
+        author: AuthoringPair,
+    },
+    #[error("collection membership map key mismatch for collection {collection_id} and book {book_id}")]
+    MembershipKeyMismatch {
+        collection_id: String,
+        book_id: String,
+    },
 }
 
 pub type MergeResult<T> = Result<T, MergeError>;
@@ -545,6 +574,32 @@ impl<T: Clone + Eq> FieldRegister<T> {
             }
         }
         groups
+    }
+
+    /// Return a register containing only candidates NOT covered by `covered`
+    /// whenever at least one uncovered candidate exists; otherwise return
+    /// `self` unchanged so unrelated metadata needed by a surviving record is
+    /// retained.
+    pub fn effective_register(&self, covered: Option<&VersionVector>) -> Self {
+        let Some(vv) = covered else {
+            return self.clone();
+        };
+        if vv.is_empty() {
+            return self.clone();
+        }
+        let uncovered: Vec<FieldCandidate<T>> = self
+            .candidates
+            .iter()
+            .filter(|c| !vv.contains(&c.author))
+            .cloned()
+            .collect();
+        if uncovered.is_empty() {
+            self.clone()
+        } else {
+            Self {
+                candidates: uncovered,
+            }
+        }
     }
 
     /// Project a single scalar winner by greatest authoring pair (unsigned UUID

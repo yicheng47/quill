@@ -1,0 +1,647 @@
+{
+  "schema_version": 2,
+  "id": "deleted_competitor_filtered_across_metadata_note_reading_and_keep",
+  "description": "When a higher-UUID writer edits a field and deletes the item while a lower-UUID writer concurrently edits the same field, projection selects only among uncovered candidates across book metadata, reading state, and highlight notes (preventing deleted edits from winning or surfacing as conflicts), retains unrelated metadata and causal history for replay, and Keep never brings covered competitors back.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 13
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-keep-filtered": {
+        "id": "book-keep-filtered",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:keep-filter-epub",
+          "byte_length": 600000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Seed Title 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Seed Author 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-notes": {
+        "id": "book-notes",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:notes-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000003000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Notes Book",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Notes Author",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-title-survive": {
+        "id": "book-title-survive",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:title-epub",
+          "byte_length": 400000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Original Title",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Original Author",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-keep-filtered": {
+        "book_id": "book-keep-filtered",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {
+      "hl-note-filter": {
+        "id": "hl-note-filter",
+        "book_id": "book-notes",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:20)",
+        "text_content": "Surviving quote",
+        "created_at": 1700000005000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Seed note",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "set_book_title",
+      "replica": "iphone_c",
+      "book_id": "book-title-survive",
+      "title": "Deleted title"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "iphone_c",
+      "book_id": "book-title-survive"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "iphone_c",
+      "book_id": "book-keep-filtered",
+      "title": "Deleted title 2"
+    },
+    {
+      "kind": "mark_finished",
+      "replica": "iphone_c",
+      "book_id": "book-keep-filtered"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "iphone_c",
+      "book_id": "book-keep-filtered"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "iphone_c",
+      "highlight_id": "hl-note-filter",
+      "note": "Deleted note"
+    },
+    {
+      "kind": "delete_highlight",
+      "replica": "iphone_c",
+      "highlight_id": "hl-note-filter"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-title-survive",
+      "title": "Concurrent rename"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-keep-filtered",
+      "title": "Surviving title 2"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-keep-filtered",
+      "progress": 55,
+      "locator": "epubcfi(/6/18!/4/2/1:0)"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-note-filter",
+      "note": "Surviving note"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "iphone_c",
+      "to": "mac_b"
+    },
+    {
+      "kind": "keep_book",
+      "replica": "mac_b",
+      "book_id": "book-keep-filtered",
+      "shown_deletions": [
+        { "writer": "80000000-0000-4000-8000-000000000003", "counter": 5 }
+      ]
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a", "iphone_c"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 7,
+      "mac_a": 13,
+      "mac_b": 5
+    },
+    "state": {
+      "books": {
+        "book-keep-filtered": {
+          "id": "book-keep-filtered",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:keep-filter-epub",
+            "byte_length": 600000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "alive",
+                  "suppressed_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 6 },
+                    "reading_state": {
+                      "10000000-0000-4000-8000-000000000001": 7,
+                      "80000000-0000-4000-8000-000000000003": 4
+                    },
+                    "title": {
+                      "10000000-0000-4000-8000-000000000001": 5,
+                      "80000000-0000-4000-8000-000000000003": 3
+                    }
+                  }
+                },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 5 },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 4,
+                  "80000000-0000-4000-8000-000000000003": 5
+                }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Deleted title 2",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 3 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              },
+              {
+                "value": "Surviving title 2",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Seed Author 2",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-notes": {
+          "id": "book-notes",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:notes-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Notes Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Notes Author",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-title-survive": {
+          "id": "book-title-survive",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:title-epub",
+            "byte_length": 400000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "title": {
+                      "10000000-0000-4000-8000-000000000001": 2,
+                      "80000000-0000-4000-8000-000000000003": 1
+                    }
+                  }
+                },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 1 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Deleted title",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 2 }
+              },
+              {
+                "value": "Concurrent rename",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 2 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Original Author",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-keep-filtered": {
+          "book_id": "book-keep-filtered",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "finished", "progress": 100, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              },
+              {
+                "value": { "status": "reading", "progress": 55, "locator": "epubcfi(/6/18!/4/2/1:0)" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {
+        "hl-note-filter": {
+          "id": "hl-note-filter",
+          "book_id": "book-notes",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:20)",
+          "text_content": "Surviving quote",
+          "created_at": 1700000005000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 12 },
+                    "note": {
+                      "10000000-0000-4000-8000-000000000001": 13,
+                      "80000000-0000-4000-8000-000000000003": 6
+                    }
+                  }
+                },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 7 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 11 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Deleted note",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 6 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 13 }
+              },
+              {
+                "value": "Surviving note",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 13 }
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-keep-filtered": {
+          "id": "book-keep-filtered",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:keep-filter-epub",
+            "byte_length": 600000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Surviving title 2",
+          "author": "Seed Author 2",
+          "description": null,
+          "genre": null
+        },
+        "book-notes": {
+          "id": "book-notes",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:notes-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "title": "Notes Book",
+          "author": "Notes Author",
+          "description": null,
+          "genre": null
+        },
+        "book-title-survive": {
+          "id": "book-title-survive",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:title-epub",
+            "byte_length": 400000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Concurrent rename",
+          "author": "Original Author",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "title",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 }
+              }
+            ]
+          }
+        }
+      },
+      "reading_states": {
+        "book-keep-filtered": {
+          "projected": { "status": "reading", "progress": 55, "locator": "epubcfi(/6/18!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {
+        "hl-note-filter": {
+          "color": "yellow",
+          "note": "Surviving note",
+          "note_variants": [
+            {
+              "value": "Surviving note",
+              "authors": [
+                { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              ]
+            }
+          ],
+          "has_note_conflict": false,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "80000000-0000-4000-8000-000000000003", "counter": 7 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "note",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:keep-filter-epub",
+          "byte_length": 600000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:notes-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:title-epub",
+          "byte_length": 400000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

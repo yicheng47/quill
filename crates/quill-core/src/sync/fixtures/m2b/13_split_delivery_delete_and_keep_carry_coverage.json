@@ -1,0 +1,542 @@
+{
+  "schema_version": 2,
+  "id": "split_delivery_delete_and_keep_carry_coverage",
+  "description": "Replacing a book deletion on a replica that has not yet received reading_states carries prior reading_state coverage transitively (both on direct replacement delete and across Keep then delete) so delayed covered positions stay suppressed on replay while genuinely unseen positions still survive.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0,
+      "starts_empty": true
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 12
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-keep-redelete": {
+        "id": "book-keep-redelete",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:keep-redelete-epub",
+          "byte_length": 450000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Book KR",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author KR",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-redelete": {
+        "id": "book-redelete",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:redelete-epub",
+          "byte_length": 400000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Book R",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author R",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-unseen-pos": {
+        "id": "book-unseen-pos",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:unseen-pos-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000003000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Book U",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author U",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-keep-redelete": {
+        "book_id": "book-keep-redelete",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 30, "locator": "epubcfi(/6/10!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-redelete": {
+        "book_id": "book-redelete",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-unseen-pos": {
+        "book_id": "book-unseen-pos",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 20, "locator": "epubcfi(/6/6!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-redelete"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-keep-redelete"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-unseen-pos"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-redelete",
+      "title": "Renamed R"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-keep-redelete",
+      "title": "Renamed KR"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-unseen-pos",
+      "title": "Renamed U"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-unseen-pos",
+      "progress": 70,
+      "locator": "epubcfi(/6/22!/4/2/1:0)"
+    },
+    {
+      "kind": "sync_domains",
+      "from": "mac_a",
+      "to": "iphone_c",
+      "domains": ["books"]
+    },
+    {
+      "kind": "sync_domains",
+      "from": "mac_b",
+      "to": "iphone_c",
+      "domains": ["books"]
+    },
+    {
+      "kind": "delete_book",
+      "replica": "iphone_c",
+      "book_id": "book-redelete"
+    },
+    {
+      "kind": "keep_book",
+      "replica": "iphone_c",
+      "book_id": "book-keep-redelete",
+      "shown_deletions": [
+        { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 }
+      ]
+    },
+    {
+      "kind": "delete_book",
+      "replica": "iphone_c",
+      "book_id": "book-keep-redelete"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "iphone_c",
+      "book_id": "book-unseen-pos"
+    }
+  ],
+  "delivery_orders": [
+    ["iphone_c", "mac_a", "mac_b"],
+    ["mac_a", "mac_b", "iphone_c"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["iphone_c", "mac_b", "mac_a", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 4,
+      "mac_a": 15,
+      "mac_b": 4
+    },
+    "state": {
+      "books": {
+        "book-keep-redelete": {
+          "id": "book-keep-redelete",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:keep-redelete-epub",
+            "byte_length": 450000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 7 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 8 },
+                    "title": {
+                      "10000000-0000-4000-8000-000000000001": 6,
+                      "7fffffff-0000-4000-8000-000000000002": 2
+                    }
+                  }
+                },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 3 },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 14,
+                  "80000000-0000-4000-8000-000000000003": 2
+                }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Renamed KR",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 6 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author KR",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-redelete": {
+          "id": "book-redelete",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:redelete-epub",
+            "byte_length": 400000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 4 },
+                    "title": {
+                      "10000000-0000-4000-8000-000000000001": 2,
+                      "7fffffff-0000-4000-8000-000000000002": 1
+                    }
+                  }
+                },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 13 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Renamed R",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 2 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author R",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-unseen-pos": {
+          "id": "book-unseen-pos",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:unseen-pos-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 11 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 12 },
+                    "title": {
+                      "10000000-0000-4000-8000-000000000001": 10,
+                      "7fffffff-0000-4000-8000-000000000002": 3
+                    }
+                  }
+                },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 15 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Renamed U",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author U",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-keep-redelete": {
+          "book_id": "book-keep-redelete",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 30, "locator": "epubcfi(/6/10!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-redelete": {
+          "book_id": "book-redelete",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-unseen-pos": {
+          "book_id": "book-unseen-pos",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 70, "locator": "epubcfi(/6/22!/4/2/1:0)" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 12 }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-unseen-pos": {
+          "id": "book-unseen-pos",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:unseen-pos-epub",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "title": "Renamed U",
+          "author": "Author U",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "80000000-0000-4000-8000-000000000003", "counter": 4 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "reading_state",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              }
+            ]
+          }
+        }
+      },
+      "reading_states": {
+        "book-unseen-pos": {
+          "projected": { "status": "reading", "progress": 70, "locator": "epubcfi(/6/22!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:unseen-pos-epub",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "book", "id": "book-keep-redelete" },
+        { "kind": "book", "id": "book-redelete" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}
