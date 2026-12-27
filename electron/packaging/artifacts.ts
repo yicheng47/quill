@@ -4,6 +4,58 @@ import type { AfterPackContext } from "electron-builder";
 import { Arch } from "electron-builder";
 import { assertBinaryArch, type BinaryArch } from "../../scripts/binary-arch.mjs";
 
+export const PROVISIONING_PROFILE_PATH = "build/embedded.provisionprofile";
+export const MAC_BASE_ENTITLEMENTS_PATH = "build/entitlements.mac.plist";
+export const MAC_ICLOUD_ENTITLEMENTS_PATH = "build/entitlements.mac.icloud.plist";
+export const MAC_INHERIT_ENTITLEMENTS_PATH = "build/entitlements.mac.inherit.plist";
+
+export interface MacSigningConfig {
+  entitlements: string;
+  entitlementsInherit: string;
+  provisioningProfile?: string;
+  useIcloudEntitlements: boolean;
+}
+
+export function isMacSigningDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const hasExplicitIdentity = Boolean(env.CSC_LINK?.trim() || env.CSC_NAME?.trim());
+  return env.CSC_IDENTITY_AUTO_DISCOVERY === "false" && !hasExplicitIdentity;
+}
+
+/**
+ * Only attach restricted iCloud entitlements and the embedded provisioning
+ * profile to the main app when a non-empty profile is staged and macOS code
+ * signing is enabled. Unsigned and profile-less builds keep the minimal base
+ * entitlements so AMFI never rejects them and helpers stay isolated.
+ */
+export function resolveMacSigningConfig(
+  projectDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): MacSigningConfig {
+  const profileAbsPath = path.resolve(projectDir, PROVISIONING_PROFILE_PATH);
+  let hasProvisioningProfile = false;
+  try {
+    const stat = fs.statSync(profileAbsPath);
+    hasProvisioningProfile = stat.isFile() && stat.size > 0;
+  } catch {
+    hasProvisioningProfile = false;
+  }
+
+  if (hasProvisioningProfile && !isMacSigningDisabled(env)) {
+    return {
+      entitlements: MAC_ICLOUD_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      provisioningProfile: PROVISIONING_PROFILE_PATH,
+      useIcloudEntitlements: true,
+    };
+  }
+
+  return {
+    entitlements: MAC_BASE_ENTITLEMENTS_PATH,
+    entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+    useIcloudEntitlements: false,
+  };
+}
+
 export interface PackagingTargetSpec {
   platform: "darwin" | "win32";
   arch: "arm64" | "x64";

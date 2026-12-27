@@ -198,11 +198,38 @@ impl QuillCore {
     }
 }
 
+#[napi(object)]
+pub struct JsIcloudProbeOutcome {
+    pub status: String,
+    pub container_id: String,
+    pub off_main_thread: bool,
+}
+
 #[napi]
 pub fn resolve_default_log_dir(is_dev: bool) -> String {
     paths::resolve_log_dir(is_dev)
         .to_string_lossy()
         .into_owned()
+}
+
+#[napi]
+pub fn probe_icloud_container_sync(is_dev: bool) -> JsIcloudProbeOutcome {
+    let outcome = quill_core::sync::icloud_probe::probe_icloud_container_blocking(is_dev);
+    JsIcloudProbeOutcome {
+        status: outcome.status.as_str().to_string(),
+        container_id: outcome.container_id,
+        off_main_thread: outcome.off_main_thread,
+    }
+}
+
+#[napi]
+pub async fn probe_icloud_container(is_dev: bool) -> Result<JsIcloudProbeOutcome> {
+    let outcome = quill_core::sync::icloud_probe::probe_icloud_container(is_dev).await;
+    Ok(JsIcloudProbeOutcome {
+        status: outcome.status.as_str().to_string(),
+        container_id: outcome.container_id,
+        off_main_thread: outcome.off_main_thread,
+    })
 }
 
 #[cfg(test)]
@@ -266,5 +293,34 @@ mod tests {
             roots.iter().all(|r| !r.contains("Mobile Documents")),
             "media roots must not include iCloud Mobile Documents: {roots:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_icloud_container_refuses_dev_and_unbundled_hosts() {
+        let dev = probe_icloud_container(true).await.unwrap();
+        assert_eq!(dev.status, "refused_in_dev");
+        assert_eq!(dev.container_id, "iCloud.com.wycstudios.quill");
+        assert!(dev.off_main_thread);
+
+        let non_dev = probe_icloud_container(false).await.unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(non_dev.status, "refused_unbundled");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(non_dev.status, "unsupported_platform");
+        assert_eq!(non_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert!(non_dev.off_main_thread);
+
+        let sync_dev = probe_icloud_container_sync(true);
+        assert_eq!(sync_dev.status, "refused_in_dev");
+        assert_eq!(sync_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert!(sync_dev.off_main_thread);
+
+        let sync_non_dev = probe_icloud_container_sync(false);
+        #[cfg(target_os = "macos")]
+        assert_eq!(sync_non_dev.status, "refused_unbundled");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(sync_non_dev.status, "unsupported_platform");
+        assert_eq!(sync_non_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert!(sync_non_dev.off_main_thread);
     }
 }

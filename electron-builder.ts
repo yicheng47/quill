@@ -3,12 +3,14 @@ import path from "node:path";
 import type { Configuration } from "electron-builder";
 import {
   resolveMacBundleVersion,
+  resolveMacSigningConfig,
   stageNativeResourcesIntoPack,
 } from "./electron/packaging/artifacts";
 
 const pkgJson = JSON.parse(
   fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"),
 ) as { version: string };
+const macSigning = resolveMacSigningConfig(process.cwd());
 
 const config: Configuration = {
   appId: "com.wycstudios.quill",
@@ -65,8 +67,11 @@ const config: Configuration = {
     hardenedRuntime: true,
     gatekeeperAssess: false,
     strictVerify: true,
-    entitlements: "build/entitlements.mac.plist",
-    entitlementsInherit: "build/entitlements.mac.inherit.plist",
+    entitlements: macSigning.entitlements,
+    entitlementsInherit: macSigning.entitlementsInherit,
+    ...(macSigning.provisioningProfile
+      ? { provisioningProfile: macSigning.provisioningProfile }
+      : {}),
     binaries: [
       "Contents/Resources/quill-mcp",
       "Contents/Resources/libpdfium.dylib",

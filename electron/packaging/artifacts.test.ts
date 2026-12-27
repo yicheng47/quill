@@ -5,7 +5,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { MacUpdater } from "electron-updater/out/MacUpdater";
 import { assertBinaryArch, detectBinaryArchs } from "../../scripts/binary-arch.mjs";
 import { mergeMacUpdateYml, verifyMergedMacUpdateYml } from "../../scripts/merge-mac-update-yml.mjs";
-import { resolveMacBundleVersion, resolveNativeBundleSources } from "./artifacts";
+import {
+  MAC_BASE_ENTITLEMENTS_PATH,
+  MAC_ICLOUD_ENTITLEMENTS_PATH,
+  MAC_INHERIT_ENTITLEMENTS_PATH,
+  PROVISIONING_PROFILE_PATH,
+  isMacSigningDisabled,
+  resolveMacBundleVersion,
+  resolveMacSigningConfig,
+  resolveNativeBundleSources,
+} from "./artifacts";
 
 const tempDirs: string[] = [];
 
@@ -249,6 +258,148 @@ describe("resolveMacBundleVersion", () => {
       expect(actual).toBe(expected);
       expect(actual).toMatch(/^\d+(?:\.\d+){0,2}$/);
       expect(actual.length).toBeLessThanOrEqual(18);
+    }
+  });
+});
+
+describe("resolveMacSigningConfig", () => {
+  it("uses base entitlements and omits provisioning profile when profile is absent", () => {
+    const repo = makeTempDir();
+    const resolved = resolveMacSigningConfig(repo, {});
+    expect(resolved).toEqual({
+      entitlements: MAC_BASE_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      useIcloudEntitlements: false,
+    });
+    expect(resolved.provisioningProfile).toBeUndefined();
+  });
+
+  it("uses iCloud entitlements and embeds provisioning profile when non-empty profile is present and signing is enabled", () => {
+    const repo = makeTempDir();
+    const profilePath = path.join(repo, PROVISIONING_PROFILE_PATH);
+    fs.mkdirSync(path.dirname(profilePath), { recursive: true });
+    fs.writeFileSync(profilePath, "stub-profile-bytes");
+
+    const resolved = resolveMacSigningConfig(repo, {});
+    expect(resolved).toEqual({
+      entitlements: MAC_ICLOUD_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      provisioningProfile: PROVISIONING_PROFILE_PATH,
+      useIcloudEntitlements: true,
+    });
+  });
+
+  it("ignores empty provisioning profile files", () => {
+    const repo = makeTempDir();
+    const profilePath = path.join(repo, PROVISIONING_PROFILE_PATH);
+    fs.mkdirSync(path.dirname(profilePath), { recursive: true });
+    fs.writeFileSync(profilePath, "");
+
+    const resolved = resolveMacSigningConfig(repo, {});
+    expect(resolved.useIcloudEntitlements).toBe(false);
+    expect(resolved.entitlements).toBe(MAC_BASE_ENTITLEMENTS_PATH);
+    expect(resolved.provisioningProfile).toBeUndefined();
+  });
+
+  it("falls back to base entitlements without profile when unsigned packaging is requested", () => {
+    const repo = makeTempDir();
+    const profilePath = path.join(repo, PROVISIONING_PROFILE_PATH);
+    fs.mkdirSync(path.dirname(profilePath), { recursive: true });
+    fs.writeFileSync(profilePath, "stub-profile-bytes");
+
+    expect(isMacSigningDisabled({ CSC_IDENTITY_AUTO_DISCOVERY: "false" })).toBe(true);
+    const unsigned = resolveMacSigningConfig(repo, { CSC_IDENTITY_AUTO_DISCOVERY: "false" });
+    expect(unsigned).toEqual({
+      entitlements: MAC_BASE_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      useIcloudEntitlements: false,
+    });
+
+    // Explicit CSC_LINK or CSC_NAME still enables signed packaging even when auto-discovery is off.
+    expect(
+      isMacSigningDisabled({
+        CSC_IDENTITY_AUTO_DISCOVERY: "false",
+        CSC_LINK: "/tmp/cert.p12",
+      }),
+    ).toBe(false);
+    const explicitCert = resolveMacSigningConfig(repo, {
+      CSC_IDENTITY_AUTO_DISCOVERY: "false",
+      CSC_LINK: "/tmp/cert.p12",
+    });
+    expect(explicitCert.useIcloudEntitlements).toBe(true);
+    expect(explicitCert.entitlements).toBe(MAC_ICLOUD_ENTITLEMENTS_PATH);
+    expect(explicitCert.provisioningProfile).toBe(PROVISIONING_PROFILE_PATH);
+  });
+
+  it("keeps restricted iCloud entitlements scoped only to build/entitlements.mac.icloud.plist", () => {
+    const repoRoot = path.resolve(__dirname, "..", "..");
+    const basePlist = fs.readFileSync(path.join(repoRoot, MAC_BASE_ENTITLEMENTS_PATH), "utf8");
+    const inheritPlist = fs.readFileSync(path.join(repoRoot, MAC_INHERIT_ENTITLEMENTS_PATH), "utf8");
+    const icloudPlist = fs.readFileSync(path.join(repoRoot, MAC_ICLOUD_ENTITLEMENTS_PATH), "utf8");
+
+    const restrictedPattern =
+      /com\.apple\.developer\.(icloud|ubiquity|team-identifier)|com\.apple\.application-identifier/;
+    expect(basePlist).not.toMatch(restrictedPattern);
+    expect(inheritPlist).not.toMatch(restrictedPattern);
+
+    for (const required of [
+      "com.apple.application-identifier",
+      "49B2V2W538.com.wycstudios.quill",
+      "com.apple.developer.team-identifier",
+      "com.apple.developer.icloud-services",
+      "CloudDocuments",
+      "com.apple.developer.icloud-container-identifiers",
+      "com.apple.developer.ubiquity-container-identifiers",
+      "iCloud.com.wycstudios.quill",
+      "com.apple.developer.icloud-container-environment",
+      "Production",
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+    ]) {
+      expect(icloudPlist).toContain(required);
+    }
+    expect(icloudPlist).not.toContain("<string>*</string>");
+  });
+
+  it("keeps PR CI secret-free and validates stage-only profile and helper isolation in nightly and release workflows", () => {
+    const repoRoot = path.resolve(__dirname, "..", "..");
+    const ciWorkflow = fs.readFileSync(
+      path.join(repoRoot, ".github", "workflows", "ci.yaml"),
+      "utf8",
+    );
+    expect(ciWorkflow).not.toMatch(/\bsecrets\./);
+    expect(ciWorkflow).toContain('CSC_IDENTITY_AUTO_DISCOVERY: "false"');
+    expect(ciWorkflow).toContain("probeIcloudContainer");
+    expect(ciWorkflow).toContain("probeIcloudContainerSync");
+    expect(ciWorkflow).toContain("validate-pack.mjs --platform darwin");
+    expect(ciWorkflow).toContain("validate-pack.mjs --platform win32");
+    expect(ciWorkflow).not.toContain("--expect-provisioning-profile true");
+
+    for (const workflowFile of ["nightly.yml", "release.yml"]) {
+      const content = fs.readFileSync(
+        path.join(repoRoot, ".github", "workflows", workflowFile),
+        "utf8",
+      );
+      expect(content).toContain("PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}");
+      expect(content).toContain("base64 --decode > build/embedded.provisionprofile");
+      expect(content).toContain("--expect-provisioning-profile true");
+      expect(content).toContain('codesign --verify --deep --strict --verbose=2 "$app"');
+      expect(content).toContain('spctl -a -t exec -vv "$app"');
+      expect(content).toContain('xcrun stapler validate "$app"');
+      expect(content).toContain('"com.apple.developer.icloud-services": ["CloudDocuments"]');
+      expect(content).toContain(
+        '"com.apple.developer.ubiquity-container-identifiers": ["iCloud.com.wycstudios.quill"]',
+      );
+      expect(content).toContain(
+        '"com.apple.developer.icloud-container-identifiers": ["iCloud.com.wycstudios.quill"]',
+      );
+      expect(content).toContain('"com.apple.developer.icloud-container-environment": "Production"');
+      expect(content).toContain("if actual_restricted != expected:");
+      expect(content).toContain('Quill Helper*.app');
+      expect(content).toContain("quill-mcp");
+      expect(content).toContain("libpdfium.dylib");
+      expect(content).toContain("index.node");
+      expect(content).toContain('rm -f "$RUNNER_TEMP/apple-cert.p12" build/embedded.provisionprofile');
     }
   });
 });
