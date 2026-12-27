@@ -551,7 +551,10 @@ struct AuthorizedContainer {
 /// entitled `com.wycstudios.quill` verification. Read-only discovery consent
 /// keeps `coordinate_write` locked fail-closed.
 pub struct MacOsIcloudBackend {
-    metadata_gathering_finished: Arc<AtomicBool>,
+    /// Current per-query gathering readiness flag. Swapped to a fresh `false`
+    /// flag on every `resolve_container_root` and `start_observers` so stale
+    /// callbacks from prior queries can never mark a new session gathered.
+    metadata_gathering_finished: Mutex<Arc<AtomicBool>>,
     authorized_container: Mutex<Option<AuthorizedContainer>>,
 }
 
@@ -564,13 +567,31 @@ impl Default for MacOsIcloudBackend {
 impl MacOsIcloudBackend {
     pub fn new() -> Self {
         Self {
-            metadata_gathering_finished: Arc::new(AtomicBool::new(false)),
+            metadata_gathering_finished: Mutex::new(Arc::new(AtomicBool::new(false))),
             authorized_container: Mutex::new(None),
         }
     }
 
+    fn current_gathering_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(
+            &self
+                .metadata_gathering_finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    fn reset_gathering_flag(&self) -> Arc<AtomicBool> {
+        let fresh = Arc::new(AtomicBool::new(false));
+        *self
+            .metadata_gathering_finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&fresh);
+        fresh
+    }
+
     pub fn metadata_gathering_finished(&self) -> bool {
-        self.metadata_gathering_finished.load(Ordering::Acquire)
+        self.current_gathering_flag().load(Ordering::Acquire)
     }
 
     fn require_authorized_container(&self) -> Result<AuthorizedContainer, IcloudError> {
@@ -822,6 +843,9 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
             root: resolved.clone(),
             allow_writes: consent.has_provider_managed_disclosure(),
         });
+        // Reset gathering readiness on every container resolution / reattach so
+        // an earlier query can never mark a fresh container session gathered.
+        let _ = self.reset_gathering_flag();
         Ok(resolved)
     }
 
@@ -1057,18 +1081,23 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         if container_root != authorized.root || !dir_path.starts_with(&authorized.root) {
             return Err(IcloudError::PathAliasingRejected);
         }
+        // Sample the active per-query readiness flag BEFORE walking so a query
+        // finishing mid-walk cannot retroactively validate pre-gather entries,
+        // and verify the active flag was not swapped (re-resolved/restarted)
+        // during the walk.
+        let gathering_flag_at_start = self.current_gathering_flag();
+        let gathered_before_walk = gathering_flag_at_start.load(Ordering::Acquire);
         let mut entries = Vec::new();
         let mut had_error = false;
         walk_tree_no_symlinks(container_root, dir_path, &mut entries, &mut had_error);
+        let same_query_instance =
+            Arc::ptr_eq(&gathering_flag_at_start, &self.current_gathering_flag());
         // Separate directory enumeration completeness from individual object
         // placeholder readiness: `listing_complete` proves initial metadata
-        // gathering finished and recursive enumeration encountered zero I/O
-        // errors (individual placeholders are marked per entry so unrelated
-        // evicted blobs or `migrations/` placeholders never deadlock page
-        // turns, while unknown/stale writer manifests still block publication).
-        // Real iCloud Drive provides NO server-authoritative proof for
-        // destructive pruning, so `authoritative_for_pruning` stays `false`.
-        let listing_complete = self.metadata_gathering_finished.load(Ordering::Acquire) && !had_error;
+        // gathering was already finished at the start of the walk, the active
+        // query instance did not change mid-walk, and recursive enumeration
+        // encountered zero I/O errors. Native pruning always stays disabled.
+        let listing_complete = gathered_before_walk && same_query_instance && !had_error;
         Ok(ListingResult {
             entries,
             listing_complete,
@@ -1105,12 +1134,13 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         if container_root != authorized.root {
             return Err(IcloudError::PathAliasingRejected);
         }
+        let fresh_gathering_flag = self.reset_gathering_flag();
         let handle = MacOsObserverHandle::spawn_notification_loop(
             true,
             None,
             on_account_change,
             Some(on_remote_change),
-            Arc::clone(&self.metadata_gathering_finished),
+            fresh_gathering_flag,
         )?;
         Ok(Box::new(handle))
     }
@@ -1407,7 +1437,8 @@ mod tests {
             // Post-gather listing marks placeholder entries individually without
             // failing directory enumeration (`listing_complete == true`), while
             // keeping native pruning disabled (`authoritative_for_pruning == false`).
-            b.metadata_gathering_finished.store(true, Ordering::Release);
+            let first_query_flag = b.current_gathering_flag();
+            first_query_flag.store(true, Ordering::Release);
             let post_gather = b.list_tree(&r_clone, &docs).unwrap();
             assert!(post_gather.listing_complete);
             assert!(!post_gather.authoritative_for_pruning);
@@ -1415,6 +1446,18 @@ mod tests {
                 .entries
                 .iter()
                 .any(|e| e.relative_path.ends_with(".old-blob.icloud") && e.is_placeholder));
+
+            // Re-resolution / new observer start installs a fresh per-query
+            // readiness flag: stale callbacks flipping the old flag NEVER mark
+            // the new session gathered, and `list_tree` returns incomplete
+            // until the new query's own flag becomes true!
+            let second_query_flag = b.reset_gathering_flag();
+            first_query_flag.store(true, Ordering::Release);
+            assert!(!b.metadata_gathering_finished());
+            assert!(!b.list_tree(&r_clone, &missing_dir).unwrap().listing_complete);
+            second_query_flag.store(true, Ordering::Release);
+            assert!(b.metadata_gathering_finished());
+            assert!(b.list_tree(&r_clone, &docs).unwrap().listing_complete);
         })
         .join()
         .unwrap();

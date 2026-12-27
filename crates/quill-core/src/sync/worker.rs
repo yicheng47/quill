@@ -396,7 +396,7 @@ impl PendingTrigger {
 
 type ExitSignal = Arc<(Mutex<bool>, Condvar)>;
 type AccountCheckerFn = Arc<dyn Fn() -> Result<AccountVerification, IcloudError> + Send + Sync>;
-type DisconnectDbResultSlot = Arc<(Mutex<Option<Result<(), DurablePublishError>>>, Condvar)>;
+type DisconnectDbResultSlot = Arc<(Mutex<Option<Result<(), IcloudError>>>, Condvar)>;
 
 struct ActiveRuntime {
     session_gen: u64,
@@ -427,6 +427,12 @@ struct SignalState {
     peak_concurrent_passes: usize,
 }
 
+enum RuntimeSlot {
+    Idle,
+    Active(ActiveRuntime),
+    Stopping { session_gen: u64 },
+}
+
 /// Single controlled background sync worker owned by `Core`.
 pub struct SyncWorker {
     db: Db,
@@ -439,7 +445,7 @@ pub struct SyncWorker {
     last_report: Arc<Mutex<Option<ReconcileReport>>>,
     pending_disconnect_token: Mutex<Option<BindingToken>>,
     lingering_exits: Mutex<Vec<ExitSignal>>,
-    runtime: Mutex<Option<ActiveRuntime>>,
+    runtime: Mutex<RuntimeSlot>,
 }
 
 impl SyncWorker {
@@ -462,7 +468,7 @@ impl SyncWorker {
             last_report: Arc::new(Mutex::new(None)),
             pending_disconnect_token: Mutex::new(None),
             lingering_exits: Mutex::new(Vec::new()),
-            runtime: Mutex::new(None),
+            runtime: Mutex::new(RuntimeSlot::Idle),
         })
     }
 
@@ -490,10 +496,10 @@ impl SyncWorker {
     }
 
     pub fn is_active(&self) -> bool {
-        self.runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        matches!(
+            *self.runtime.lock().unwrap_or_else(|e| e.into_inner()),
+            RuntimeSlot::Active(_)
+        )
     }
 
     pub fn status(&self) -> SyncWorkerStatus {
@@ -582,28 +588,13 @@ impl SyncWorker {
         }
 
         // Verify live account against `secrets.db` (pausing ONLY this exact
-        // binding epoch on mismatch/sign-out) BEFORE starting observers/thread.
+        // binding epoch on mismatch/sign-out) BEFORE reserving the runtime slot.
         match provider.verify_or_pause_account_in_db(&self.db, &self.secrets, &token)? {
             AccountVerification::Matched => {}
             AccountVerification::MismatchedAccount => return Err(IcloudError::AccountMismatch),
             AccountVerification::SignedOut => return Err(IcloudError::AccountSignedOut),
         }
 
-        // Stop any prior active runtime first; refuse reattach if teardown timed out.
-        if self.stop_runtime_until(Instant::now() + config.shutdown_timeout)
-            == ShutdownOutcome::TimedOut
-        {
-            return Err(IcloudError::Io {
-                code: "previous_worker_still_stopping".to_string(),
-            });
-        }
-        if self.has_lingering_runtime() {
-            return Err(IcloudError::Io {
-                code: "previous_worker_still_stopping".to_string(),
-            });
-        }
-
-        let session_gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let session_aborted = Arc::new(AtomicBool::new(false));
         let attach_exited: ExitSignal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -616,66 +607,150 @@ impl SyncWorker {
         let provider_box: Arc<Mutex<Box<dyn SyncWorkerProvider>>> =
             Arc::new(Mutex::new(Box::new(provider)));
 
-        // Install `signals`, fresh status, and `ActiveRuntime` BEFORE starting
-        // observers so:
-        // 1. Any account/remote notification arriving during observer startup
-        //    is delivered to this `session_gen` instead of being discarded.
-        // 2. A concurrent `shutdown()` / `disconnect()` while observer startup
-        //    is blocked invalidates immediately without deadlocking on a
-        //    coarse lifecycle lock.
-        {
-            let (lock, cvar) = &*self.signals;
-            let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-            sig.active_session_gen = Some(session_gen);
-            sig.stop_requested = false;
-            sig.paused_for_account = false;
-            sig.paused_for_unsupported = false;
-            sig.pending_triggers.clear();
-            sig.local_edit_first_at = None;
-            sig.local_edit_last_at = None;
-            if config.run_launch_pass {
-                sig.pending_triggers.insert(PendingTrigger::Launch);
-            }
-            cvar.notify_all();
-        }
-        {
-            let mut last_rep = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
-            *last_rep = None;
-        }
-        {
-            let mut pending_disc = self
-                .pending_disconnect_token
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *pending_disc = None;
-        }
-        {
-            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            *st = SyncWorkerStatus {
-                state: WorkerState::Idle,
-                provider: Some(provider_name),
-                library_id: Some(library_id_str),
-                verified_complete: false,
-                last_verified_sync_at: None,
-                last_trigger: None,
-                sibling_library_ids: Vec::new(),
-                has_unresolved_placeholders: false,
-                completed_passes: 0,
-                last_error_code: None,
-            };
-        }
+        // Atomically reserve the runtime slot BEFORE mutating any shared
+        // `session_counter`, `signals`, `pending_disconnect_token`, or `status`
+        // state! If another attach or teardown is currently active, refuse
+        // cleanly with `previous_worker_still_stopping` without disturbing it.
+        let mut prior_to_stop: Option<ActiveRuntime> = None;
+        let reserved_stopping_gen: Option<u64>;
         {
             let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if rt_guard.is_some() {
-                let (l, c) = &*attach_exited;
-                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                c.notify_all();
+            if self.has_lingering_runtime() {
                 return Err(IcloudError::Io {
                     code: "previous_worker_still_stopping".to_string(),
                 });
             }
-            *rt_guard = Some(ActiveRuntime {
-                session_gen,
+            match &*rt_guard {
+                RuntimeSlot::Stopping { .. } => {
+                    return Err(IcloudError::Io {
+                        code: "previous_worker_still_stopping".to_string(),
+                    });
+                }
+                RuntimeSlot::Active(existing) => {
+                    // Never clobber an in-progress attach!
+                    let attach_done = *existing
+                        .attach_exited
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !attach_done {
+                        return Err(IcloudError::Io {
+                            code: "previous_worker_still_stopping".to_string(),
+                        });
+                    }
+                    let prev_gen = existing.session_gen;
+                    let prev = match std::mem::replace(
+                        &mut *rt_guard,
+                        RuntimeSlot::Stopping {
+                            session_gen: prev_gen,
+                        },
+                    ) {
+                        RuntimeSlot::Active(a) => a,
+                        _ => unreachable!(),
+                    };
+                    self.invalidate_active_runtime(&prev);
+                    prior_to_stop = Some(prev);
+                    reserved_stopping_gen = Some(prev_gen);
+                }
+                RuntimeSlot::Idle => {
+                    reserved_stopping_gen = None;
+                }
+            }
+        }
+
+        // Tear down any prior settled runtime while `RuntimeSlot::Stopping`
+        // blocks all overlapping attaches.
+        if let Some(mut prev) = prior_to_stop {
+            let stop_out =
+                self.finish_teardown_until(&mut prev, Instant::now() + config.shutdown_timeout);
+            if stop_out == ShutdownOutcome::TimedOut || self.has_lingering_runtime() {
+                // `lingering_exits` already holds the unfinished exit signals
+                // BEFORE we release `Stopping -> Idle`.
+                {
+                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    st.state = WorkerState::Disabled;
+                }
+                self.release_stopping_slot(reserved_stopping_gen.expect("stopping gen"));
+                return Err(IcloudError::Io {
+                    code: "previous_worker_still_stopping".to_string(),
+                });
+            }
+        }
+
+        // Commit the new `ActiveRuntime` atomically under `self.runtime` BEFORE
+        // mutating shared state and BEFORE calling `start_system_observers`.
+        let session_gen = {
+            let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if self.has_lingering_runtime() {
+                if let Some(prev_gen) = reserved_stopping_gen {
+                    if matches!(*rt_guard, RuntimeSlot::Stopping { session_gen } if session_gen == prev_gen)
+                    {
+                        *rt_guard = RuntimeSlot::Idle;
+                    }
+                }
+                return Err(IcloudError::Io {
+                    code: "previous_worker_still_stopping".to_string(),
+                });
+            }
+            let can_install = match (&*rt_guard, reserved_stopping_gen) {
+                (RuntimeSlot::Idle, None) => true,
+                (RuntimeSlot::Stopping { session_gen }, Some(prev_gen))
+                    if *session_gen == prev_gen =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !can_install {
+                return Err(IcloudError::Io {
+                    code: "previous_worker_still_stopping".to_string(),
+                });
+            }
+
+            let new_gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            {
+                let (lock, cvar) = &*self.signals;
+                let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+                sig.active_session_gen = Some(new_gen);
+                sig.stop_requested = false;
+                sig.paused_for_account = false;
+                sig.paused_for_unsupported = false;
+                sig.pending_triggers.clear();
+                sig.local_edit_first_at = None;
+                sig.local_edit_last_at = None;
+                if config.run_launch_pass {
+                    sig.pending_triggers.insert(PendingTrigger::Launch);
+                }
+                cvar.notify_all();
+            }
+            {
+                let mut last_rep = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+                *last_rep = None;
+            }
+            {
+                let mut pending_disc = self
+                    .pending_disconnect_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *pending_disc = None;
+            }
+            {
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                *st = SyncWorkerStatus {
+                    state: WorkerState::Idle,
+                    provider: Some(provider_name),
+                    library_id: Some(library_id_str),
+                    verified_complete: false,
+                    last_verified_sync_at: None,
+                    last_trigger: None,
+                    sibling_library_ids: Vec::new(),
+                    has_unresolved_placeholders: false,
+                    completed_passes: 0,
+                    last_error_code: None,
+                };
+            }
+            *rt_guard = RuntimeSlot::Active(ActiveRuntime {
+                session_gen: new_gen,
                 token: token.clone(),
                 provider: Arc::clone(&provider_box),
                 cancel_flag,
@@ -687,7 +762,8 @@ impl SyncWorker {
                 worker_exited: Arc::clone(&worker_exited),
                 thread: None,
             });
-        }
+            new_gen
+        };
 
         // Register system observers (account change + remote updates) bound to
         // THIS exact `session_gen` with `self.runtime` unlocked!
@@ -777,7 +853,7 @@ impl SyncWorker {
 
         let rejected_resources = {
             let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut rt) = *rt_guard {
+            if let RuntimeSlot::Active(ref mut rt) = *rt_guard {
                 if rt.session_gen == session_gen
                     && self.is_session_current(session_gen, &stop_flag)
                     && !session_aborted.load(Ordering::Acquire)
@@ -816,10 +892,19 @@ impl SyncWorker {
     }
 
     fn cleanup_aborted_attach(&self, session_gen: u64, attach_exited: &ExitSignal) {
-        {
+        let was_active_mine = {
             let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if rt_guard.as_ref().is_some_and(|r| r.session_gen == session_gen) {
-                rt_guard.take();
+            if matches!(*rt_guard, RuntimeSlot::Active(ref r) if r.session_gen == session_gen) {
+                *rt_guard = RuntimeSlot::Idle;
+                true
+            } else {
+                false
+            }
+        };
+        if was_active_mine {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if st.state == WorkerState::Idle {
+                st.state = WorkerState::Disabled;
             }
         }
         {
@@ -835,6 +920,14 @@ impl SyncWorker {
         let (l, c) = &**attach_exited;
         *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
         c.notify_all();
+    }
+
+    fn release_stopping_slot(&self, stopping_gen: u64) {
+        let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*rt_guard, RuntimeSlot::Stopping { session_gen } if session_gen == stopping_gen)
+        {
+            *rt_guard = RuntimeSlot::Idle;
+        }
     }
 
     /// Notify the worker that a local synced edit committed in SQLite.
@@ -897,18 +990,16 @@ impl SyncWorker {
     pub fn handle_account_notification_for_session(self: &Arc<Self>, session_gen: u64) -> bool {
         let handles = {
             let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt_guard
-                .as_ref()
-                .filter(|rt| rt.session_gen == session_gen)
-                .map(|rt| {
-                    (
-                        rt.token.clone(),
-                        Arc::clone(&rt.cancel_flag),
-                        Arc::clone(&rt.session_aborted),
-                        Arc::clone(&rt.stop_flag),
-                        Arc::clone(&rt.account_checker),
-                    )
-                })
+            match &*rt_guard {
+                RuntimeSlot::Active(rt) if rt.session_gen == session_gen => Some((
+                    rt.token.clone(),
+                    Arc::clone(&rt.cancel_flag),
+                    Arc::clone(&rt.session_aborted),
+                    Arc::clone(&rt.stop_flag),
+                    Arc::clone(&rt.account_checker),
+                )),
+                _ => None,
+            }
         };
 
         let Some((token, cancel_flag, session_aborted, stop_flag, account_checker)) = handles
@@ -924,30 +1015,13 @@ impl SyncWorker {
             }
         }
 
-        // If invoked on the main thread, fail closed immediately for any
-        // in-flight pass and perform the native check + persistence off-main!
-        if !crate::sync::icloud_probe::is_off_main_thread() {
-            cancel_flag.store(true, Ordering::Release);
-            session_aborted.store(true, Ordering::Release);
-            let worker = Arc::clone(self);
-            let _ = std::thread::Builder::new()
-                .name("quill-sync-acct-recheck".into())
-                .spawn(move || {
-                    let res = account_checker();
-                    worker.apply_account_notification_result(
-                        session_gen,
-                        &token,
-                        &cancel_flag,
-                        &session_aborted,
-                        &stop_flag,
-                        res,
-                    );
-                });
-            return true;
-        }
-
-        // Check live account identity OFF all worker locks and OFF DB locks.
-        let res = account_checker();
+        // Native observers deliver on a dedicated background `NSOperationQueue`;
+        // fail closed explicitly if an unexpected main-thread callback arrives.
+        let res = if crate::sync::icloud_probe::is_off_main_thread() {
+            account_checker()
+        } else {
+            Err(IcloudError::MainThreadForbidden)
+        };
         self.apply_account_notification_result(
             session_gen,
             &token,
@@ -1164,7 +1238,7 @@ impl SyncWorker {
     /// the provider mutex) without disconnecting the destination.
     pub fn cancel_in_flight_transfers(&self) {
         let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref rt) = *rt_guard {
+        if let RuntimeSlot::Active(ref rt) = *rt_guard {
             rt.cancel_flag.store(true, Ordering::Release);
             if let Ok(prov) = rt.provider.try_lock() {
                 prov.cancel_transfers();
@@ -1177,19 +1251,39 @@ impl SyncWorker {
     /// `timeout` (propagating errors or timeouts and preserving a retry path
     /// without ever claiming `Disconnected` while SQLite stays active!), and
     /// tears down observers and the worker thread within the same shared
-    /// `timeout` deadline.
+    /// `timeout` deadline. Returns `Ok(ShutdownOutcome::NotRunning)` without
+    /// emitting `Disconnected` when no active runtime or pending disconnect
+    /// token exists.
     pub fn disconnect(&self, timeout: Duration) -> Result<ShutdownOutcome, IcloudError> {
         let deadline = Instant::now() + timeout;
 
-        // 1. Take active runtime (if any) and invalidate immediately BEFORE
-        //    any SQLite wait or observer teardown.
-        let mut active_rt = {
+        // 1. Reserve `Stopping` on active runtime (if any) and invalidate
+        //    immediately BEFORE any SQLite wait or observer teardown.
+        let (mut active_rt, stopping_gen) = {
             let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            match &*guard {
+                RuntimeSlot::Active(a) => {
+                    let gen = a.session_gen;
+                    let active = match std::mem::replace(
+                        &mut *guard,
+                        RuntimeSlot::Stopping { session_gen: gen },
+                    ) {
+                        RuntimeSlot::Active(x) => x,
+                        _ => unreachable!(),
+                    };
+                    self.invalidate_active_runtime(&active);
+                    (Some(active), Some(gen))
+                }
+                RuntimeSlot::Stopping { .. } => {
+                    return Err(IcloudError::Io {
+                        code: "previous_worker_still_stopping".to_string(),
+                    });
+                }
+                RuntimeSlot::Idle => (None, None),
+            }
         };
 
         let token_to_disconnect = if let Some(ref active) = active_rt {
-            self.invalidate_active_runtime(active);
             let tok = active.token.clone();
             *self
                 .pending_disconnect_token
@@ -1203,27 +1297,35 @@ impl SyncWorker {
                 .clone()
         };
 
+        // No active runtime and no pending disconnect retry -> strict no-op,
+        // never emit `Disconnected` when SQLite state was not disconnected!
+        let Some(token) = token_to_disconnect else {
+            return Ok(ShutdownOutcome::NotRunning);
+        };
+
         // 2. Persist SQLite disconnection strictly bounded by `deadline`.
         let mut persist_err: Option<IcloudError> = None;
-        if let Some(ref token) = token_to_disconnect {
-            match self.disconnect_destination_bounded(token, deadline) {
-                Ok(()) => {
-                    *self
-                        .pending_disconnect_token
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                }
-                Err(err) => {
-                    persist_err = Some(err);
-                }
+        match self.disconnect_destination_bounded(&token, deadline) {
+            Ok(()) => {
+                *self
+                    .pending_disconnect_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Err(err) => {
+                persist_err = Some(err);
             }
         }
 
-        // 3. Finish observer/attach/worker teardown within the same `deadline`.
+        // 3. Finish observer/attach/worker teardown within the same `deadline`,
+        //    then release `Stopping -> Idle` ONLY AFTER lingering exits are recorded.
         let outcome = match active_rt {
             Some(ref mut active) => self.finish_teardown_until(active, deadline),
             None => ShutdownOutcome::NotRunning,
         };
+        if let Some(gen) = stopping_gen {
+            self.release_stopping_slot(gen);
+        }
 
         if let Some(err) = persist_err {
             {
@@ -1263,10 +1365,37 @@ impl SyncWorker {
         let join_res = std::thread::Builder::new()
             .name("quill-sync-disconnect-db".into())
             .spawn(move || {
-                let res = disconnect_destination(&db_clone, &token_clone);
+                let outcome = match disconnect_destination(&db_clone, &token_clone) {
+                    Ok(()) => Ok(()),
+                    Err(DurablePublishError::StaleBinding { .. }) => {
+                        // Only succeed when SQLite durably confirms this exact
+                        // destination is Disconnected (never swallow lookup
+                        // errors or supersession by a newer active epoch!).
+                        match load_destination(&db_clone, &token_clone.destination) {
+                            Ok(Some(row))
+                                if !row.is_active
+                                    && row.status == DestinationStatus::Disconnected =>
+                            {
+                                Ok(())
+                            }
+                            Ok(Some(_)) => Err(IcloudError::DurableState {
+                                code: "disconnect_superseded_or_still_active".to_string(),
+                            }),
+                            Ok(None) => Err(IcloudError::DurableState {
+                                code: "destination_not_found".to_string(),
+                            }),
+                            Err(lookup_err) => Err(IcloudError::DurableState {
+                                code: super::icloud::sanitize_detail(&lookup_err.to_string()),
+                            }),
+                        }
+                    }
+                    Err(other) => Err(IcloudError::DurableState {
+                        code: super::icloud::sanitize_detail(&other.to_string()),
+                    }),
+                };
                 {
                     let (l, c) = &*res_for_thread;
-                    *l.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
                     c.notify_all();
                 }
                 {
@@ -1312,40 +1441,46 @@ impl SyncWorker {
         let outcome = guard.take().expect("result populated");
         drop(guard);
         let _ = handle.join();
-
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(DurablePublishError::StaleBinding { .. }) => {
-                // Only treat `StaleBinding` as already-disconnected if SQLite
-                // actually confirms this destination row is no longer active!
-                let still_active = load_destination(&self.db, &token.destination)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.is_active && row.binding_epoch == token.binding_epoch);
-                if still_active {
-                    Err(IcloudError::DurableState {
-                        code: "disconnect_failed".to_string(),
-                    })
-                } else {
-                    Ok(())
-                }
-            }
-            Err(other) => Err(IcloudError::DurableState {
-                code: super::icloud::sanitize_detail(&other.to_string()),
-            }),
-        }
+        outcome
     }
 
     /// Bounded shutdown invoked from `Core::shutdown()` AFTER
     /// `Core::flush_pending_writes()` has committed the final local reading
     /// position durably in SQLite. Never hangs app quit on slow cloud I/O,
-    /// blocked observer startup, or slow observer teardown.
+    /// blocked observer startup, or slow observer teardown, and reserves
+    /// `RuntimeSlot::Stopping` throughout teardown so no concurrent `attach`
+    /// can overlap or have its status overwritten.
     pub fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
-        let outcome = self.stop_runtime_until(Instant::now() + timeout);
-        if outcome != ShutdownOutcome::NotRunning {
+        let deadline = Instant::now() + timeout;
+        let (mut active, stopping_gen) = {
+            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                RuntimeSlot::Active(a) => {
+                    let gen = a.session_gen;
+                    let rt = match std::mem::replace(
+                        &mut *guard,
+                        RuntimeSlot::Stopping { session_gen: gen },
+                    ) {
+                        RuntimeSlot::Active(x) => x,
+                        _ => unreachable!(),
+                    };
+                    self.invalidate_active_runtime(&rt);
+                    (rt, gen)
+                }
+                RuntimeSlot::Stopping { .. } => return ShutdownOutcome::TimedOut,
+                RuntimeSlot::Idle => return ShutdownOutcome::NotRunning,
+            }
+        };
+
+        let outcome = self.finish_teardown_until(&mut active, deadline);
+
+        // Update status to `Disabled` WHILE still holding `RuntimeSlot::Stopping`
+        // so no newer session can have its status clobbered after release.
+        {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Disabled;
         }
+        self.release_stopping_slot(stopping_gen);
         outcome
     }
 
@@ -1390,18 +1525,6 @@ impl SyncWorker {
         if let Ok(prov) = active.provider.try_lock() {
             prov.cancel_transfers();
         }
-    }
-
-    fn stop_runtime_until(&self, deadline: Instant) -> ShutdownOutcome {
-        let mut rt = {
-            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        let Some(ref mut active) = rt else {
-            return ShutdownOutcome::NotRunning;
-        };
-        self.invalidate_active_runtime(active);
-        self.finish_teardown_until(active, deadline)
     }
 
     fn wait_exit_signal_until(sig: &ExitSignal, deadline: Instant) -> bool {

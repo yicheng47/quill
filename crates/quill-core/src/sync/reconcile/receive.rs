@@ -1861,6 +1861,8 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                                 token.destination.library_id.as_str(),
                             ],
                         )?;
+                        check_not_aborted(abort_flag)
+                            .map_err(|e| AppError::Other(e.to_string()))?;
                         Ok((apply_res, queued, retired, retired_dl))
                     },
                 )?;

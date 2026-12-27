@@ -3295,10 +3295,11 @@ fn boot_test_core_leaves_sentinel_packaged_mcp_configs_unchanged() {
     );
     helper_core.shutdown();
 
-    // 2. Non-vacuity control on a SEPARATE disposable temp home: route ACTUAL
-    //    `host::boot` with `is_dev: false` through those exact sentinel files
-    //    and parse JSON + TOML (Windows backslash safe!) to prove packaged boot
-    //    WOULD rewrite both entries if `is_dev` were `false`.
+    // 2. Non-vacuity control on a SEPARATE disposable temp home: invoke the
+    //    shared MCP repair helper directly with `is_dev = false` (never calling
+    //    `host::boot` with `is_dev = false` in tests!) and parse JSON + TOML
+    //    (Windows backslash safe!) to prove packaged mode WOULD rewrite both
+    //    entries when `is_dev` is `false`.
     let fake_home_pkg = dir.path().join("fake-home-pkg");
     fs::create_dir_all(fake_home_pkg.join(".codex")).unwrap();
     let claude_pkg = fake_home_pkg.join(".claude.json");
@@ -3307,23 +3308,16 @@ fn boot_test_core_leaves_sentinel_packaged_mcp_configs_unchanged() {
     fs::write(&codex_pkg, sentinel_codex_orig).unwrap();
 
     let pkg_boot_dir = dir.path().join("boot-pkg");
-    let replacement_bin_path = pkg_boot_dir.join("fake-packaged-quill-mcp");
-    let replacement_bin = replacement_bin_path.to_string_lossy().into_owned();
-    let pkg_host = Arc::new(RecordingHost::default());
-    let pkg_core = crate::host::boot_with_mcp_config_paths(
-        BootConfig {
-            app_data_base_dir: pkg_boot_dir.join("appdata"),
-            log_dir: pkg_boot_dir.join("logs"),
-            dict_path: None,
-            mcp_binary_path: replacement_bin_path,
-            pdfium_path: None,
-            is_dev: false,
-        },
-        pkg_host,
+    let replacement_bin = pkg_boot_dir
+        .join("fake-packaged-quill-mcp")
+        .to_string_lossy()
+        .into_owned();
+    crate::commands::mcp::repair_legacy_mcp_configs_with_paths(
+        false,
+        &replacement_bin,
         Some(&claude_pkg),
         Some(&codex_pkg),
-    )
-    .unwrap();
+    );
 
     let claude_val: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&claude_pkg).unwrap()).unwrap();
@@ -3337,7 +3331,6 @@ fn boot_test_core_leaves_sentinel_packaged_mcp_configs_unchanged() {
         codex_doc["mcp_servers"]["quill"]["command"].as_str(),
         Some(replacement_bin.as_str())
     );
-    pkg_core.shutdown();
 }
 
 #[test]
@@ -4392,8 +4385,74 @@ fn bounded_observer_teardown_refuses_overlapping_reattach_and_clears_stale_statu
     let (token, bound, resolved) =
         capture_and_bind(&core.db, &core.secrets, backend.as_ref(), lib.clone());
 
-    // Attach and complete one verified pass so `last_report` and
-    // `verified_complete` are populated.
+    // 1. Concurrent `attach` attempted WHILE `shutdown` is STILL actively
+    //    blocked inside observer stop (BEFORE `shutdown` returns!) MUST be
+    //    refused immediately with `previous_worker_still_stopping` so old
+    //    teardown can NEVER overlap a new session or clobber its status!
+    let (tx_in_stop, rx_in_stop) = std::sync::mpsc::channel();
+    let tx_in_stop_slot = Arc::new(Mutex::new(Some(tx_in_stop)));
+    let obs_barrier_active = Arc::new(Barrier::new(2));
+    let obs_barrier_active_hook = Arc::clone(&obs_barrier_active);
+    let tx_in_stop_hook = Arc::clone(&tx_in_stop_slot);
+    backend.set_observer_stop_hook(Some(Arc::new(move |_timeout| {
+        if let Some(tx) = tx_in_stop_hook.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        obs_barrier_active_hook.wait();
+        true
+    })));
+    let prov0 = build_provider(
+        Arc::clone(&backend),
+        resolved.clone(),
+        lib.clone(),
+        Arc::clone(&bound),
+        dir.path().join("stage-0"),
+    );
+    core.sync_worker
+        .attach(
+            token.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov0,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+
+    let worker_shut = Arc::clone(&core.sync_worker);
+    let shut_thread = std::thread::spawn(move || worker_shut.shutdown(Duration::from_secs(2)));
+    rx_in_stop
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown must enter observer stop_bounded");
+
+    // While `shut_thread` is STILL blocked inside observer stop, `attach` MUST
+    // fail with `previous_worker_still_stopping`!
+    let prov_overlap = build_provider(
+        Arc::clone(&backend),
+        resolved.clone(),
+        lib.clone(),
+        Arc::clone(&bound),
+        dir.path().join("stage-overlap"),
+    );
+    let overlap_err = core
+        .sync_worker
+        .attach(
+            token.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_overlap,
+            default_fast_worker_config(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(overlap_err, IcloudError::Io { ref code } if code == "previous_worker_still_stopping"),
+        "attach during active shutdown teardown must fail with previous_worker_still_stopping, got {overlap_err:?}"
+    );
+    obs_barrier_active.wait();
+    assert_eq!(shut_thread.join().unwrap(), ShutdownOutcome::Clean);
+    assert_eq!(core.sync_worker.status().state, WorkerState::Disabled);
+
+    // 2. Attach and complete one verified pass so `last_report` and
+    //    `verified_complete` are populated, then test timed-out shutdown.
     let obs_barrier = Arc::new(Barrier::new(2));
     let obs_barrier_hook = Arc::clone(&obs_barrier);
     backend.set_observer_stop_hook(Some(Arc::new(move |_timeout| {
@@ -5538,7 +5597,7 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     let prov_c = build_provider(
         Arc::clone(&backend),
         resolved_c,
-        lib,
+        lib.clone(),
         bound_c,
         dir.path().join("stage-c"),
     );
@@ -5571,7 +5630,110 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     assert_eq!(backend.active_observer_count(), 0);
     backend.set_observer_start_hook(None);
 
+    // Part D: `disconnect()` after `shutdown()` (no active runtime and no
+    // pending disconnect token) MUST return `Ok(NotRunning)` WITHOUT setting
+    // `WorkerState::Disconnected` or emitting a `disconnected` event, leaving
+    // SQLite `Active`!
+    let (core_d, host_d) = boot_test_core(&dir.path().join("core-d"));
+    let (token_d, bound_d, resolved_d) =
+        capture_and_bind(&core_d.db, &core_d.secrets, backend.as_ref(), lib.clone());
+    let prov_d = build_provider(
+        Arc::clone(&backend),
+        resolved_d.clone(),
+        lib.clone(),
+        Arc::clone(&bound_d),
+        dir.path().join("stage-d"),
+    );
+    core_d
+        .sync_worker
+        .attach(
+            token_d.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_d,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+    assert_eq!(
+        core_d.sync_worker.shutdown(Duration::from_secs(2)),
+        ShutdownOutcome::Clean
+    );
+    host_d.clear();
+    assert_eq!(
+        core_d.sync_worker.disconnect(Duration::from_secs(2)).unwrap(),
+        ShutdownOutcome::NotRunning
+    );
+    assert_eq!(core_d.sync_worker.status().state, WorkerState::Disabled);
+    assert!(
+        host_d
+            .events()
+            .iter()
+            .all(|(_, p)| p.get("state").and_then(|v| v.as_str()) != Some("disconnected")),
+        "disconnect after shutdown with no pending token must NEVER emit Disconnected"
+    );
+    assert_eq!(
+        load_destination(&core_d.db, &token_d.destination)
+            .unwrap()
+            .unwrap()
+            .status,
+        DestinationStatus::Active
+    );
+
+    // Part E: Stale-token supersession during `disconnect()` (SQLite row was
+    // superseded by a newer active binding_epoch while worker held an older
+    // token) MUST return `Err(DurableState)` and NEVER falsely claim
+    // `WorkerState::Disconnected`!
+    let prov_e = build_provider(
+        Arc::clone(&backend),
+        resolved_d,
+        lib,
+        bound_d,
+        dir.path().join("stage-e"),
+    );
+    core_d
+        .sync_worker
+        .attach(
+            token_d.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_e,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+    core_d
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE sync_destinations SET binding_epoch = binding_epoch + 1 WHERE provider = ?1 AND library_id = ?2",
+            rusqlite::params![token_d.destination.provider, token_d.destination.library_id.as_str()],
+        )
+        .unwrap();
+    host_d.clear();
+    let superseded_err = core_d.sync_worker.disconnect(Duration::from_secs(2));
+    assert!(
+        matches!(superseded_err, Err(IcloudError::DurableState { ref code }) if code == "disconnect_superseded_or_still_active"),
+        "superseded active binding must return DurableState error, got {superseded_err:?}"
+    );
+    assert_eq!(core_d.sync_worker.status().state, WorkerState::Error);
+    assert!(
+        host_d
+            .events()
+            .iter()
+            .all(|(_, p)| p.get("state").and_then(|v| v.as_str()) != Some("disconnected")),
+        "superseded disconnect must NEVER emit Disconnected"
+    );
+    assert_eq!(
+        load_destination(&core_d.db, &token_d.destination)
+            .unwrap()
+            .unwrap()
+            .status,
+        DestinationStatus::Active
+    );
+
     core.shutdown();
     core_b.shutdown();
     core_c.shutdown();
+    core_d.shutdown();
 }
