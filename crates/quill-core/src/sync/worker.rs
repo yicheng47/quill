@@ -2272,7 +2272,7 @@ pub fn validate_production_icloud_activation(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (consent, library_id);
-        return Err(IcloudError::UnsupportedPlatform);
+        Err(IcloudError::UnsupportedPlatform)
     }
     #[cfg(target_os = "macos")]
     {
