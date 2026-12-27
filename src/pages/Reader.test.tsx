@@ -223,11 +223,13 @@ class MockFoliateView extends HTMLElement {
   lastLocation = null;
   open = async (file?: unknown) => {
     await testState.viewOpen(file);
-    this.renderer = {
-      setAttribute: vi.fn(),
-      setStyles: vi.fn(),
-      getContents: () => [],
-    };
+    if (!this.renderer) {
+      this.renderer = {
+        setAttribute: vi.fn(),
+        setStyles: vi.fn(),
+        getContents: () => [],
+      };
+    }
   };
   init = testState.viewInit;
   goTo = testState.viewGoTo;
@@ -2004,6 +2006,131 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       "epub-fin-1",
       5,
       "epubcfi(/6/4!/4/8)",
+      false,
+    );
+
+    // 3. Real foliate-js event topology: renderer inside open shadowRoot
+    // registers its `relocate` handler inside `view.open()` BEFORE Reader.tsx
+    // attaches, and `view.#onRelocate` strips `reason` when emitting on `view`.
+    // Post-load `"anchor"` reflow MUST stay initialLayout = true WITHOUT
+    // poisoning the next user page turn (`"navigation"` / `"page"`).
+    await act(async () => {
+      root.unmount();
+    });
+    testState.updateReadingProgress.mockClear();
+    testState.getBook.mockResolvedValue({
+      id: "epub-shadow-1",
+      title: "Shadow DOM EPUB",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/shadow.epub",
+      pages: 8,
+      progress: 0,
+      status: "unread",
+      current_cfi: null,
+      available: true,
+    });
+
+    let shadowRenderer: HTMLDivElement | null = null;
+    testState.viewOpen.mockImplementationOnce(async () => {
+      const viewEl2 = container.querySelector("foliate-view") as MockFoliateView;
+      const sr = viewEl2.shadowRoot ?? viewEl2.attachShadow({ mode: "open" });
+      const paginator = document.createElement("div");
+      Object.assign(paginator, {
+        setAttribute: vi.fn(),
+        setStyles: vi.fn(),
+        getContents: () => [],
+      });
+      sr.appendChild(paginator);
+      shadowRenderer = paginator;
+      viewEl2.renderer = paginator as unknown as MockFoliateView["renderer"];
+      // Mirrors public/foliate-js/view.js:268 + #onRelocate stripping `reason`.
+      paginator.addEventListener("relocate", (ev: Event) => {
+        const d = (ev as CustomEvent).detail;
+        viewEl2.dispatchEvent(
+          new CustomEvent("relocate", {
+            detail: { fraction: d.fraction, cfi: d.cfi },
+          }),
+        );
+      });
+    });
+    testState.viewInit.mockImplementationOnce(async () => {
+      shadowRenderer!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0, cfi: "epubcfi(/6/2!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+
+    root = createRoot(container);
+    await renderReader("/reader/epub-shadow-1");
+    await flushAsync();
+
+    // Init relocate was tagged initialLayout = true.
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-shadow-1",
+      0,
+      "epubcfi(/6/2!/4/2)",
+      true,
+    );
+
+    // Post-load style/zoom anchor reflow stays initialLayout = true.
+    await act(async () => {
+      shadowRenderer!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0, cfi: "epubcfi(/6/2!/4/2)", reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-shadow-1",
+      0,
+      "epubcfi(/6/2!/4/2)",
+      true,
+    );
+
+    // Next page to chapter 2 MUST be initialLayout = false (not poisoned by prior anchor!).
+    await act(async () => {
+      shadowRenderer!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.13, cfi: "epubcfi(/6/4!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-shadow-1",
+      13,
+      "epubcfi(/6/4!/4/2)",
+      false,
+    );
+
+    // Chapter 2 post-load anchor reflow stays initialLayout = true.
+    await act(async () => {
+      shadowRenderer!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.13, cfi: "epubcfi(/6/4!/4/2)", reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-shadow-1",
+      13,
+      "epubcfi(/6/4!/4/2)",
+      true,
+    );
+
+    // Next page to chapter 3 MUST again be initialLayout = false!
+    await act(async () => {
+      shadowRenderer!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.25, cfi: "epubcfi(/6/6!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-shadow-1",
+      25,
+      "epubcfi(/6/6!/4/2)",
       false,
     );
   });
