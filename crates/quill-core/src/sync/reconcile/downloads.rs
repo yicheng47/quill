@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use uuid::Uuid;
@@ -15,8 +16,9 @@ use crate::error::AppError;
 use crate::sync::format::{check_blob_payload_allowed, FormatError, ObjectKey, Sha256Digest};
 use crate::sync::merge::{BookRecord, ReplicaProjection};
 use crate::sync::publish::{
-    verify_active_binding_on, verify_blob_file_streaming, BindingToken, DestinationKey,
-    DurablePublishError, ProviderError, PublicationRuntimeMode, SyncObjectProvider,
+    check_not_aborted, verify_active_binding_on, verify_blob_file_streaming, BindingToken,
+    DestinationKey, DurablePublishError, ProviderError, PublicationRuntimeMode,
+    SyncObjectProvider,
 };
 
 use super::project::{
@@ -768,8 +770,10 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
     observed_account_id: Option<&str>,
     force_retry_failed: bool,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
 ) -> ReconcileResult<DownloadPassSummary> {
+    check_not_aborted(abort_flag)?;
     if let Some(observed) = observed_account_id {
         if observed != token.destination.account_id {
             return Err(ReconcileError::Publish(
@@ -798,6 +802,7 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
     };
 
     for entry in queue {
+        check_not_aborted(abort_flag)?;
         let res = download_and_install_one(
             db,
             token,
@@ -807,6 +812,7 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
             &entry,
             force_retry_failed,
             now,
+            abort_flag,
             hook.as_deref_mut(),
         )?;
         match res {
@@ -840,6 +846,7 @@ fn download_and_install_one<P: SyncObjectProvider>(
     entry: &DownloadQueueEntry,
     force_retry_failed: bool,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
 ) -> ReconcileResult<SingleDownloadResult> {
     match entry.status {
@@ -1219,6 +1226,10 @@ fn download_and_install_one<P: SyncObjectProvider>(
             }
         }
 
+        if let Err(abort_err) = check_not_aborted(abort_flag) {
+            let _ = fs::remove_file(&abs_staged_path);
+            return Err(abort_err.into());
+        }
         if let Err(binding_err) = verify_active_binding_on(&tx, token, runtime_mode) {
             let _ = fs::remove_file(&abs_staged_path);
             return Err(binding_err.into());

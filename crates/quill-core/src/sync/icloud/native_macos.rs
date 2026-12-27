@@ -31,9 +31,9 @@ use std::os::unix::fs::MetadataExt as UnixMetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::{RcBlock, StackBlock};
 use objc2::rc::{autoreleasepool, Retained};
@@ -41,7 +41,7 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
 use objc2_core_foundation::CFRunLoop;
 use objc2_foundation::{
-    NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSError, NSFileCoordinator,
+    NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSFileCoordinator,
     NSFileCoordinatorReadingOptions, NSFileCoordinatorWritingOptions, NSFileManager,
     NSKeyedArchiveRootObjectKey, NSKeyedArchiver, NSKeyedUnarchiver, NSMetadataQuery,
     NSMetadataQueryDidFinishGatheringNotification, NSMetadataQueryDidUpdateNotification,
@@ -57,17 +57,131 @@ use objc2_foundation::{
 };
 
 use crate::sync::icloud_probe::{
-    is_expected_mac_bundle, is_off_main_thread, ICLOUD_CONTAINER_ID,
+    is_expected_mac_bundle, is_off_main_thread, EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
 };
 
 use super::{
-    icloud_placeholder_path, is_icloud_placeholder_name, sanitize_io_error, DownloadAvailability,
-    IcloudConsent, IcloudError, IcloudObserverHandle, IcloudSystemBackend,
-    IcloudTransferErrorKind, ListedContainerEntry, ListingResult, OpaqueAccountToken,
-    UbiquitousItemState,
+    file_identity_from_metadata, icloud_placeholder_path, is_icloud_placeholder_name,
+    sanitize_io_error, DownloadAvailability, IcloudConsent, IcloudError, IcloudObserverHandle,
+    IcloudSystemBackend, IcloudTransferErrorKind, ListedContainerEntry, ListingResult,
+    OpaqueAccountToken, UbiquitousItemState,
 };
 
 const SF_DATALESS: u32 = 0x4000_0000;
+const K_SEC_CS_SIGNING_INFORMATION: u32 = 2;
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecCodeCopySelf(flags: u32, self_code: *mut *mut std::ffi::c_void) -> i32;
+    fn SecCodeCheckValidity(
+        code: *mut std::ffi::c_void,
+        flags: u32,
+        requirement: *mut std::ffi::c_void,
+    ) -> i32;
+    fn SecCodeCopySigningInformation(
+        code: *mut std::ffi::c_void,
+        flags: u32,
+        information: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// Verify at runtime that the active macOS host is the signed
+/// `com.wycstudios.quill` app bundle carrying the
+/// `com.apple.developer.icloud-container-identifiers` entitlement containing
+/// `iCloud.com.wycstudios.quill`. Fails closed for dev/unbundled/unsigned
+/// binaries and binaries missing the container entitlement.
+pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
+    if !is_expected_mac_bundle() {
+        return false;
+    }
+
+    autoreleasepool(|_| {
+        let mut code_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: Passing zero flags and a valid out-pointer to `SecCodeCopySelf`.
+        let status_self = unsafe { SecCodeCopySelf(0, &mut code_ptr) };
+        if status_self != 0 || code_ptr.is_null() {
+            return false;
+        }
+
+        // Guard CFRelease of `code_ptr`.
+        struct CfGuard(*const std::ffi::c_void);
+        impl Drop for CfGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: Pointer was retained by CoreFoundation/Security Copy API.
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+        let _code_guard = CfGuard(code_ptr);
+
+        // Verify the runtime binary has a valid code signature.
+        // SAFETY: `code_ptr` is a valid `SecCodeRef` from `SecCodeCopySelf`.
+        let status_valid = unsafe { SecCodeCheckValidity(code_ptr, 0, std::ptr::null_mut()) };
+        if status_valid != 0 {
+            return false;
+        }
+
+        let mut info_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `code_ptr` is valid; `K_SEC_CS_SIGNING_INFORMATION` returns a
+        // `CFDictionaryRef` toll-free bridged to `NSDictionary`.
+        let status_info = unsafe {
+            SecCodeCopySigningInformation(code_ptr, K_SEC_CS_SIGNING_INFORMATION, &mut info_ptr)
+        };
+        if status_info != 0 || info_ptr.is_null() {
+            return false;
+        }
+        let _info_guard = CfGuard(info_ptr);
+
+        // SAFETY: `info_ptr` is a valid retained `CFDictionaryRef` toll-free
+        // bridged to `NSDictionary<NSString, AnyObject>` for this autoreleasepool scope.
+        let info_dict: &NSDictionary<NSString, AnyObject> =
+            unsafe { &*(info_ptr as *const NSDictionary<NSString, AnyObject>) };
+
+        let id_key = NSString::from_str("identifier");
+        let Some(ident) = info_dict
+            .objectForKey(&id_key)
+            .and_then(|o| o.downcast::<NSString>().ok())
+        else {
+            return false;
+        };
+        if ident.to_string() != EXPECTED_MAC_BUNDLE_ID {
+            return false;
+        }
+
+        let ent_key = NSString::from_str("entitlements-dict");
+        let Some(ent_obj) = info_dict.objectForKey(&ent_key) else {
+            return false;
+        };
+        let Ok(ent_dict) = ent_obj.downcast::<NSDictionary>() else {
+            return false;
+        };
+
+        let containers_key = NSString::from_str("com.apple.developer.icloud-container-identifiers");
+        let containers_key_obj: &AnyObject = &containers_key;
+        let Some(containers_obj) = ent_dict.objectForKey(containers_key_obj) else {
+            return false;
+        };
+        let Ok(containers_arr) = containers_obj.downcast::<NSArray>() else {
+            return false;
+        };
+
+        for idx in 0..containers_arr.count() {
+            let item = containers_arr.objectAtIndex(idx);
+            if let Ok(s) = item.downcast::<NSString>() {
+                if s.to_string() == ICLOUD_CONTAINER_ID {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
 
 /// Thread-safe wrapper around a retained `CFRunLoop` reference.
 /// Apple documents `CFRunLoopWakeUp` and `CFRunLoopStop` as explicitly safe to
@@ -179,9 +293,10 @@ impl OpaqueAccountToken for MacOsAccountToken {
 
 /// Active background `NSRunLoop` observer handle with deterministic, bounded
 /// teardown (stops `NSMetadataQuery`, removes all `NSNotificationCenter`
-/// observers, wakes/stops `CFRunLoop`, and joins the run-loop thread).
+/// observers, wakes/stops `CFRunLoop`, and joins within a strict timeout).
 pub struct MacOsObserverHandle {
     stop_flag: Arc<AtomicBool>,
+    observer_exited: Arc<(Mutex<bool>, Condvar)>,
     cf_run_loop: Mutex<Option<SendCfRunLoop>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -196,6 +311,8 @@ impl MacOsObserverHandle {
     ) -> Result<Self, IcloudError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop_flag);
+        let observer_exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_for_thread = Arc::clone(&observer_exited);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SendCfRunLoop, IcloudError>>(1);
 
         let handle = std::thread::Builder::new()
@@ -288,7 +405,17 @@ impl MacOsObserverHandle {
                                 )
                             };
 
-                            let _ = query.startQuery();
+                            if !query.startQuery() {
+                                unsafe {
+                                    center.removeObserver(finish_obs.as_ref());
+                                    center.removeObserver(update_obs.as_ref());
+                                    center.removeObserver(notif_observer.as_ref());
+                                }
+                                let _ = ready_tx.send(Err(IcloudError::CoordinatorFailed {
+                                    code: "metadata_query_start_failed".to_string(),
+                                }));
+                                return;
+                            }
                             query_bundle = Some((query, finish_obs, update_obs));
                         }
                     }
@@ -297,7 +424,7 @@ impl MacOsObserverHandle {
 
                     while !stop_for_thread.load(Ordering::Acquire) {
                         autoreleasepool(|_| {
-                            let limit = NSDate::dateWithTimeIntervalSinceNow(0.25);
+                            let limit = NSDate::dateWithTimeIntervalSinceNow(0.1);
                             // SAFETY: `NSDefaultRunLoopMode` is a static Foundation constant.
                             let mode = unsafe { NSDefaultRunLoopMode };
                             let _ = run_loop.runMode_beforeDate(mode, &limit);
@@ -317,17 +444,33 @@ impl MacOsObserverHandle {
                         center.removeObserver(notif_observer.as_ref());
                     }
                 });
+
+                let (ex_lock, ex_cvar) = &*exited_for_thread;
+                let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                ex_cvar.notify_all();
             })
             .map_err(|_| IcloudError::Io {
                 code: "observer_thread_spawn_failed".to_string(),
             })?;
 
-        let cf_run_loop = ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| IcloudError::ContainerTimedOut)??;
+        let cf_run_loop = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(rl)) => rl,
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Release);
+                return Err(err);
+            }
+            Err(_) => {
+                // Signal shutdown immediately so the spawned thread exits cleanly
+                // instead of being orphaned on startup timeout.
+                stop_flag.store(true, Ordering::Release);
+                return Err(IcloudError::ContainerTimedOut);
+            }
+        };
 
         Ok(Self {
             stop_flag,
+            observer_exited,
             cf_run_loop: Mutex::new(Some(cf_run_loop)),
             thread: Mutex::new(Some(handle)),
         })
@@ -335,7 +478,7 @@ impl MacOsObserverHandle {
 }
 
 impl IcloudObserverHandle for MacOsObserverHandle {
-    fn stop(&self) {
+    fn stop_bounded(&self, timeout: Duration) -> bool {
         self.stop_flag.store(true, Ordering::Release);
         if let Ok(guard) = self.cf_run_loop.lock() {
             if let Some(ref rl) = *guard {
@@ -343,6 +486,26 @@ impl IcloudObserverHandle for MacOsObserverHandle {
                 rl.0.stop();
             }
         }
+
+        let deadline = Instant::now() + timeout;
+        let (ex_lock, ex_cvar) = &*self.observer_exited;
+        let mut exited = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*exited {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, res) = ex_cvar
+                .wait_timeout(exited, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            exited = guard;
+            if res.timed_out() && !*exited {
+                return false;
+            }
+        }
+        drop(exited);
+
         if let Ok(mut guard) = self.thread.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
@@ -351,6 +514,15 @@ impl IcloudObserverHandle for MacOsObserverHandle {
         if let Ok(mut guard) = self.cf_run_loop.lock() {
             guard.take();
         }
+        true
+    }
+
+    fn stop(&self) {
+        let _ = self.stop_bounded(Duration::from_secs(2));
+    }
+
+    fn exited_signal(&self) -> Option<Arc<(Mutex<bool>, Condvar)>> {
+        Some(Arc::clone(&self.observer_exited))
     }
 }
 
@@ -361,8 +533,13 @@ impl Drop for MacOsObserverHandle {
 }
 
 /// Real macOS Foundation backend implementing `IcloudSystemBackend`.
+///
+/// Every ubiquity/container API remains locked until `resolve_container_root`
+/// succeeds under explicit consent, non-dev, off-main-thread, and signed +
+/// entitled `com.wycstudios.quill` verification.
 pub struct MacOsIcloudBackend {
     metadata_gathering_finished: Arc<AtomicBool>,
+    authorized_container: Mutex<Option<PathBuf>>,
 }
 
 impl Default for MacOsIcloudBackend {
@@ -375,11 +552,140 @@ impl MacOsIcloudBackend {
     pub fn new() -> Self {
         Self {
             metadata_gathering_finished: Arc::new(AtomicBool::new(false)),
+            authorized_container: Mutex::new(None),
         }
     }
 
     pub fn metadata_gathering_finished(&self) -> bool {
         self.metadata_gathering_finished.load(Ordering::Acquire)
+    }
+
+    fn require_authorized_container(&self) -> Result<PathBuf, IcloudError> {
+        self.authorized_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(IcloudError::ConsentRequired)
+    }
+
+    fn require_path_in_authorized_container(&self, path: &Path) -> Result<(), IcloudError> {
+        let root = self.require_authorized_container()?;
+        if !path.starts_with(&root) {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        Ok(())
+    }
+
+    fn coordinate_read_raw(
+        &self,
+        path: &Path,
+        without_changes: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError> {
+        require_off_main()?;
+        autoreleasepool(|_| {
+            let url = url_from_path(path)?;
+            let coordinator =
+                NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
+            let options = if without_changes {
+                NSFileCoordinatorReadingOptions::WithoutChanges
+            } else {
+                NSFileCoordinatorReadingOptions::empty()
+            };
+            let mut coord_err: Option<Retained<NSError>> = None;
+            let accessor_cell = RefCell::new(accessor);
+            let result_cell: RefCell<Option<Result<(), IcloudError>>> = RefCell::new(None);
+
+            let block = StackBlock::new(|new_url: NonNull<NSURL>| {
+                // SAFETY: `NSFileCoordinator` passes a valid `NSURL` pointer for
+                // the duration of this synchronous accessor invocation.
+                let url_ref = unsafe { new_url.as_ref() };
+                let res = match url_ref.path() {
+                    Some(p) => {
+                        let pb = PathBuf::from(p.to_string());
+                        (accessor_cell.borrow_mut())(&pb)
+                    }
+                    None => Err(IcloudError::CoordinatorFailed {
+                        code: "missing_coordinated_url_path".to_string(),
+                    }),
+                };
+                *result_cell.borrow_mut() = Some(res);
+            });
+
+            coordinator.coordinateReadingItemAtURL_options_error_byAccessor(
+                &url,
+                options,
+                Some(&mut coord_err),
+                &block,
+            );
+
+            if let Some(err) = coord_err {
+                let (_kind, code) = classify_ns_error(&err);
+                return Err(IcloudError::CoordinatorFailed { code });
+            }
+            match result_cell.into_inner() {
+                Some(res) => res,
+                None => Err(IcloudError::CoordinatorFailed {
+                    code: "accessor_not_invoked".to_string(),
+                }),
+            }
+        })
+    }
+
+    fn coordinate_write_raw(
+        &self,
+        path: &Path,
+        for_deleting: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError> {
+        require_off_main()?;
+        autoreleasepool(|_| {
+            let url = url_from_path(path)?;
+            let coordinator =
+                NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
+            let options = if for_deleting {
+                NSFileCoordinatorWritingOptions::ForDeleting
+            } else {
+                NSFileCoordinatorWritingOptions::empty()
+            };
+            let mut coord_err: Option<Retained<NSError>> = None;
+            let accessor_cell = RefCell::new(accessor);
+            let result_cell: RefCell<Option<Result<(), IcloudError>>> = RefCell::new(None);
+
+            let block = StackBlock::new(|new_url: NonNull<NSURL>| {
+                // SAFETY: `NSFileCoordinator` passes a valid `NSURL` pointer for
+                // the duration of this synchronous accessor invocation.
+                let url_ref = unsafe { new_url.as_ref() };
+                let res = match url_ref.path() {
+                    Some(p) => {
+                        let pb = PathBuf::from(p.to_string());
+                        (accessor_cell.borrow_mut())(&pb)
+                    }
+                    None => Err(IcloudError::CoordinatorFailed {
+                        code: "missing_coordinated_url_path".to_string(),
+                    }),
+                };
+                *result_cell.borrow_mut() = Some(res);
+            });
+
+            coordinator.coordinateWritingItemAtURL_options_error_byAccessor(
+                &url,
+                options,
+                Some(&mut coord_err),
+                &block,
+            );
+
+            if let Some(err) = coord_err {
+                let (_kind, code) = classify_ns_error(&err);
+                return Err(IcloudError::CoordinatorFailed { code });
+            }
+            match result_cell.into_inner() {
+                Some(res) => res,
+                None => Err(IcloudError::CoordinatorFailed {
+                    code: "accessor_not_invoked".to_string(),
+                }),
+            }
+        })
     }
 }
 
@@ -390,7 +696,7 @@ fn require_off_main() -> Result<(), IcloudError> {
     Ok(())
 }
 
-fn classify_ns_error(err: &NSError) -> (IcloudTransferErrorKind, String) {
+pub(crate) fn classify_ns_error(err: &NSError) -> (IcloudTransferErrorKind, String) {
     let domain = err.domain().to_string();
     let code = err.code();
     let label = format!("{domain}({code})");
@@ -398,11 +704,14 @@ fn classify_ns_error(err: &NSError) -> (IcloudTransferErrorKind, String) {
         ("NSCocoaErrorDomain", 640) | ("NSPOSIXErrorDomain", 28) => {
             IcloudTransferErrorKind::LowDiskSpace
         }
-        ("NSCocoaErrorDomain", 4355)
+        // NSUbiquitousFileNotUploadedDueToQuotaError = 4354
+        ("NSCocoaErrorDomain", 4354)
         | ("CKErrorDomain", 25)
         | ("UBErrorDomain", 4)
         | ("NSPOSIXErrorDomain", 69) => IcloudTransferErrorKind::QuotaExceeded,
-        ("NSURLErrorDomain", -1009 | -1005 | -1001 | -1004 | -1020)
+        // NSUbiquitousFileUbiquityServerNotAvailable = 4355
+        ("NSCocoaErrorDomain", 4355)
+        | ("NSURLErrorDomain", -1009 | -1005 | -1001 | -1004 | -1020)
         | ("CKErrorDomain", 3 | 4) => IcloudTransferErrorKind::Offline,
         ("NSCocoaErrorDomain", 257 | 513) | ("NSPOSIXErrorDomain", 13) => {
             IcloudTransferErrorKind::PermissionDenied
@@ -422,6 +731,10 @@ fn url_from_path(path: &Path) -> Result<Retained<NSURL>, IcloudError> {
 }
 
 impl IcloudSystemBackend for MacOsIcloudBackend {
+    fn is_native_production_backend(&self) -> bool {
+        true
+    }
+
     fn resolve_container_root(
         &self,
         is_dev: bool,
@@ -435,7 +748,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         if !consent.is_read_only() && !consent.has_provider_managed_disclosure() {
             return Err(IcloudError::DisclosureNotAcknowledged);
         }
-        if !is_expected_mac_bundle() {
+        if !is_signed_and_entitled_mac_app() {
             return Err(IcloudError::RefusedUnbundled);
         }
 
@@ -466,15 +779,32 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
                 code: "resolve_thread_spawn_failed".to_string(),
             })?;
 
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(IcloudError::ContainerTimedOut),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(IcloudError::ContainerUnavailable),
+        let resolved = match rx.recv_timeout(timeout) {
+            Ok(res) => res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(IcloudError::ContainerTimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(IcloudError::ContainerUnavailable)
+            }
+        };
+
+        let meta = fs::symlink_metadata(&resolved).map_err(|_| IcloudError::ContainerUnavailable)?;
+        if meta.file_type().is_symlink() {
+            return Err(IcloudError::SymlinkRejected);
         }
+        if !meta.is_dir() {
+            return Err(IcloudError::ContainerUnavailable);
+        }
+
+        *self
+            .authorized_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+        Ok(resolved)
     }
 
     fn current_account_token(&self) -> Result<Option<Arc<dyn OpaqueAccountToken>>, IcloudError> {
         require_off_main()?;
+        let _ = self.require_authorized_container()?;
         Ok(autoreleasepool(|_| {
             let fm = NSFileManager::defaultManager();
             fm.ubiquityIdentityToken()
@@ -491,6 +821,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
 
     fn item_state(&self, path: &Path) -> Result<UbiquitousItemState, IcloudError> {
         require_off_main()?;
+        self.require_path_in_authorized_container(path)?;
 
         // Check lstat first so symlinks are NEVER followed and missing items
         // check sibling `.name.icloud` placeholders cleanly.
@@ -621,6 +952,11 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
                 .and_then(|obj| obj.downcast::<NSNumber>().ok())
                 .map(|n| n.unsignedLongLongValue())
                 .or_else(|| fs_meta.as_ref().map(|m| m.len()));
+            let file_identity = if !is_placeholder_file && is_regular_file {
+                fs_meta.as_ref().map(file_identity_from_metadata)
+            } else {
+                None
+            };
 
             Ok(UbiquitousItemState {
                 exists: true,
@@ -635,12 +971,14 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
                 downloading_error,
                 has_unresolved_conflicts,
                 file_size,
+                file_identity,
             })
         })
     }
 
     fn start_downloading(&self, path: &Path) -> Result<(), IcloudError> {
         require_off_main()?;
+        self.require_path_in_authorized_container(path)?;
         autoreleasepool(|_| {
             let target = if path.exists() {
                 path.to_path_buf()
@@ -672,54 +1010,8 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         without_changes: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        require_off_main()?;
-        autoreleasepool(|_| {
-            let url = url_from_path(path)?;
-            let coordinator =
-                NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
-            let options = if without_changes {
-                NSFileCoordinatorReadingOptions::WithoutChanges
-            } else {
-                NSFileCoordinatorReadingOptions::empty()
-            };
-            let mut coord_err: Option<Retained<NSError>> = None;
-            let accessor_cell = RefCell::new(accessor);
-            let result_cell: RefCell<Option<Result<(), IcloudError>>> = RefCell::new(None);
-
-            let block = StackBlock::new(|new_url: NonNull<NSURL>| {
-                // SAFETY: `NSFileCoordinator` passes a valid `NSURL` pointer for
-                // the duration of this synchronous accessor invocation.
-                let url_ref = unsafe { new_url.as_ref() };
-                let res = match url_ref.path() {
-                    Some(p) => {
-                        let pb = PathBuf::from(p.to_string());
-                        (accessor_cell.borrow_mut())(&pb)
-                    }
-                    None => Err(IcloudError::CoordinatorFailed {
-                        code: "missing_coordinated_url_path".to_string(),
-                    }),
-                };
-                *result_cell.borrow_mut() = Some(res);
-            });
-
-            coordinator.coordinateReadingItemAtURL_options_error_byAccessor(
-                &url,
-                options,
-                Some(&mut coord_err),
-                &block,
-            );
-
-            if let Some(err) = coord_err {
-                let (_kind, code) = classify_ns_error(&err);
-                return Err(IcloudError::CoordinatorFailed { code });
-            }
-            match result_cell.into_inner() {
-                Some(res) => res,
-                None => Err(IcloudError::CoordinatorFailed {
-                    code: "accessor_not_invoked".to_string(),
-                }),
-            }
-        })
+        self.require_path_in_authorized_container(path)?;
+        self.coordinate_read_raw(path, without_changes, accessor)
     }
 
     fn coordinate_write(
@@ -728,54 +1020,8 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         for_deleting: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        require_off_main()?;
-        autoreleasepool(|_| {
-            let url = url_from_path(path)?;
-            let coordinator =
-                NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
-            let options = if for_deleting {
-                NSFileCoordinatorWritingOptions::ForDeleting
-            } else {
-                NSFileCoordinatorWritingOptions::empty()
-            };
-            let mut coord_err: Option<Retained<NSError>> = None;
-            let accessor_cell = RefCell::new(accessor);
-            let result_cell: RefCell<Option<Result<(), IcloudError>>> = RefCell::new(None);
-
-            let block = StackBlock::new(|new_url: NonNull<NSURL>| {
-                // SAFETY: `NSFileCoordinator` passes a valid `NSURL` pointer for
-                // the duration of this synchronous accessor invocation.
-                let url_ref = unsafe { new_url.as_ref() };
-                let res = match url_ref.path() {
-                    Some(p) => {
-                        let pb = PathBuf::from(p.to_string());
-                        (accessor_cell.borrow_mut())(&pb)
-                    }
-                    None => Err(IcloudError::CoordinatorFailed {
-                        code: "missing_coordinated_url_path".to_string(),
-                    }),
-                };
-                *result_cell.borrow_mut() = Some(res);
-            });
-
-            coordinator.coordinateWritingItemAtURL_options_error_byAccessor(
-                &url,
-                options,
-                Some(&mut coord_err),
-                &block,
-            );
-
-            if let Some(err) = coord_err {
-                let (_kind, code) = classify_ns_error(&err);
-                return Err(IcloudError::CoordinatorFailed { code });
-            }
-            match result_cell.into_inner() {
-                Some(res) => res,
-                None => Err(IcloudError::CoordinatorFailed {
-                    code: "accessor_not_invoked".to_string(),
-                }),
-            }
-        })
+        self.require_path_in_authorized_container(path)?;
+        self.coordinate_write_raw(path, for_deleting, accessor)
     }
 
     fn list_tree(
@@ -784,6 +1030,10 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         dir_path: &Path,
     ) -> Result<ListingResult, IcloudError> {
         require_off_main()?;
+        let authorized = self.require_authorized_container()?;
+        if container_root != authorized || !dir_path.starts_with(&authorized) {
+            return Err(IcloudError::PathAliasingRejected);
+        }
         let mut entries = Vec::new();
         let mut had_error = false;
         let mut saw_placeholder = false;
@@ -794,15 +1044,17 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
             &mut had_error,
             &mut saw_placeholder,
         );
-        // Conservative completeness proof on real iCloud Drive: only true when
-        // NSMetadataQuery has finished initial gathering, zero directory errors
-        // occurred, and zero unresolved placeholders exist in the subtree.
+        // Real iCloud Drive provides NO server-authoritative strong-consistency
+        // guarantee that local `read_dir` sees every remote clone generation
+        // referencing old chunks, so native macOS ALWAYS declines destructive
+        // pruning (`authoritative_for_pruning = false`).
         let listing_complete = self.metadata_gathering_finished.load(Ordering::Acquire)
             && !had_error
             && !saw_placeholder;
         Ok(ListingResult {
             entries,
             listing_complete,
+            authoritative_for_pruning: false,
         })
     }
 
@@ -826,11 +1078,15 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
 
     fn start_observers(
         &self,
-        _container_root: &Path,
+        container_root: &Path,
         on_account_change: Arc<dyn Fn() + Send + Sync>,
         on_remote_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
         require_off_main()?;
+        let authorized = self.require_authorized_container()?;
+        if container_root != authorized {
+            return Err(IcloudError::PathAliasingRejected);
+        }
         let handle = MacOsObserverHandle::spawn_notification_loop(
             true,
             None,
@@ -959,14 +1215,15 @@ mod tests {
         let f = file.clone();
 
         // Spawn worker thread so `pthread_main_np() == 0` holds reliably.
+        // Uses internal raw coordinator helpers without arming ubiquity access.
         std::thread::spawn(move || {
-            b.coordinate_write(&f, false, &mut |coord_path| {
+            b.coordinate_write_raw(&f, false, &mut |coord_path| {
                 fs::write(coord_path, b"{\"ok\":true}").map_err(|e| sanitize_io_error(&e))
             })
             .unwrap();
 
             let mut read_back = Vec::new();
-            b.coordinate_read(&f, true, &mut |coord_path| {
+            b.coordinate_read_raw(&f, true, &mut |coord_path| {
                 read_back = fs::read(coord_path).map_err(|e| sanitize_io_error(&e))?;
                 Ok(())
             })
@@ -974,6 +1231,44 @@ mod tests {
             assert_eq!(read_back, b"{\"ok\":true}");
 
             assert!(b.available_disk_bytes(&f).unwrap().unwrap_or(0) > 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn native_macos_cocoa_error_codes_distinguish_quota_4354_from_server_unavailable_4355() {
+        autoreleasepool(|_| {
+            let domain = NSString::from_str("NSCocoaErrorDomain");
+            let quota_err = unsafe { NSError::errorWithDomain_code_userInfo(&domain, 4354, None) };
+            let (quota_kind, _) = classify_ns_error(&quota_err);
+            assert_eq!(quota_kind, IcloudTransferErrorKind::QuotaExceeded);
+
+            let unavail_err =
+                unsafe { NSError::errorWithDomain_code_userInfo(&domain, 4355, None) };
+            let (unavail_kind, _) = classify_ns_error(&unavail_err);
+            assert_eq!(unavail_kind, IcloudTransferErrorKind::Offline);
+        });
+    }
+
+    #[test]
+    fn native_macos_backend_refuses_unguarded_token_and_path_access_before_resolution() {
+        let backend = Arc::new(MacOsIcloudBackend::new());
+        let b = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            assert_eq!(
+                b.current_account_token().unwrap_err(),
+                IcloudError::ConsentRequired
+            );
+            assert_eq!(
+                b.item_state(Path::new("/tmp/not-authorized")).unwrap_err(),
+                IcloudError::ConsentRequired
+            );
+            assert_eq!(
+                b.list_tree(Path::new("/tmp"), Path::new("/tmp")).unwrap_err(),
+                IcloudError::ConsentRequired
+            );
+            assert!(!is_signed_and_entitled_mac_app());
         })
         .join()
         .unwrap();

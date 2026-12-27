@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
@@ -765,6 +766,15 @@ pub(crate) fn load_staged_generation_summary_on(
     }))
 }
 
+pub(crate) fn check_not_aborted(abort_flag: Option<&AtomicBool>) -> DurablePublishResult<()> {
+    if abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(DurablePublishError::StaleCallback {
+            reason: "sync session invalidated before commit".to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_active_binding_on(
     conn: &Connection,
     token: &BindingToken,
@@ -1146,6 +1156,65 @@ pub fn handle_account_change(
         previous_account: active.destination.account_id,
         observed_account: observed_account_id.map(str::to_string),
     })
+}
+
+/// Pause ONLY the exact `(provider, account_id, library_id, binding_epoch)`
+/// binding when an account sign-out or switch is observed for that session.
+/// Returns `Ok(true)` if the exact active binding was paused and its
+/// `binding_epoch` incremented, or `Ok(false)` if the token was already
+/// superseded, paused, or disconnected — guaranteeing a stale callback can
+/// never pause a newer session or binding.
+pub fn pause_binding_for_account_change(
+    db: &Db,
+    token: &BindingToken,
+    observed_account_id: Option<&str>,
+) -> DurablePublishResult<bool> {
+    if observed_account_id == Some(token.destination.account_id.as_str()) {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_publication_schema_ready_on(&tx)?;
+
+    let Some(row) = load_destination_on(&tx, &token.destination)? else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    if !row.is_active || row.binding_epoch != token.binding_epoch {
+        tx.commit()?;
+        return Ok(false);
+    }
+
+    let next_epoch = row
+        .binding_epoch
+        .checked_add(1)
+        .ok_or_else(|| DurablePublishError::CorruptState("binding_epoch overflow".into()))?;
+    let reason = match observed_account_id {
+        Some(_) => "provider account mismatch detected for active binding".to_string(),
+        None => "provider account signed out for active binding".to_string(),
+    };
+    let updated = tx.execute(
+        "UPDATE sync_destinations
+         SET binding_epoch = ?1, status = 'paused_account_mismatch', is_active = 0,
+             pause_reason = ?2, updated_at = ?3
+         WHERE provider = ?4 AND account_id = ?5 AND library_id = ?6
+           AND binding_epoch = ?7 AND is_active = 1",
+        params![
+            next_epoch as i64,
+            reason,
+            now,
+            token.destination.provider,
+            token.destination.account_id,
+            token.destination.library_id.as_str(),
+            token.binding_epoch as i64,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(updated > 0)
 }
 
 /// Resume a destination paused due to account mismatch ONLY when the observed
@@ -3397,7 +3466,12 @@ fn collect_verified_blobs_for_manifest<P: SyncObjectProvider>(
     Ok(verified_blobs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    expected_protection_mode: ProtectionMode,
     provider: &P,
     library_id: &LibraryId,
     writer_id: WriterId,
@@ -3438,6 +3512,52 @@ fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
             }));
         }
     }
+    // Validate format_version and protection_mode against BOTH runtime_mode AND
+    // the destination's bound protection_mode BEFORE fetching chunks or merging!
+    let header_manifest = match decode_manifest(
+        library_id,
+        Some(writer_id),
+        manifest_key,
+        &manifest_bytes,
+    ) {
+        Ok(m) => m,
+        Err(
+            err @ (FormatError::UnsupportedFormatVersion { .. }
+            | FormatError::UnsupportedProtectionMode { .. }
+            | FormatError::ProtectionModeMismatch { .. }),
+        ) => {
+            let detail = err.to_string();
+            pause_destination_unsupported(db, token, &detail)?;
+            return Err(DurablePublishError::RemoteFormatUnsupported {
+                object_key: manifest_key.as_str(),
+                detail,
+            });
+        }
+        Err(other) => return Err(DurablePublishError::Format(other)),
+    };
+    if let Err(err) =
+        validate_protection_mode_for_runtime(header_manifest.protection_mode, runtime_mode)
+    {
+        let detail = err.to_string();
+        pause_destination_unsupported(db, token, &detail)?;
+        return Err(DurablePublishError::RemoteFormatUnsupported {
+            object_key: manifest_key.as_str(),
+            detail,
+        });
+    }
+    if header_manifest.protection_mode != expected_protection_mode {
+        let detail = FormatError::ProtectionModeMismatch {
+            object_key: manifest_key.as_str(),
+            expected: expected_protection_mode,
+            actual: header_manifest.protection_mode,
+        }
+        .to_string();
+        pause_destination_unsupported(db, token, &detail)?;
+        return Err(DurablePublishError::RemoteFormatUnsupported {
+            object_key: manifest_key.as_str(),
+            detail,
+        });
+    }
     let reconstructed = match reconstruct_generation_from_manifest_bytes(
         provider,
         library_id,
@@ -3451,6 +3571,18 @@ fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
             return Err(DurablePublishError::CompetingGenerationUnavailable {
                 object_key: manifest_key.as_str(),
                 detail: "one or more chunks of competing generation are unavailable".to_string(),
+            });
+        }
+        Err(ReconstructError::Format(
+            err @ (FormatError::UnsupportedFormatVersion { .. }
+            | FormatError::UnsupportedProtectionMode { .. }
+            | FormatError::ProtectionModeMismatch { .. }),
+        )) => {
+            let detail = err.to_string();
+            pause_destination_unsupported(db, token, &detail)?;
+            return Err(DurablePublishError::RemoteFormatUnsupported {
+                object_key: manifest_key.as_str(),
+                detail,
             });
         }
         Err(other) => return Err(DurablePublishError::Reconstruct(other)),
@@ -3467,23 +3599,67 @@ fn verify_and_reconstruct_specific_branch<P: SyncObjectProvider>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_and_reconstruct_remote_branch<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    expected_protection_mode: ProtectionMode,
     provider: &P,
     library_id: &LibraryId,
     writer_id: WriterId,
     cached_manifests: &BTreeMap<ObjectKey, Vec<u8>>,
 ) -> DurablePublishResult<Option<VerifiedRemoteBranch>> {
-    let (scan, selected_raw) = reconstruct_latest_complete_generation_with_bytes(
+    let (scan, selected_raw) = match reconstruct_latest_complete_generation_with_bytes(
         provider,
         library_id,
         writer_id,
         cached_manifests,
-    )?;
+        Some(expected_protection_mode),
+    ) {
+        Ok(res) => res,
+        Err(ReconstructError::Format(
+            err @ (FormatError::UnsupportedFormatVersion { .. }
+            | FormatError::UnsupportedProtectionMode { .. }
+            | FormatError::ProtectionModeMismatch { .. }),
+        )) => {
+            let detail = err.to_string();
+            pause_destination_unsupported(db, token, &detail)?;
+            return Err(DurablePublishError::RemoteFormatUnsupported {
+                object_key: ObjectKey::writer_manifests_prefix(library_id, writer_id),
+                detail,
+            });
+        }
+        Err(other) => return Err(DurablePublishError::Reconstruct(other)),
+    };
     let (Some(reconstructed), Some((manifest_key, manifest_bytes, manifest_digest))) =
         (scan.selected, selected_raw)
     else {
         return Ok(None);
     };
+    if let Err(err) =
+        validate_protection_mode_for_runtime(reconstructed.manifest.protection_mode, runtime_mode)
+    {
+        let detail = err.to_string();
+        pause_destination_unsupported(db, token, &detail)?;
+        return Err(DurablePublishError::RemoteFormatUnsupported {
+            object_key: manifest_key.as_str(),
+            detail,
+        });
+    }
+    if reconstructed.manifest.protection_mode != expected_protection_mode {
+        let detail = FormatError::ProtectionModeMismatch {
+            object_key: manifest_key.as_str(),
+            expected: expected_protection_mode,
+            actual: reconstructed.manifest.protection_mode,
+        }
+        .to_string();
+        pause_destination_unsupported(db, token, &detail)?;
+        return Err(DurablePublishError::RemoteFormatUnsupported {
+            object_key: manifest_key.as_str(),
+            detail,
+        });
+    }
     let verified_blobs = collect_verified_blobs_for_manifest(provider, &reconstructed.manifest)?;
 
     Ok(Some(VerifiedRemoteBranch {
@@ -3754,6 +3930,7 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
     // receipts, and prior writers in ONE read snapshot before fetching manifests
     // so we know which writers are local/prior vs unrelated peers.
     struct WriterCheckSnapshot {
+        expected_protection_mode: ProtectionMode,
         self_receipts: BTreeMap<u64, Sha256Digest>,
         abandoned_receipts: BTreeMap<u64, Sha256Digest>,
         last_allocated_generation: u64,
@@ -3765,7 +3942,9 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
     let snap = {
         let mut conn = db.reader();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let active_dest = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let expected_protection_mode = ProtectionMode::parse(&active_dest.protection_mode)
+            .map_err(|e| DurablePublishError::CorruptState(format!("destination mode: {e}")))?;
 
         let mut verified_receipts: BTreeMap<ObjectKey, Sha256Digest> = BTreeMap::new();
         {
@@ -3964,6 +4143,7 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
 
         tx.commit()?;
         WriterCheckSnapshot {
+            expected_protection_mode,
             self_receipts,
             abandoned_receipts,
             last_allocated_generation,
@@ -4035,6 +4215,19 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
                     validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
                 {
                     let detail = err.to_string();
+                    pause_destination_unsupported(db, token, &detail)?;
+                    return Err(DurablePublishError::RemoteFormatUnsupported {
+                        object_key: key.as_str(),
+                        detail,
+                    });
+                }
+                if manifest.protection_mode != snap.expected_protection_mode {
+                    let detail = FormatError::ProtectionModeMismatch {
+                        object_key: key.as_str(),
+                        expected: snap.expected_protection_mode,
+                        actual: manifest.protection_mode,
+                    }
+                    .to_string();
                     pause_destination_unsupported(db, token, &detail)?;
                     return Err(DurablePublishError::RemoteFormatUnsupported {
                         object_key: key.as_str(),
@@ -4240,6 +4433,10 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
                 None => provider.head(conflict_key)?,
             };
             let branch = verify_and_reconstruct_specific_branch(
+                db,
+                token,
+                runtime_mode,
+                snap.expected_protection_mode,
                 provider,
                 &token.destination.library_id,
                 old_writer,
@@ -4289,6 +4486,10 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
             continue;
         }
         let Some(branch) = verify_and_reconstruct_remote_branch(
+            db,
+            token,
+            runtime_mode,
+            snap.expected_protection_mode,
             provider,
             &token.destination.library_id,
             prior_writer,
@@ -4353,7 +4554,18 @@ pub fn merge_verified_remote_peer<P: SyncObjectProvider>(
     }
     let current_writer = remote_check.active_writer;
 
+    let expected_protection_mode = {
+        let conn = db.reader();
+        let active = verify_active_binding_on(&conn, token, runtime_mode)?;
+        ProtectionMode::parse(&active.protection_mode)
+            .map_err(|e| DurablePublishError::CorruptState(format!("destination mode: {e}")))?
+    };
+
     let branch = match verify_and_reconstruct_remote_branch(
+        db,
+        token,
+        runtime_mode,
+        expected_protection_mode,
         provider,
         &token.destination.library_id,
         peer_writer,
@@ -5839,6 +6051,25 @@ pub fn observe_and_confirm_staged<P: SyncObjectProvider>(
     provider: &P,
     observed_account_id: Option<&str>,
 ) -> DurablePublishResult<ConfirmOutcome> {
+    observe_and_confirm_staged_with_abort(
+        db,
+        token,
+        runtime_mode,
+        provider,
+        observed_account_id,
+        None,
+    )
+}
+
+pub(crate) fn observe_and_confirm_staged_with_abort<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &P,
+    observed_account_id: Option<&str>,
+    abort_flag: Option<&AtomicBool>,
+) -> DurablePublishResult<ConfirmOutcome> {
+    check_not_aborted(abort_flag)?;
     if let Some(observed) = observed_account_id {
         if observed != token.destination.account_id {
             return Err(DurablePublishError::AccountMismatch {
@@ -6091,6 +6322,7 @@ pub fn observe_and_confirm_staged<P: SyncObjectProvider>(
             .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        check_not_aborted(abort_flag)?;
         let active = verify_active_binding_on(&tx, token, runtime_mode)?;
         if let Some(observed) = observed_account_id {
             if observed != active.destination.account_id {
@@ -6522,6 +6754,27 @@ pub(crate) fn publish_cycle_with_remote_check<P, E, F>(
     token: &BindingToken,
     runtime_mode: PublicationRuntimeMode,
     provider: &mut P,
+    run_remote_check: F,
+) -> Result<PublishCycleOutcome, E>
+where
+    P: SyncObjectProvider,
+    E: From<DurablePublishError>,
+    F: FnMut(
+        &Db,
+        &BindingToken,
+        PublicationRuntimeMode,
+        &mut P,
+    ) -> Result<(RemoteCheckOutcome, Option<ProviderError>), E>,
+{
+    publish_cycle_with_remote_check_and_abort(db, token, runtime_mode, provider, None, run_remote_check)
+}
+
+pub(crate) fn publish_cycle_with_remote_check_and_abort<P, E, F>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    abort_flag: Option<&AtomicBool>,
     mut run_remote_check: F,
 ) -> Result<PublishCycleOutcome, E>
 where
@@ -6534,12 +6787,14 @@ where
         &mut P,
     ) -> Result<(RemoteCheckOutcome, Option<ProviderError>), E>,
 {
+    check_not_aborted(abort_flag).map_err(E::from)?;
     let (mut remote_check, mut publish_guard_err) =
         run_remote_check(db, token, runtime_mode, provider)?;
     let mut total_pinned_blob_reads = 0usize;
     let mut abandoned_generations = Vec::new();
 
     for _ in 0..MAX_PUBLISH_CYCLE_ITERATIONS {
+        check_not_aborted(abort_flag).map_err(E::from)?;
         if let Some(guard_err) = publish_guard_err.take() {
             if has_pending_local_publication(db, token, runtime_mode).map_err(E::from)? {
                 return Err(E::from(DurablePublishError::Provider(guard_err)));
@@ -6569,8 +6824,15 @@ where
 
         // On resume, observe remote confirmation FIRST before retrying writes!
         if resumed {
-            match observe_and_confirm_staged(db, token, runtime_mode, provider, None)
-                .map_err(E::from)?
+            match observe_and_confirm_staged_with_abort(
+                db,
+                token,
+                runtime_mode,
+                provider,
+                None,
+                abort_flag,
+            )
+            .map_err(E::from)?
             {
                 ConfirmOutcome::NoStagedGeneration => continue,
                 ConfirmOutcome::GenerationConflict { .. } => {
@@ -6620,6 +6882,7 @@ where
             }
         }
 
+        check_not_aborted(abort_flag).map_err(E::from)?;
         match upload_staged_to_provider_inner(db, token, runtime_mode, provider)
             .map_err(E::from)?
         {
@@ -6654,8 +6917,15 @@ where
             UploadOutcome::StagedAllDependenciesAndManifest { .. } => {}
         }
 
-        match observe_and_confirm_staged(db, token, runtime_mode, provider, None)
-            .map_err(E::from)?
+        match observe_and_confirm_staged_with_abort(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            None,
+            abort_flag,
+        )
+        .map_err(E::from)?
         {
             ConfirmOutcome::NoStagedGeneration => {
                 return Ok(PublishCycleOutcome::UpToDate { remote_check });

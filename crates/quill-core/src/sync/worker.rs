@@ -33,13 +33,13 @@ use serde::{Deserialize, Serialize};
 use crate::db::Db;
 use crate::host::ShellHost;
 use crate::secrets::Secrets;
-use crate::sync::format::LibraryId;
+use crate::sync::format::{LibraryId, ProtectionMode};
 use crate::sync::icloud::{
-    verify_or_pause_bound_account, AccountVerification, IcloudConsent, IcloudError,
+    verify_or_pause_exact_binding, AccountVerification, IcloudConsent, IcloudError,
     IcloudObserverHandle, IcloudProvider, IcloudSystemBackend, ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::publish::{
-    disconnect_destination, handle_account_change, load_destination, BindingToken,
+    disconnect_destination, load_destination, pause_binding_for_account_change, BindingToken,
     DestinationStatus, DurablePublishError, PublishCycleOutcome, PublicationRuntimeMode,
     SyncObjectProvider,
 };
@@ -89,17 +89,25 @@ impl Default for SyncWorkerConfig {
 /// `IcloudProvider<B: IcloudSystemBackend>`).
 pub trait SyncWorkerProvider: SyncObjectProvider + Send + 'static {
     fn provider_name(&self) -> &'static str;
+    fn bound_library_id(&self) -> &LibraryId;
+    fn is_native_production_backend(&self) -> bool;
     fn verify_account_live(&self) -> Result<(), IcloudError>;
     fn cancellation_flag(&self) -> Arc<AtomicBool>;
     fn cancel_transfers(&self);
     fn reset_cancellation(&self);
+    fn set_force_download_retry(&self, force: bool);
+    /// Lock-free account checker closure safe to invoke from observer callbacks
+    /// even while a reconciliation pass holds the provider mutex.
+    fn account_checker(&self)
+        -> Arc<dyn Fn() -> Result<AccountVerification, IcloudError> + Send + Sync>;
     fn start_system_observers(
         &self,
         on_account_change: Arc<dyn Fn() + Send + Sync>,
         on_remote_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError>;
-    /// Verify the bound account against `secrets.db` and pause `sync_destinations`
-    /// atomically on sign-out or mismatch.
+    /// Verify the bound account against `secrets.db` and pause ONLY this exact
+    /// `(destination, binding_epoch)` in `sync_destinations` on sign-out or
+    /// mismatch (keeping native calls off DB locks).
     fn verify_or_pause_account_in_db(
         &self,
         db: &Db,
@@ -111,6 +119,14 @@ pub trait SyncWorkerProvider: SyncObjectProvider + Send + 'static {
 impl<B: IcloudSystemBackend> SyncWorkerProvider for IcloudProvider<B> {
     fn provider_name(&self) -> &'static str {
         ICLOUD_PROVIDER_NAME
+    }
+
+    fn bound_library_id(&self) -> &LibraryId {
+        self.library_id()
+    }
+
+    fn is_native_production_backend(&self) -> bool {
+        IcloudProvider::is_native_production_backend(self)
     }
 
     fn verify_account_live(&self) -> Result<(), IcloudError> {
@@ -129,6 +145,22 @@ impl<B: IcloudSystemBackend> SyncWorkerProvider for IcloudProvider<B> {
         IcloudProvider::reset_cancellation(self);
     }
 
+    fn set_force_download_retry(&self, force: bool) {
+        IcloudProvider::set_force_download_retry(self, force);
+    }
+
+    fn account_checker(
+        &self,
+    ) -> Arc<dyn Fn() -> Result<AccountVerification, IcloudError> + Send + Sync> {
+        let backend = Arc::clone(self.backend());
+        let bound = Arc::clone(self.bound_token());
+        Arc::new(move || match backend.current_account_token()? {
+            Some(live) if live.token_equals(bound.as_ref()) => Ok(AccountVerification::Matched),
+            Some(_) => Ok(AccountVerification::MismatchedAccount),
+            None => Ok(AccountVerification::SignedOut),
+        })
+    }
+
     fn start_system_observers(
         &self,
         on_account_change: Arc<dyn Fn() + Send + Sync>,
@@ -144,7 +176,7 @@ impl<B: IcloudSystemBackend> SyncWorkerProvider for IcloudProvider<B> {
         secrets: &Secrets,
         token: &BindingToken,
     ) -> Result<AccountVerification, IcloudError> {
-        verify_or_pause_bound_account(db, secrets, self.backend().as_ref(), &token.destination)
+        verify_or_pause_exact_binding(db, secrets, self.backend().as_ref(), token)
     }
 }
 
@@ -232,6 +264,10 @@ impl SyncObjectProvider for DynWorkerProviderRef<'_> {
 
     fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
         self.0.has_unresolved_placeholders(library_prefix)
+    }
+
+    fn unresolved_discovery_reason(&self, library_prefix: &str) -> Option<String> {
+        self.0.unresolved_discovery_reason(library_prefix)
     }
 
     fn discover_sibling_libraries(&self) -> crate::sync::publish::ProviderResult<Vec<LibraryId>> {
@@ -358,13 +394,19 @@ impl PendingTrigger {
     }
 }
 
+type ExitSignal = Arc<(Mutex<bool>, Condvar)>;
+type AccountCheckerFn = Arc<dyn Fn() -> Result<AccountVerification, IcloudError> + Send + Sync>;
+
 struct ActiveRuntime {
+    session_gen: u64,
     token: BindingToken,
     provider: Arc<Mutex<Box<dyn SyncWorkerProvider>>>,
     cancel_flag: Arc<AtomicBool>,
+    session_aborted: Arc<AtomicBool>,
+    account_checker: AccountCheckerFn,
     observers: Option<Box<dyn IcloudObserverHandle>>,
     stop_flag: Arc<AtomicBool>,
-    worker_exited: Arc<(Mutex<bool>, Condvar)>,
+    worker_exited: ExitSignal,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -393,6 +435,8 @@ pub struct SyncWorker {
     signals: Arc<(Mutex<SignalState>, Condvar)>,
     status: Arc<Mutex<SyncWorkerStatus>>,
     last_report: Arc<Mutex<Option<ReconcileReport>>>,
+    lifecycle_lock: Mutex<()>,
+    lingering_exits: Mutex<Vec<ExitSignal>>,
     runtime: Mutex<Option<ActiveRuntime>>,
 }
 
@@ -414,8 +458,29 @@ impl SyncWorker {
             signals: Arc::new((Mutex::new(SignalState::default()), Condvar::new())),
             status: Arc::new(Mutex::new(SyncWorkerStatus::default())),
             last_report: Arc::new(Mutex::new(None)),
+            lifecycle_lock: Mutex::new(()),
+            lingering_exits: Mutex::new(Vec::new()),
             runtime: Mutex::new(None),
         })
+    }
+
+    fn has_lingering_runtime(&self) -> bool {
+        let mut lingering = self
+            .lingering_exits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lingering.retain(|sig| {
+            let done = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            !*done
+        });
+        !lingering.is_empty()
+    }
+
+    fn record_lingering(&self, sig: ExitSignal) {
+        self.lingering_exits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sig);
     }
 
     pub fn is_dev(&self) -> bool {
@@ -454,10 +519,12 @@ impl SyncWorker {
     /// Attach a bound provider and start the single controlled background
     /// worker thread.
     ///
-    /// Production macOS callers MUST have already satisfied `IcloudConsent`
-    /// with `PROVIDER_MANAGED_DISCLOSURE_ID` and `!is_dev`; this method also
-    /// verifies `consent` before activating a `PublicationRuntimeMode::Production`
-    /// session. Never exposed to renderer IPC, UI, env vars, or URLs in M4b.
+    /// Enforces `PublicationRuntimeMode::Production`, explicit `IcloudConsent`
+    /// with `PROVIDER_MANAGED_DISCLOSURE_ID`, exact `(provider, library_id)`
+    /// binding match, macOS signing/entitlement/non-dev checks for native
+    /// backends, and single-worker exclusivity (refuses attach while any
+    /// previous timed-out worker or observer teardown is still alive).
+    /// Never exposed to renderer IPC, UI, env vars, or URLs in M4b.
     pub fn attach<P: SyncWorkerProvider>(
         self: &Arc<Self>,
         token: BindingToken,
@@ -466,12 +533,40 @@ impl SyncWorker {
         provider: P,
         config: SyncWorkerConfig,
     ) -> Result<u64, IcloudError> {
-        if runtime_mode == PublicationRuntimeMode::Production
-            && !consent.has_provider_managed_disclosure()
-        {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if runtime_mode != PublicationRuntimeMode::Production {
+            return Err(IcloudError::ConsentRequired);
+        }
+        if !consent.has_provider_managed_disclosure() {
             return Err(IcloudError::DisclosureNotAcknowledged);
         }
-        // Double-check the destination is actively bound in SQLite.
+        if provider.provider_name() != token.destination.provider
+            || provider.bound_library_id() != &token.destination.library_id
+        {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        if provider.is_native_production_backend() {
+            validate_production_icloud_activation(
+                self.is_dev,
+                consent,
+                &token.destination.library_id,
+            )?;
+        }
+
+        // Refuse to start a second worker while any prior timed-out worker
+        // thread or observer teardown is still running.
+        if self.has_lingering_runtime() {
+            return Err(IcloudError::Io {
+                code: "previous_worker_still_stopping".to_string(),
+            });
+        }
+
+        // Double-check the destination is actively bound in SQLite in
+        // `provider_managed` mode.
         let dest_row = load_destination(&self.db, &token.destination)
             .map_err(|_| IcloudError::DurableState {
                 code: "load_destination_failed".to_string(),
@@ -482,24 +577,36 @@ impl SyncWorker {
         if !dest_row.is_active
             || dest_row.status != DestinationStatus::Active
             || dest_row.binding_epoch != token.binding_epoch
+            || dest_row.protection_mode != ProtectionMode::ProviderManaged.as_str()
         {
             return Err(IcloudError::DurableState {
                 code: "stale_binding_on_attach".to_string(),
             });
         }
 
-        // Verify live account immediately before starting observers or worker.
-        provider.verify_account_live()?;
+        // Verify live account against `secrets.db` (pausing ONLY this exact
+        // binding epoch on mismatch/sign-out) BEFORE starting observers/thread.
+        match provider.verify_or_pause_account_in_db(&self.db, &self.secrets, &token)? {
+            AccountVerification::Matched => {}
+            AccountVerification::MismatchedAccount => return Err(IcloudError::AccountMismatch),
+            AccountVerification::SignedOut => return Err(IcloudError::AccountSignedOut),
+        }
 
-        // Stop any prior runtime cleanly first so at most ONE worker runs.
-        let _ = self.stop_runtime_inner(config.shutdown_timeout);
+        // Stop any prior active runtime first; refuse reattach if teardown timed out.
+        if self.stop_runtime_locked(config.shutdown_timeout, false) == ShutdownOutcome::TimedOut {
+            return Err(IcloudError::Io {
+                code: "previous_worker_still_stopping".to_string(),
+            });
+        }
 
         let session_gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let session_aborted = Arc::new(AtomicBool::new(false));
         let worker_exited = Arc::new((Mutex::new(false), Condvar::new()));
 
         let provider_name = provider.provider_name().to_string();
         let library_id_str = token.destination.library_id.as_str().to_string();
+        let account_checker = provider.account_checker();
 
         // Register system observers (account change + remote updates) bound to
         // THIS exact `session_gen` so stale callbacks invalidate immediately.
@@ -540,14 +647,25 @@ impl SyncWorker {
             cvar.notify_all();
         }
 
+        // Clear all stale status/report fields from any prior binding!
+        {
+            let mut last_rep = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+            *last_rep = None;
+        }
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            st.state = WorkerState::Idle;
-            st.provider = Some(provider_name);
-            st.library_id = Some(library_id_str);
-            st.last_error_code = None;
-            st.sibling_library_ids.clear();
-            st.has_unresolved_placeholders = false;
+            *st = SyncWorkerStatus {
+                state: WorkerState::Idle,
+                provider: Some(provider_name),
+                library_id: Some(library_id_str),
+                verified_complete: false,
+                last_verified_sync_at: None,
+                last_trigger: None,
+                sibling_library_ids: Vec::new(),
+                has_unresolved_placeholders: false,
+                completed_passes: 0,
+                last_error_code: None,
+            };
         }
 
         let worker_arc = Arc::clone(self);
@@ -555,6 +673,7 @@ impl SyncWorker {
         let thread_token = token.clone();
         let thread_config = config.clone();
         let thread_stop = Arc::clone(&stop_flag);
+        let thread_aborted = Arc::clone(&session_aborted);
         let thread_exited = Arc::clone(&worker_exited);
 
         let handle = std::thread::Builder::new()
@@ -567,21 +686,28 @@ impl SyncWorker {
                     thread_provider,
                     thread_config,
                     thread_stop,
+                    thread_aborted,
                 );
                 let (ex_lock, ex_cvar) = &*thread_exited;
                 let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
                 *done = true;
                 ex_cvar.notify_all();
             })
-            .map_err(|_| IcloudError::Io {
-                code: "sync_worker_spawn_failed".to_string(),
+            .map_err(|_| {
+                observers.stop();
+                IcloudError::Io {
+                    code: "sync_worker_spawn_failed".to_string(),
+                }
             })?;
 
         let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         *rt_guard = Some(ActiveRuntime {
+            session_gen,
             token,
             provider: provider_box,
             cancel_flag,
+            session_aborted,
+            account_checker,
             observers: Some(observers),
             stop_flag,
             worker_exited,
@@ -643,15 +769,98 @@ impl SyncWorker {
 
     /// Deliver an account-change notification stamped with `session_gen`.
     /// Stale notifications from prior sessions are ignored.
+    ///
+    /// On active sign-out or account mismatch, invalidates `cancel_flag`,
+    /// `session_aborted`, `session_counter`, and the exact bound row in
+    /// `sync_destinations` IMMEDIATELY — without waiting for any in-flight
+    /// reconciliation pass to finish!
     pub fn handle_account_notification_for_session(&self, session_gen: u64) -> bool {
-        let (lock, cvar) = &*self.signals;
-        let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if sig.active_session_gen != Some(session_gen) || sig.stop_requested {
+        // Grab lock-free handles for this exact session, then drop `runtime`
+        // before calling the native account check or touching SQLite.
+        let handles = {
+            let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt_guard
+                .as_ref()
+                .filter(|rt| rt.session_gen == session_gen)
+                .map(|rt| {
+                    (
+                        rt.token.clone(),
+                        Arc::clone(&rt.cancel_flag),
+                        Arc::clone(&rt.session_aborted),
+                        Arc::clone(&rt.stop_flag),
+                        Arc::clone(&rt.account_checker),
+                    )
+                })
+        };
+
+        let Some((token, cancel_flag, session_aborted, stop_flag, account_checker)) = handles
+        else {
             return false;
+        };
+
+        {
+            let (lock, _) = &*self.signals;
+            let sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if sig.active_session_gen != Some(session_gen) || sig.stop_requested {
+                return false;
+            }
         }
-        sig.pending_triggers.insert(PendingTrigger::AccountCheck);
-        cvar.notify_all();
-        true
+
+        // Check live account identity OFF all worker locks and OFF DB locks.
+        match account_checker() {
+            Ok(AccountVerification::SignedOut) => {
+                cancel_flag.store(true, Ordering::Release);
+                session_aborted.store(true, Ordering::Release);
+                stop_flag.store(true, Ordering::Release);
+                if self
+                    .session_counter
+                    .compare_exchange(
+                        session_gen,
+                        session_gen.saturating_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let _ = pause_binding_for_account_change(&self.db, &token, None);
+                    self.mark_paused_for_account_session(session_gen);
+                }
+                true
+            }
+            Ok(AccountVerification::MismatchedAccount) => {
+                cancel_flag.store(true, Ordering::Release);
+                session_aborted.store(true, Ordering::Release);
+                stop_flag.store(true, Ordering::Release);
+                if self
+                    .session_counter
+                    .compare_exchange(
+                        session_gen,
+                        session_gen.saturating_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let _ = pause_binding_for_account_change(
+                        &self.db,
+                        &token,
+                        Some("icloud-unmatched-account"),
+                    );
+                    self.mark_paused_for_account_session(session_gen);
+                }
+                true
+            }
+            Ok(AccountVerification::Matched) | Err(_) => {
+                let (lock, cvar) = &*self.signals;
+                let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if sig.active_session_gen != Some(session_gen) || sig.stop_requested {
+                    return false;
+                }
+                sig.pending_triggers.insert(PendingTrigger::AccountCheck);
+                cvar.notify_all();
+                true
+            }
+        }
     }
 
     /// Trigger an immediate non-blocking manual sync (bypasses local-edit
@@ -739,29 +948,17 @@ impl SyncWorker {
         }
     }
 
-    /// Disconnect the active destination cleanly: invalidates callbacks,
-    /// cancels in-flight transfers, tears down native observers, joins the
-    /// worker thread within `timeout`, and calls M3b `disconnect_destination`
-    /// while preserving local files and history.
+    /// Disconnect the active destination cleanly: invalidates callbacks and
+    /// SQLite binding IMMEDIATELY (so any in-flight pass fails pre-commit
+    /// verification), cancels in-flight transfers, tears down native observers
+    /// and joins the worker thread strictly within `timeout`, preserving local
+    /// files and history.
     pub fn disconnect(&self, timeout: Duration) -> Result<ShutdownOutcome, IcloudError> {
-        let token_opt = {
-            let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            rt_guard.as_ref().map(|rt| rt.token.clone())
-        };
-        let outcome = self.stop_runtime_inner(timeout);
-        if let Some(token) = token_opt {
-            // Disconnect in SQLite (may already be paused/disconnected if
-            // account changed right before disconnect).
-            match disconnect_destination(&self.db, &token) {
-                Ok(()) => {}
-                Err(DurablePublishError::StaleBinding { .. }) => {}
-                Err(other) => {
-                    return Err(IcloudError::DurableState {
-                        code: super::icloud::sanitize_detail(&other.to_string()),
-                    });
-                }
-            }
-        }
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let outcome = self.stop_runtime_locked(timeout, true);
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Disconnected;
@@ -776,9 +973,14 @@ impl SyncWorker {
 
     /// Bounded shutdown invoked from `Core::shutdown()` AFTER
     /// `Core::flush_pending_writes()` has committed the final local reading
-    /// position durably in SQLite. Never hangs app quit on slow cloud I/O.
+    /// position durably in SQLite. Never hangs app quit on slow cloud I/O or
+    /// slow observer teardown.
     pub fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
-        let outcome = self.stop_runtime_inner(timeout);
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let outcome = self.stop_runtime_locked(timeout, false);
         if outcome != ShutdownOutcome::NotRunning {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Disabled;
@@ -800,7 +1002,15 @@ impl SyncWorker {
         cvar.notify_all();
     }
 
-    fn stop_runtime_inner(&self, timeout: Duration) -> ShutdownOutcome {
+    fn stop_runtime_locked(
+        &self,
+        timeout: Duration,
+        disconnect_in_db: bool,
+    ) -> ShutdownOutcome {
+        // Compute ONE shared deadline BEFORE observer teardown or thread wait
+        // so the entire shutdown/disconnect stays strictly bounded by `timeout`.
+        let deadline = Instant::now() + timeout;
+
         let mut rt = {
             let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
@@ -809,12 +1019,27 @@ impl SyncWorker {
             return ShutdownOutcome::NotRunning;
         };
 
-        // 1. Invalidate session generation immediately so no callback can commit
-        //    or emit events after this instant.
-        self.session_counter.fetch_add(1, Ordering::AcqRel);
+        // 1. Invalidate session generation, abort flag, and cancel flag
+        //    IMMEDIATELY so no in-flight commit or callback can land after
+        //    this instant.
+        let _ = self.session_counter.compare_exchange(
+            active.session_gen,
+            active.session_gen.saturating_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         active.stop_flag.store(true, Ordering::Release);
+        active.session_aborted.store(true, Ordering::Release);
+        active.cancel_flag.store(true, Ordering::Release);
 
-        // 2. Wake the worker loop and mark stop requested.
+        // 2. If disconnecting, immediately mark the destination disconnected in
+        //    SQLite BEFORE waiting for teardown so any in-flight transaction's
+        //    `verify_active_binding_on` fails closed right away!
+        if disconnect_in_db {
+            let _ = disconnect_destination(&self.db, &active.token);
+        }
+
+        // 3. Wake the worker loop and mark stop requested.
         {
             let (lock, cvar) = &*self.signals;
             let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,27 +1051,97 @@ impl SyncWorker {
             cvar.notify_all();
         }
 
-        // 3. Cancel in-flight transfers IMMEDIATELY via the lock-free atomic
-        //    flag (works even while an active pass holds `provider` mutex!),
-        //    plus clear scheduler state when uncontended.
-        active.cancel_flag.store(true, Ordering::Release);
+        // 4. Clear scheduler state when uncontended (lock-free `cancel_flag` is
+        //    already armed even while an active pass holds `provider` mutex).
         if let Ok(prov) = active.provider.try_lock() {
             prov.cancel_transfers();
         }
 
-        // 4. Tear down native run-loop observers cleanly.
+        let mut timed_out = false;
+
+        // 5. Tear down native run-loop observers strictly within `deadline`.
         if let Some(obs) = active.observers.take() {
-            obs.stop();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let obs_exited_sig = obs.exited_signal();
+            let stop_done = Arc::new((Mutex::new(Option::<bool>::None), Condvar::new()));
+            let stop_done_thread = Arc::clone(&stop_done);
+            let stop_sig = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop_sig_thread = Arc::clone(&stop_sig);
+
+            let join_res = std::thread::Builder::new()
+                .name("quill-sync-observer-stop".into())
+                .spawn(move || {
+                    let clean = obs.stop_bounded(remaining);
+                    drop(obs);
+                    {
+                        let (l, c) = &*stop_done_thread;
+                        let mut g = l.lock().unwrap_or_else(|e| e.into_inner());
+                        *g = Some(clean);
+                        c.notify_all();
+                    }
+                    {
+                        let (l, c) = &*stop_sig_thread;
+                        let mut g = l.lock().unwrap_or_else(|e| e.into_inner());
+                        *g = true;
+                        c.notify_all();
+                    }
+                });
+
+            match join_res {
+                Ok(obs_join) => {
+                    let (l, c) = &*stop_done;
+                    let mut g = l.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.is_none() {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let wait = deadline.saturating_duration_since(now);
+                        let (guard, res) = c
+                            .wait_timeout(g, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = guard;
+                        if res.timed_out() && g.is_none() {
+                            break;
+                        }
+                    }
+                    match *g {
+                        Some(true) => {
+                            drop(g);
+                            let _ = obs_join.join();
+                        }
+                        Some(false) => {
+                            drop(g);
+                            let _ = obs_join.join();
+                            timed_out = true;
+                            if let Some(sig) = obs_exited_sig {
+                                self.record_lingering(sig);
+                            }
+                        }
+                        None => {
+                            drop(g);
+                            timed_out = true;
+                            self.record_lingering(stop_sig);
+                            if let Some(sig) = obs_exited_sig {
+                                self.record_lingering(sig);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    timed_out = true;
+                }
+            }
         }
 
-        // 5. Wait up to `timeout` for the worker thread to finish cleanly.
-        let deadline = Instant::now() + timeout;
+        // 6. Wait up to the SAME `deadline` for the worker thread to finish.
         let (ex_lock, ex_cvar) = &*active.worker_exited;
         let mut exited = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
         while !*exited {
             let now = Instant::now();
             if now >= deadline {
-                return ShutdownOutcome::TimedOut;
+                timed_out = true;
+                break;
             }
             let wait = deadline.saturating_duration_since(now);
             let (guard, res) = ex_cvar
@@ -854,15 +1149,26 @@ impl SyncWorker {
                 .unwrap_or_else(|e| e.into_inner());
             exited = guard;
             if res.timed_out() && !*exited {
-                return ShutdownOutcome::TimedOut;
+                timed_out = true;
+                break;
             }
         }
+        let worker_finished = *exited;
         drop(exited);
 
-        if let Some(handle) = active.thread.take() {
-            let _ = handle.join();
+        if worker_finished {
+            if let Some(handle) = active.thread.take() {
+                let _ = handle.join();
+            }
+        } else {
+            self.record_lingering(Arc::clone(&active.worker_exited));
         }
-        ShutdownOutcome::Clean
+
+        if timed_out {
+            ShutdownOutcome::TimedOut
+        } else {
+            ShutdownOutcome::Clean
+        }
     }
 
     fn is_session_current(&self, session_gen: u64, stop_flag: &AtomicBool) -> bool {
@@ -870,6 +1176,7 @@ impl SyncWorker {
             && self.session_counter.load(Ordering::Acquire) == session_gen
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_loop(
         &self,
         session_gen: u64,
@@ -878,6 +1185,7 @@ impl SyncWorker {
         provider: Arc<Mutex<Box<dyn SyncWorkerProvider>>>,
         config: SyncWorkerConfig,
         stop_flag: Arc<AtomicBool>,
+        session_aborted: Arc<AtomicBool>,
     ) {
         let mut next_periodic = Instant::now() + config.periodic_interval;
 
@@ -889,16 +1197,18 @@ impl SyncWorker {
                 let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if stop_flag.load(Ordering::Acquire)
+                        || session_aborted.load(Ordering::Acquire)
                         || sig.stop_requested
                         || sig.active_session_gen != Some(session_gen)
                     {
                         break None;
                     }
 
-                    // Priority 1: Account identity checks ALWAYS run even if paused!
+                    // Priority 1: Account identity checks ALWAYS run even if
+                    // paused, and NEVER advance `completed_flush_epoch` so a
+                    // concurrent `flush_now` waits for a real reconciliation pass!
                     if sig.pending_triggers.remove(&PendingTrigger::AccountCheck) {
-                        let epoch = sig.flush_request_epoch;
-                        break Some((PendingTrigger::AccountCheck, epoch, false));
+                        break Some((PendingTrigger::AccountCheck, 0, false));
                     }
 
                     if sig.paused_for_account || sig.paused_for_unsupported {
@@ -985,6 +1295,7 @@ impl SyncWorker {
                 trigger,
                 force_retry,
                 &stop_flag,
+                &session_aborted,
             );
 
             {
@@ -1015,15 +1326,20 @@ impl SyncWorker {
         trigger: PendingTrigger,
         force_retry: bool,
         stop_flag: &AtomicBool,
+        session_aborted: &Arc<AtomicBool>,
     ) -> bool {
-        if !self.is_session_current(session_gen, stop_flag) {
+        if !self.is_session_current(session_gen, stop_flag)
+            || session_aborted.load(Ordering::Acquire)
+        {
             return false;
         }
 
         // Step 1: Verify live account token via native object equality BEFORE
         // running reconciliation or publishing.
         let mut prov = provider_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_session_current(session_gen, stop_flag) {
+        if !self.is_session_current(session_gen, stop_flag)
+            || session_aborted.load(Ordering::Acquire)
+        {
             return false;
         }
         if force_retry {
@@ -1037,12 +1353,14 @@ impl SyncWorker {
                 }
             }
             Ok(AccountVerification::SignedOut | AccountVerification::MismatchedAccount) => {
+                session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
                 return false;
             }
             Err(IcloudError::AccountSignedOut | IcloudError::AccountMismatch) => {
-                let _ = handle_account_change(&self.db, prov.provider_name(), None);
+                let _ = pause_binding_for_account_change(&self.db, token, None);
+                session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
                 return false;
@@ -1066,10 +1384,12 @@ impl SyncWorker {
             force_retry_failed: force_retry,
             retry_cancelled: false,
             verify_local_integrity: true,
+            abort_flag: Some(Arc::clone(session_aborted)),
         };
 
-        // Run M3c end-to-end reconciliation OUTSIDE UI thread and OUTSIDE
-        // SQLite write locks around provider I/O!
+        // Honor manual retry (`force_retry`) inside `IcloudProvider`'s
+        // `DownloadRequestScheduler` too so backed-off placeholders retry now.
+        prov.set_force_download_retry(force_retry);
         let mut prov_ref = DynWorkerProviderRef(&mut **prov);
         let rec_res = reconcile(
             &self.db,
@@ -1079,14 +1399,18 @@ impl SyncWorker {
             trigger.to_reconcile_trigger(),
             &options,
         );
+        prov.set_force_download_retry(false);
 
         // Re-check session validity AND live account BEFORE dispatching any
         // host event or claiming completion!
-        if !self.is_session_current(session_gen, stop_flag) {
+        if !self.is_session_current(session_gen, stop_flag)
+            || session_aborted.load(Ordering::Acquire)
+        {
             return false;
         }
         if prov.verify_account_live().is_err() {
             let _ = prov.verify_or_pause_account_in_db(&self.db, &self.secrets, token);
+            session_aborted.store(true, Ordering::Release);
             prov.cancel_transfers();
             self.pause_worker_for_account_mismatch(session_gen);
             return false;
@@ -1094,19 +1418,40 @@ impl SyncWorker {
 
         match rec_res {
             Ok(report) => {
-                let next_state = if !report.sibling_libraries.is_empty() {
-                    WorkerState::AmbiguousSiblings
-                } else if report.verified_complete {
-                    WorkerState::Idle
-                } else if matches!(
-                    report.publish,
-                    PublishCycleOutcome::StagedPendingConfirmation { .. }
-                ) || report.has_unresolved_placeholders
-                {
-                    WorkerState::PendingConfirmation
-                } else {
-                    WorkerState::Idle
-                };
+                let needs_retry =
+                    matches!(report.publish, PublishCycleOutcome::NeedsRetry { .. });
+                let download_failed = report.downloads.failed > 0;
+                let incomplete_discovery = report.unresolved_discovery_reason.is_some();
+
+                let (next_state, error_code): (WorkerState, Option<String>) =
+                    if needs_retry || download_failed {
+                        let code = self.detect_redacted_retry_error_code(token);
+                        (WorkerState::Error, Some(code.to_string()))
+                    } else if !report.sibling_libraries.is_empty() {
+                        (
+                            WorkerState::AmbiguousSiblings,
+                            Some("ambiguous_sibling_libraries".to_string()),
+                        )
+                    } else if incomplete_discovery {
+                        (WorkerState::Error, Some("incomplete_discovery".to_string()))
+                    } else if matches!(
+                        report.publish,
+                        PublishCycleOutcome::StagedPendingConfirmation { .. }
+                    ) || report.has_unresolved_placeholders
+                    {
+                        (
+                            WorkerState::PendingConfirmation,
+                            if report.has_unresolved_placeholders {
+                                Some("placeholder_pending".to_string())
+                            } else {
+                                None
+                            },
+                        )
+                    } else if report.verified_complete {
+                        (WorkerState::Idle, None)
+                    } else {
+                        (WorkerState::PendingConfirmation, None)
+                    };
 
                 let sibling_ids: Vec<String> = report
                     .sibling_libraries
@@ -1119,14 +1464,19 @@ impl SyncWorker {
                 let last_verified_sync_at = report.last_verified_sync_at;
                 let trigger_str = report.trigger.as_str().to_string();
 
+                let should_emit = self.is_session_current(session_gen, stop_flag)
+                    && !session_aborted.load(Ordering::Acquire)
+                    && self.is_binding_still_active(token);
+                if !should_emit {
+                    return false;
+                }
+
                 {
                     let mut last_rep = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
                     *last_rep = Some(report);
                 }
 
-                let should_emit = self.is_session_current(session_gen, stop_flag)
-                    && self.is_binding_still_active(token);
-                if should_emit && !affected.is_empty() {
+                if !affected.is_empty() {
                     let payload = AffectedIdsEventPayload::from(&affected);
                     self.host.emit_json(SYNC_LIBRARY_UPDATED_EVENT, &payload);
                 }
@@ -1140,20 +1490,14 @@ impl SyncWorker {
                     st.sibling_library_ids = sibling_ids;
                     st.has_unresolved_placeholders = has_unresolved;
                     st.completed_passes = st.completed_passes.saturating_add(1);
-                    st.last_error_code = if !st.sibling_library_ids.is_empty() {
-                        Some("ambiguous_sibling_libraries".to_string())
-                    } else if has_unresolved {
-                        Some("placeholder_pending".to_string())
-                    } else {
-                        None
-                    };
+                    st.last_error_code = error_code;
                     st.clone()
                 };
 
                 // Re-verify active binding & session generation right before
                 // host dispatch so invalidated callbacks NEVER dispatch!
-                if should_emit
-                    && self.is_session_current(session_gen, stop_flag)
+                if self.is_session_current(session_gen, stop_flag)
+                    && !session_aborted.load(Ordering::Acquire)
                     && self.is_binding_still_active(token)
                 {
                     self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
@@ -1164,21 +1508,27 @@ impl SyncWorker {
                 {
                     let (lock, cvar) = &*self.signals;
                     let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    sig.paused_for_unsupported = true;
+                    if sig.active_session_gen == Some(session_gen) {
+                        sig.paused_for_unsupported = true;
+                    }
                     cvar.notify_all();
                 }
                 if self.is_session_current(session_gen, stop_flag) {
-                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                    st.state = WorkerState::PausedUnsupported;
-                    st.verified_complete = false;
-                    st.completed_passes = st.completed_passes.saturating_add(1);
-                    st.last_error_code = Some("remote_format_unsupported".to_string());
+                    let snapshot = {
+                        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = WorkerState::PausedUnsupported;
+                        st.verified_complete = false;
+                        st.completed_passes = st.completed_passes.saturating_add(1);
+                        st.last_error_code = Some("remote_format_unsupported".to_string());
+                        st.clone()
+                    };
+                    self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
                 }
-                self.emit_status_snapshot();
                 false
             }
             Err(ReconcileError::Publish(DurablePublishError::AccountMismatch { .. })) => {
                 let _ = prov.verify_or_pause_account_in_db(&self.db, &self.secrets, token);
+                session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
                 false
@@ -1190,33 +1540,96 @@ impl SyncWorker {
                 false
             }
             Err(other) => {
-                let code = classify_reconcile_error_code(&other);
+                let code = classify_error_text(&other.to_string(), &other);
                 self.update_error_status(session_gen, stop_flag, code);
                 true
             }
         }
     }
 
+    fn detect_redacted_retry_error_code(&self, token: &BindingToken) -> &'static str {
+        let conn = self.db.reader();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT last_error FROM sync_staged_objects
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND last_error IS NOT NULL AND last_error != ''
+             ORDER BY updated_at DESC LIMIT 1",
+        ) {
+            if let Ok(raw) = stmt.query_row(
+                rusqlite::params![
+                    token.destination.provider,
+                    token.destination.account_id,
+                    token.destination.library_id.as_str(),
+                ],
+                |r| r.get::<_, String>(0),
+            ) {
+                if let Some(code) = classify_raw_error_str(&raw) {
+                    return code;
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT last_error FROM sync_download_queue
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND last_error IS NOT NULL AND last_error != ''
+             ORDER BY updated_at DESC LIMIT 1",
+        ) {
+            if let Ok(raw) = stmt.query_row(
+                rusqlite::params![
+                    token.destination.provider,
+                    token.destination.account_id,
+                    token.destination.library_id.as_str(),
+                ],
+                |r| r.get::<_, String>(0),
+            ) {
+                if let Some(code) = classify_raw_error_str(&raw) {
+                    return code;
+                }
+            }
+        }
+        "retry_required"
+    }
+
     fn pause_worker_for_account_mismatch(&self, session_gen: u64) {
-        self.session_counter.fetch_add(1, Ordering::AcqRel);
+        if self
+            .session_counter
+            .compare_exchange(
+                session_gen,
+                session_gen.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
         {
+            self.mark_paused_for_account_session(session_gen);
+        }
+    }
+
+    fn mark_paused_for_account_session(&self, session_gen: u64) {
+        let matched = {
             let (lock, cvar) = &*self.signals;
             let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if sig.active_session_gen == Some(session_gen) {
+            let is_match = sig.active_session_gen == Some(session_gen);
+            if is_match {
                 sig.paused_for_account = true;
                 sig.pending_triggers.clear();
                 sig.local_edit_first_at = None;
                 sig.local_edit_last_at = None;
             }
             cvar.notify_all();
+            is_match
+        };
+        if !matched {
+            return;
         }
-        {
+        let snapshot = {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::PausedAccountMismatch;
             st.verified_complete = false;
             st.last_error_code = Some("account_mismatch".to_string());
-        }
-        self.emit_status_snapshot();
+            st.clone()
+        };
+        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
     }
 
     fn update_error_status(&self, session_gen: u64, stop_flag: &AtomicBool, code: &str) {
@@ -1253,25 +1666,36 @@ impl SyncWorker {
     }
 }
 
-fn classify_reconcile_error_code(err: &ReconcileError) -> &'static str {
-    let raw = err.to_string().to_ascii_lowercase();
-    if raw.contains("quota_exceeded") {
-        "quota_exceeded"
-    } else if raw.contains("offline") {
-        "offline"
-    } else if raw.contains("low_disk_space") {
-        "low_disk_space"
-    } else if raw.contains("placeholder_pending") {
-        "placeholder_pending"
-    } else if raw.contains("coordinator_failed") {
-        "coordinator_failed"
-    } else if raw.contains("account_mismatch") || raw.contains("account_signed_out") {
-        "account_mismatch"
-    } else if raw.contains("cancelled") {
-        "cancelled"
-    } else if raw.contains("unresolved_conflict") {
-        "unresolved_conflict"
-    } else if matches!(err, ReconcileError::Format(_)) {
+fn classify_raw_error_str(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("quota_exceeded") {
+        Some("quota_exceeded")
+    } else if lower.contains("offline") {
+        Some("offline")
+    } else if lower.contains("low_disk_space") {
+        Some("low_disk_space")
+    } else if lower.contains("placeholder_pending") {
+        Some("placeholder_pending")
+    } else if lower.contains("coordinator_failed") {
+        Some("coordinator_failed")
+    } else if lower.contains("account_mismatch") || lower.contains("account_signed_out") {
+        Some("account_mismatch")
+    } else if lower.contains("cancelled") {
+        Some("cancelled")
+    } else if lower.contains("unresolved_conflict") {
+        Some("unresolved_conflict")
+    } else if lower.contains("permission_denied") {
+        Some("permission_denied")
+    } else {
+        None
+    }
+}
+
+fn classify_error_text(raw: &str, err: &ReconcileError) -> &'static str {
+    if let Some(code) = classify_raw_error_str(raw) {
+        return code;
+    }
+    if matches!(err, ReconcileError::Format(_)) {
         "format_error"
     } else if matches!(err, ReconcileError::Provider(_)) {
         "provider_transient"
@@ -1281,7 +1705,9 @@ fn classify_reconcile_error_code(err: &ReconcileError) -> &'static str {
 }
 
 /// Helper verifying that `consent` satisfies M4b's activation boundary for
-/// macOS production iCloud attachment (`!is_dev`, macOS, explicit disclosure).
+/// macOS production iCloud attachment (`!is_dev`, macOS, explicit disclosure,
+/// expected bundle, and valid macOS code signature with the iCloud container
+/// entitlement).
 pub fn validate_production_icloud_activation(
     is_dev: bool,
     consent: &IcloudConsent,
@@ -1302,6 +1728,9 @@ pub fn validate_production_icloud_activation(
             return Err(IcloudError::DisclosureNotAcknowledged);
         }
         if !crate::sync::icloud_probe::is_expected_mac_bundle() {
+            return Err(IcloudError::RefusedUnbundled);
+        }
+        if !crate::sync::icloud::native_macos::is_signed_and_entitled_mac_app() {
             return Err(IcloudError::RefusedUnbundled);
         }
         Ok(())

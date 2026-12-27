@@ -211,6 +211,15 @@ pub trait SyncObjectProvider {
         false
     }
 
+    /// Returns `Some(reason)` when container enumeration or item status
+    /// inspection under `library_prefix` (or sibling library discovery) was
+    /// incomplete, omitted entries, or hit canonical `item_state`/conflict
+    /// errors. Preserves healthy reads while blocking unsafe publication and
+    /// preventing `verified_complete` / `last_verified_sync_at` from advancing.
+    fn unresolved_discovery_reason(&self, _library_prefix: &str) -> Option<String> {
+        None
+    }
+
     /// Discover sibling library IDs present in the same cloud container under
     /// `v2/libraries/` other than the provider's bound library. Never auto-joins
     /// or merges sibling libraries; non-empty results report ambiguity and block

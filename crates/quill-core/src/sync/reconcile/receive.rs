@@ -3,6 +3,7 @@
 //! download-queue commit (#370 M3c).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -19,10 +20,11 @@ use crate::sync::format::{
 use crate::sync::identity::{load_local_state_opt_on, rotate_writer_identity_with};
 use crate::sync::merge::{ReplicaState, WriterId};
 use crate::sync::publish::{
-    compute_state_fingerprint, delete_staged_rows_in_tx, detect_relayed_writer_fork,
-    ensure_no_live_unsuperseded_abandoned_manifest, is_exact_staged_manifest_in_flight,
-    load_staged_generation_summary_on, load_writer_confirmed_ceiling_and_abandoned_on,
-    merge_remote_branch_in_tx, observe_and_confirm_staged, pause_destination_unsupported,
+    check_not_aborted, compute_state_fingerprint, delete_staged_rows_in_tx,
+    detect_relayed_writer_fork, ensure_no_live_unsuperseded_abandoned_manifest,
+    is_exact_staged_manifest_in_flight, load_staged_generation_summary_on,
+    load_writer_confirmed_ceiling_and_abandoned_on, merge_remote_branch_in_tx,
+    observe_and_confirm_staged, pause_destination_unsupported,
     plan_remote_compatibility_and_forks, record_abandoned_receipt_in_tx, record_remote_blobs_in_tx,
     remove_owned_pinned_files, replica_state_is_empty, validate_protection_mode_for_runtime,
     verify_active_binding_on, BindingToken, ConfirmOutcome, DestinationKey, DurablePublishError,
@@ -1374,6 +1376,7 @@ fn adjust_assets_for_racing_local_imports(
 /// branch (including prior writers), and atomically commit rotation (if
 /// needed) + history merges + visible SQLite projection + receipts + download
 /// queue in ONE `BEGIN IMMEDIATE` transaction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
     db: &Db,
     token: &BindingToken,
@@ -1381,8 +1384,10 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
     provider: &P,
     observed_account_id: Option<&str>,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
 ) -> ReconcileResult<ReceiveOutcome> {
+    check_not_aborted(abort_flag)?;
     if let Some(observed) = observed_account_id {
         if observed != token.destination.account_id {
             return Err(ReconcileError::Publish(
@@ -1744,6 +1749,8 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                     |tx, _rotated, _prev, tx_now| {
                         ensure_reconcile_schema_ready_on(tx)
                             .map_err(|e| AppError::Other(e.to_string()))?;
+                        check_not_aborted(abort_flag)
+                            .map_err(|e| AppError::Other(e.to_string()))?;
                         verify_active_binding_on(tx, token, runtime_mode)
                             .map_err(|e| AppError::Other(e.to_string()))?;
                         if let Some(existing_staged) =
@@ -1926,6 +1933,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
             &local_assets,
             synced_fp_after.as_ref(),
             now,
+            abort_flag,
         );
 
         match tx_outcome {
@@ -1984,6 +1992,7 @@ fn commit_receive_in_tx(
     local_assets: &LocalAssetInspection,
     synced_fp_after: Option<&Sha256Digest>,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
 ) -> ReconcileResult<(super::project::ProjectionApplyResult, usize, Vec<String>)> {
     let mut conn = db
         .conn
@@ -1991,6 +2000,7 @@ fn commit_receive_in_tx(
         .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_reconcile_schema_ready_on(&tx)?;
+    check_not_aborted(abort_flag)?;
     let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
 
     let current_local_meta = load_local_state_opt_on(&tx)?

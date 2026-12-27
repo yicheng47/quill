@@ -17,6 +17,8 @@ mod receive;
 mod tests;
 
 use std::fs;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -29,10 +31,10 @@ use crate::sync::format::{FormatError, LibraryId, ObjectKey, Sha256Digest};
 use crate::sync::identity::{ensure_or_rotate_identity, CaptureState};
 use crate::sync::merge::{MergeError, WriterId};
 use crate::sync::publish::{
-    ensure_publication_schema_ready_on, load_staged_generation_summary_on,
-    publish_cycle_with_remote_check, verify_active_binding_on, BindingToken, DestinationKey,
-    DurablePublishError, ProviderError, PublishCycleOutcome, PublicationRuntimeMode,
-    SyncObjectProvider,
+    check_not_aborted, ensure_publication_schema_ready_on, load_staged_generation_summary_on,
+    publish_cycle_with_remote_check_and_abort, verify_active_binding_on, BindingToken,
+    DestinationKey, DurablePublishError, ProviderError, PublishCycleOutcome,
+    PublicationRuntimeMode, SyncObjectProvider,
 };
 
 pub use downloads::{
@@ -138,6 +140,11 @@ pub struct ReconcileOptions {
     /// Verify actual local visible rows, book files, and covers even after a
     /// successful receipt (defaults to `true`).
     pub verify_local_integrity: bool,
+    /// Optional lock-free session invalidation flag checked inside pre-commit
+    /// transactions so a stopped/disconnected/account-changed pass cannot
+    /// install files, commit receipts, clear dirty revisions, or advance
+    /// `last_verified_sync_at`.
+    pub abort_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ReconcileOptions {
@@ -148,6 +155,7 @@ impl Default for ReconcileOptions {
             force_retry_failed: false,
             retry_cancelled: false,
             verify_local_integrity: true,
+            abort_flag: None,
         }
     }
 }
@@ -206,6 +214,11 @@ pub struct ReconcileReport {
     /// True when the provider observed unresolved remote placeholders or
     /// delayed items under the bound library prefix during this pass.
     pub has_unresolved_placeholders: bool,
+    /// Non-`None` when container listing, sibling discovery, or canonical item
+    /// status inspection was incomplete or encountered errors/conflicts.
+    /// Prevents unsafe publication and prevents `verified_complete` /
+    /// `last_verified_sync_at` from advancing while preserving healthy reads.
+    pub unresolved_discovery_reason: Option<String>,
     pub verified_complete: bool,
     pub last_verified_sync_at: Option<i64>,
 }
@@ -476,6 +489,9 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         }
     }
 
+    let abort_flag = options.abort_flag.as_deref();
+    check_not_aborted(abort_flag)?;
+
     // 0. Ensure schema v17, identity (rotating safely on backup restore), and
     //    active destination binding.
     let local_state = ensure_or_rotate_identity(db)?;
@@ -519,6 +535,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         provider,
         observed_account,
         now,
+        abort_flag,
         hook.as_deref_mut(),
     ) {
         Ok(res) => res,
@@ -532,7 +549,9 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
             };
             let _ = record_reconcile_attempt_error(
                 db,
-                &token.destination,
+                token,
+                runtime_mode,
+                abort_flag,
                 trigger,
                 mcp_snapshot.as_ref(),
                 &err.to_string(),
@@ -542,6 +561,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         }
     };
     total_affected.merge_from(&receive.affected);
+    check_not_aborted(abort_flag)?;
 
     if let Some(cb) = hook.as_deref_mut() {
         if let Err(reason) = cb(InstallBoundary::AfterMetadataMergeBeforeDownloads, None) {
@@ -557,6 +577,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
     // 3. Recheck actual local rows, book files, and covers even after a
     //    successful receipt so missing/damaged data repairs without a wipe.
     let repair = if options.verify_local_integrity || trigger == ReconcileTrigger::Repair {
+        check_not_aborted(abort_flag)?;
         let rep = repair_local_integrity(db, token, runtime_mode, options.retry_cancelled, now)?;
         total_affected.merge_from(&rep.affected);
         rep
@@ -575,9 +596,13 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         observed_account,
         force_retry,
         now,
+        abort_flag,
         hook.as_deref_mut(),
     )?;
     total_affected.merge_from(&downloads.affected);
+    check_not_aborted(abort_flag)?;
+
+    let library_prefix = ObjectKey::library_prefix(&token.destination.library_id);
 
     // 5. Publish any local edits (desktop, standalone MCP, Keep choices,
     //    conflict resolutions, or fork-rotated edits). Route remote checks and
@@ -585,12 +610,14 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
     //    atomic receive+projection+download-queue transaction so late racing
     //    forks or prior-writer advances never commit unprojected, while
     //    guarding unsafe publication if any peer manifest is transiently
-    //    unreadable. Idle passes publish 0 bytes!
-    let publish = match publish_cycle_with_remote_check(
+    //    unreadable OR container discovery was incomplete/conflicted.
+    //    Idle passes publish 0 bytes!
+    let publish = match publish_cycle_with_remote_check_and_abort(
         db,
         token,
         runtime_mode,
         provider,
+        abort_flag,
         |db, token, runtime_mode, provider| {
             let late_rec = receive_remote_updates(
                 db,
@@ -599,6 +626,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
                 provider,
                 observed_account,
                 now,
+                abort_flag,
                 None,
             )?;
             total_affected.merge_from(&late_rec.affected);
@@ -611,19 +639,35 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
                     observed_account,
                     force_retry,
                     now,
+                    abort_flag,
                     hook.as_deref_mut(),
                 )?;
                 total_affected.merge_from(&late_dl.affected);
                 downloads.merge_from(&late_dl);
             }
-            let publish_guard_err = late_rec.transient_peer_manifest_errors.first().map(
-                |(key, reason)| ProviderError::Transient {
+            let _ = provider.discover_sibling_libraries();
+            let publish_guard_err = late_rec
+                .transient_peer_manifest_errors
+                .first()
+                .map(|(key, reason)| ProviderError::Transient {
                     key: Box::new(key.clone()),
                     reason: format!(
                         "peer manifest {key} transiently unreadable ({reason}); refusing unsafe publication"
                     ),
-                },
-            );
+                })
+                .or_else(|| {
+                    provider
+                        .unresolved_discovery_reason(&library_prefix)
+                        .map(|reason| ProviderError::Transient {
+                            key: Box::new(ObjectKey::blob(
+                                token.destination.library_id.clone(),
+                                Sha256Digest::from_bytes(&[]),
+                            )),
+                            reason: format!(
+                                "incomplete_discovery ({reason}); refusing unsafe publication"
+                            ),
+                        })
+                });
             Ok((late_rec.remote_check, publish_guard_err))
         },
     ) {
@@ -638,7 +682,9 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
             };
             let _ = record_reconcile_attempt_error(
                 db,
-                &token.destination,
+                token,
+                runtime_mode,
+                abort_flag,
                 trigger,
                 mcp_snapshot.as_ref(),
                 &err.to_string(),
@@ -648,6 +694,8 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         }
     };
 
+    check_not_aborted(abort_flag)?;
+
     // 6. Safely prune ONLY the local writer's older confirmed manifests and
     //    unreachable metadata chunks after a new confirmation (retaining latest
     //    3 confirmed generations + staged work; skipping under any uncertainty).
@@ -655,28 +703,32 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
 
     // 6b. Discover sibling libraries across the container on EVERY reconciliation
     //     pass (including after simultaneous creations) and check for unresolved
-    //     remote placeholders. Never auto-join or claim success across siblings.
+    //     remote placeholders or incomplete discovery. Never auto-join or claim
+    //     success across siblings or incomplete listings.
     let mut sibling_libraries = provider.discover_sibling_libraries()?;
     sibling_libraries.retain(|id| *id != token.destination.library_id);
     sibling_libraries.sort();
     sibling_libraries.dedup();
-    let library_prefix = ObjectKey::library_prefix(&token.destination.library_id);
     let has_unresolved_placeholders = provider.has_unresolved_placeholders(&library_prefix);
+    let unresolved_discovery_reason = provider.unresolved_discovery_reason(&library_prefix);
 
     // 7. Advance `last_verified_sync_at` ONLY when ALL known required work is
     //    verified complete (zero incomplete writers, zero remaining download
     //    queue entries, zero staged generations, zero dirty revisions, zero
-    //    unresolved remote placeholders, zero unexpected sibling libraries, and
-    //    confirmed or up-to-date publication).
+    //    unresolved remote placeholders, zero incomplete discovery issues,
+    //    zero unexpected sibling libraries, and confirmed or up-to-date
+    //    publication).
     let (verified_complete, last_verified_sync_at) = finalize_reconcile_state_in_tx(
         db,
         token,
         runtime_mode,
+        abort_flag,
         trigger,
         &publish,
         mcp_snapshot.as_ref(),
         &sibling_libraries,
         has_unresolved_placeholders,
+        unresolved_discovery_reason.as_deref(),
         now,
     )?;
 
@@ -691,6 +743,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         affected: total_affected,
         sibling_libraries,
         has_unresolved_placeholders,
+        unresolved_discovery_reason,
         verified_complete,
         last_verified_sync_at,
     })
@@ -762,11 +815,13 @@ fn finalize_reconcile_state_in_tx(
     db: &Db,
     token: &BindingToken,
     runtime_mode: PublicationRuntimeMode,
+    abort_flag: Option<&AtomicBool>,
     trigger: ReconcileTrigger,
     publish: &PublishCycleOutcome,
     mcp_snapshot: Option<&McpNotifySnapshot>,
     sibling_libraries: &[LibraryId],
     has_unresolved_placeholders: bool,
+    unresolved_discovery_reason: Option<&str>,
     now: i64,
 ) -> ReconcileResult<(bool, Option<i64>)> {
     let mut conn = db
@@ -775,6 +830,7 @@ fn finalize_reconcile_state_in_tx(
         .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_reconcile_schema_ready_on(&tx)?;
+    check_not_aborted(abort_flag)?;
     let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
 
     let incomplete_count: i64 = tx.query_row(
@@ -813,7 +869,8 @@ fn finalize_reconcile_state_in_tx(
         && !has_dirty
         && publish_settled
         && sibling_libraries.is_empty()
-        && !has_unresolved_placeholders;
+        && !has_unresolved_placeholders
+        && unresolved_discovery_reason.is_none();
 
     let prev_verified: Option<i64> = tx
         .query_row(
@@ -842,6 +899,8 @@ fn finalize_reconcile_state_in_tx(
             "unexpected sibling library count ({}) detected under v2/libraries; explicit join required",
             sibling_libraries.len()
         ))
+    } else if let Some(reason) = unresolved_discovery_reason {
+        Some(format!("incomplete_discovery: {reason}"))
     } else if has_unresolved_placeholders {
         Some("remote placeholder or delayed objects remain unresolved".to_string())
     } else if incomplete_count > 0 {
@@ -899,20 +958,32 @@ fn finalize_reconcile_state_in_tx(
     Ok((verified_complete, next_verified))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_reconcile_attempt_error(
     db: &Db,
-    dest: &DestinationKey,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    abort_flag: Option<&AtomicBool>,
     trigger: ReconcileTrigger,
     mcp_snapshot: Option<&McpNotifySnapshot>,
     err_msg: &str,
     now: i64,
 ) -> ReconcileResult<()> {
+    if check_not_aborted(abort_flag).is_err() {
+        return Ok(());
+    }
+    let dest = &token.destination;
     let mut conn = db
         .conn
         .lock()
         .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if ensure_reconcile_schema_ready_on(&tx).is_err() {
+        return Ok(());
+    }
+    if check_not_aborted(abort_flag).is_err()
+        || verify_active_binding_on(&tx, token, runtime_mode).is_err()
+    {
         return Ok(());
     }
     let (mcp_mtime, mcp_len, mcp_digest) = match mcp_snapshot {

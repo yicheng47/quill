@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::sync::format::{
-    check_blob_payload_allowed, encode_writer_generation_with_mode, reconstruct_writer_generation,
-    validate_generation, validate_merged_state_wire_invariants, BlobRef, ChunkRef, FormatError,
-    LibraryId, LibraryManifest, ObjectKey, ProtectionMode, ReconstructedGeneration, Sha256Digest,
+    check_blob_payload_allowed, decode_manifest, encode_writer_generation_with_mode,
+    reconstruct_writer_generation, validate_generation, validate_merged_state_wire_invariants,
+    BlobRef, ChunkRef, FormatError, LibraryId, LibraryManifest, ObjectKey, ProtectionMode,
+    ReconstructedGeneration, Sha256Digest,
 };
 use crate::sync::merge::{MergeError, ReplicaState, WriterId};
 
@@ -979,6 +980,7 @@ pub(crate) fn reconstruct_latest_complete_generation_with_bytes<P: SyncObjectPro
     library_id: &LibraryId,
     writer_id: WriterId,
     cached_manifests: &BTreeMap<ObjectKey, Vec<u8>>,
+    expected_protection_mode: Option<ProtectionMode>,
 ) -> ReconstructResult<(
     LatestGenerationScan,
     Option<(ObjectKey, Vec<u8>, Sha256Digest)>,
@@ -1015,6 +1017,21 @@ pub(crate) fn reconstruct_latest_complete_generation_with_bytes<P: SyncObjectPro
                 expected: entry.meta.digest.as_prefixed_str(),
                 actual: actual_meta.digest.as_prefixed_str(),
             }));
+        }
+        // Fail closed on format/protection_mode mismatch BEFORE attempting chunk
+        // reconstruction or skipping past a newer generation!
+        let decoded_manifest =
+            decode_manifest(library_id, Some(writer_id), &entry.key, &manifest_bytes)?;
+        if let Some(expected_mode) = expected_protection_mode {
+            if decoded_manifest.protection_mode != expected_mode {
+                return Err(ReconstructError::Format(
+                    FormatError::ProtectionModeMismatch {
+                        object_key: entry.key.as_str(),
+                        expected: expected_mode,
+                        actual: decoded_manifest.protection_mode,
+                    },
+                ));
+            }
         }
         match reconstruct_generation_from_manifest_bytes(
             provider,
@@ -1067,6 +1084,7 @@ pub fn reconstruct_latest_complete_generation<P: SyncObjectProvider>(
         library_id,
         writer_id,
         &BTreeMap::new(),
+        None,
     )?;
     Ok(scan)
 }

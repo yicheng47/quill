@@ -30,10 +30,11 @@ use std::time::Duration;
 use crate::sync::format::ObjectKey;
 
 use super::{
-    container_relative_key, icloud_placeholder_path, is_icloud_placeholder_name,
-    normalize_placeholder_relative_path, DownloadAvailability, IcloudConsent, IcloudError,
-    IcloudObserverHandle, IcloudSystemBackend, IcloudTransferErrorKind, ListedContainerEntry,
-    ListingResult, OpaqueAccountToken, UbiquitousItemState, ICLOUD_DOCUMENTS_SUBDIR,
+    container_relative_key, file_identity_from_metadata, icloud_placeholder_path,
+    is_icloud_placeholder_name, normalize_placeholder_relative_path, DownloadAvailability,
+    IcloudConsent, IcloudError, IcloudObserverHandle, IcloudSystemBackend,
+    IcloudTransferErrorKind, ListedContainerEntry, ListingResult, OpaqueAccountToken,
+    UbiquitousItemState, ICLOUD_DOCUMENTS_SUBDIR,
 };
 
 /// Injected opaque account token whose `archive_bytes` includes an instance
@@ -100,24 +101,41 @@ struct RegisteredObserver {
     on_remote_change: Arc<dyn Fn() + Send + Sync>,
 }
 
+pub type CoordHook = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
+pub type ObserverStopHook = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
+
 struct DeviceInjectedState {
     account_token: Option<Arc<dyn OpaqueAccountToken>>,
     /// Relative paths evicted/placeholder on THIS device specifically.
     evicted_paths: BTreeSet<String>,
+    /// Relative paths with stale local copy (`DownloadAvailability::Downloaded`).
+    stale_downloaded_paths: BTreeSet<String>,
     /// Relative paths where `start_downloading` has been called and is still in progress.
     downloading_paths: BTreeSet<String>,
     /// Relative paths that auto-materialize immediately when `start_downloading` is called.
     auto_materialize_on_download: bool,
     /// Per-path download error returned when inspecting or requesting download.
     downloading_errors: BTreeMap<String, (IcloudTransferErrorKind, String)>,
+    /// Per-path `item_state` errors injected for fault testing.
+    item_state_errors: BTreeMap<String, IcloudError>,
     /// Relative paths omitted from `list_tree` on this device (partial listing).
     omitted_from_list: BTreeSet<String>,
     /// Whether `list_tree` reports `listing_complete = true`.
     listing_complete: bool,
+    /// Whether `list_tree` reports `authoritative_for_pruning = true`.
+    authoritative_for_pruning: bool,
     /// Injected coordinator read failures (FIFO queue).
     next_coord_read_failures: VecDeque<IcloudError>,
     /// Injected coordinator write failures (FIFO queue).
     next_coord_write_failures: VecDeque<IcloudError>,
+    /// Optional hook invoked during `coordinate_read` (can mutate files, block
+    /// on barriers, or return a redirected path to test path-aliasing rejection).
+    coord_read_hook: Option<CoordHook>,
+    /// Optional hook invoked during `coordinate_write` (can block on barriers or
+    /// return a redirected path to test path-aliasing rejection).
+    coord_write_hook: Option<CoordHook>,
+    /// Optional hook invoked during `SimulatedObserverHandle::stop_bounded`.
+    observer_stop_hook: Option<ObserverStopHook>,
     /// Injected `start_downloading` call log (relative paths).
     download_requests: Vec<String>,
     /// Injected available disk bytes (`None` means unlimited/unbounded).
@@ -135,13 +153,19 @@ impl Default for DeviceInjectedState {
         Self {
             account_token: None,
             evicted_paths: BTreeSet::new(),
+            stale_downloaded_paths: BTreeSet::new(),
             downloading_paths: BTreeSet::new(),
             auto_materialize_on_download: false,
             downloading_errors: BTreeMap::new(),
+            item_state_errors: BTreeMap::new(),
             omitted_from_list: BTreeSet::new(),
             listing_complete: true,
+            authoritative_for_pruning: true,
             next_coord_read_failures: VecDeque::new(),
             next_coord_write_failures: VecDeque::new(),
+            coord_read_hook: None,
+            coord_write_hook: None,
+            observer_stop_hook: None,
             download_requests: Vec::new(),
             available_disk_bytes: Some(10 * 1024 * 1024 * 1024),
             resolve_error: None,
@@ -285,11 +309,20 @@ pub struct InjectedIcloudBackend {
 
 struct SimulatedObserverHandle {
     active: Arc<AtomicBool>,
+    stop_hook: Option<ObserverStopHook>,
 }
 
 impl IcloudObserverHandle for SimulatedObserverHandle {
     fn stop(&self) {
         self.active.store(false, Ordering::Release);
+    }
+
+    fn stop_bounded(&self, timeout: Duration) -> bool {
+        self.active.store(false, Ordering::Release);
+        if let Some(ref hook) = self.stop_hook {
+            return hook(timeout);
+        }
+        true
     }
 }
 
@@ -351,13 +384,72 @@ impl InjectedIcloudBackend {
         dev.evicted_paths.insert(container_relative_key(key));
     }
 
-    /// Materialize a previously evicted/placeholder object on this device.
+    /// Mark `key` as a stale local copy (`DownloadAvailability::Downloaded` —
+    /// newer version exists remotely, NOT `Current`).
+    pub fn mark_stale_downloaded(&self, key: &ObjectKey) {
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        dev.stale_downloaded_paths
+            .insert(container_relative_key(key));
+    }
+
+    /// Materialize a previously evicted/placeholder or stale object on this device.
     pub fn materialize_download(&self, key: &ObjectKey) {
         let rel = container_relative_key(key);
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         dev.evicted_paths.remove(&rel);
+        dev.stale_downloaded_paths.remove(&rel);
         dev.downloading_paths.remove(&rel);
         dev.downloading_errors.remove(&rel);
+    }
+
+    pub fn set_item_state_error(&self, key: &ObjectKey, err: IcloudError) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .item_state_errors
+            .insert(container_relative_key(key), err);
+    }
+
+    pub fn clear_item_state_error(&self, key: &ObjectKey) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .item_state_errors
+            .remove(&container_relative_key(key));
+    }
+
+    pub fn set_authoritative_for_pruning(&self, authoritative: bool) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .authoritative_for_pruning = authoritative;
+    }
+
+    pub fn set_coord_read_hook(&self, hook: Option<CoordHook>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .coord_read_hook = hook;
+    }
+
+    pub fn set_coord_write_hook(&self, hook: Option<CoordHook>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .coord_write_hook = hook;
+    }
+
+    pub fn set_observer_stop_hook(&self, hook: Option<ObserverStopHook>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observer_stop_hook = hook;
+    }
+
+    pub fn unconfirm_upload(&self, key: &ObjectKey) {
+        let rel = container_relative_key(key);
+        let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
+        cloud.uploaded_paths.remove(&rel);
     }
 
     pub fn set_auto_materialize_on_download(&self, auto: bool) {
@@ -522,30 +614,46 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             return Ok(UbiquitousItemState::missing());
         };
 
-        let (exists, is_regular_file, is_directory, is_symlink, file_size, on_disk_placeholder) =
-            match fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    let sym = meta.file_type().is_symlink();
-                    (
-                        true,
-                        !sym && meta.is_file(),
-                        !sym && meta.is_dir(),
-                        sym,
-                        Some(meta.len()),
-                        false,
-                    )
+        {
+            let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = dev.item_state_errors.get(&rel) {
+                return Err(err.clone());
+            }
+        }
+
+        let (
+            exists,
+            is_regular_file,
+            is_directory,
+            is_symlink,
+            file_size,
+            file_identity,
+            on_disk_placeholder,
+        ) = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let sym = meta.file_type().is_symlink();
+                let is_file = !sym && meta.is_file();
+                (
+                    true,
+                    is_file,
+                    !sym && meta.is_dir(),
+                    sym,
+                    Some(meta.len()),
+                    is_file.then(|| file_identity_from_metadata(&meta)),
+                    false,
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(ph) = icloud_placeholder_path(path).filter(|p| p.exists()) {
+                    let ph_meta = fs::symlink_metadata(&ph).ok();
+                    let sym = ph_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+                    (true, false, false, sym, ph_meta.map(|m| m.len()), None, true)
+                } else {
+                    return Ok(UbiquitousItemState::missing());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(ph) = icloud_placeholder_path(path).filter(|p| p.exists()) {
-                        let ph_meta = fs::symlink_metadata(&ph).ok();
-                        let sym = ph_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-                        (true, false, false, sym, ph_meta.map(|m| m.len()), true)
-                    } else {
-                        return Ok(UbiquitousItemState::missing());
-                    }
-                }
-                Err(e) => return Err(super::sanitize_io_error(&e)),
-            };
+            }
+            Err(e) => return Err(super::sanitize_io_error(&e)),
+        };
 
         if is_symlink {
             let mut s = UbiquitousItemState::missing();
@@ -563,10 +671,13 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         let has_unresolved_conflicts = cloud.conflicted_paths.contains(&rel);
 
         let is_evicted = on_disk_placeholder || dev.evicted_paths.contains(&rel);
+        let is_stale_downloaded = !is_evicted && dev.stale_downloaded_paths.contains(&rel);
         let is_downloading = dev.downloading_paths.contains(&rel);
         let downloading_error = dev.downloading_errors.get(&rel).cloned();
         let download_status = if is_evicted {
             DownloadAvailability::NotDownloaded
+        } else if is_stale_downloaded {
+            DownloadAvailability::Downloaded
         } else {
             DownloadAvailability::Current
         };
@@ -584,6 +695,7 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             downloading_error,
             has_unresolved_conflicts,
             file_size,
+            file_identity,
         })
     }
 
@@ -607,6 +719,7 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         }
         if dev.auto_materialize_on_download {
             dev.evicted_paths.remove(&rel);
+            dev.stale_downloaded_paths.remove(&rel);
             dev.downloading_paths.remove(&rel);
         } else {
             dev.downloading_paths.insert(rel);
@@ -620,16 +733,18 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         _without_changes: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        let injected_err = self
-            .device
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next_coord_read_failures
-            .pop_front();
+        let (injected_err, hook) = {
+            let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                dev.next_coord_read_failures.pop_front(),
+                dev.coord_read_hook.clone(),
+            )
+        };
         if let Some(err) = injected_err {
             return Err(err);
         }
-        accessor(path)
+        let effective = hook.and_then(|h| h(path));
+        accessor(effective.as_deref().unwrap_or(path))
     }
 
     fn coordinate_write(
@@ -638,16 +753,18 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         _for_deleting: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        let injected_err = self
-            .device
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .next_coord_write_failures
-            .pop_front();
+        let (injected_err, hook) = {
+            let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                dev.next_coord_write_failures.pop_front(),
+                dev.coord_write_hook.clone(),
+            )
+        };
         if let Some(err) = injected_err {
             return Err(err);
         }
-        accessor(path)
+        let effective = hook.and_then(|h| h(path));
+        accessor(effective.as_deref().unwrap_or(path))
     }
 
     fn list_tree(
@@ -667,9 +784,11 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             &mut had_error,
         );
         let listing_complete = dev.listing_complete && dev.omitted_from_list.is_empty() && !had_error;
+        let authoritative_for_pruning = listing_complete && dev.authoritative_for_pruning;
         Ok(ListingResult {
             entries,
             listing_complete,
+            authoritative_for_pruning,
         })
     }
 
@@ -689,12 +808,13 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
         let active = Arc::new(AtomicBool::new(true));
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let stop_hook = dev.observer_stop_hook.clone();
         dev.observers.push(RegisteredObserver {
             active: Arc::clone(&active),
             on_account_change,
             on_remote_change,
         });
-        Ok(Box::new(SimulatedObserverHandle { active }))
+        Ok(Box::new(SimulatedObserverHandle { active, stop_hook }))
     }
 }
 
