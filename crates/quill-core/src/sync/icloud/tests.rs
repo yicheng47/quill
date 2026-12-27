@@ -117,12 +117,17 @@ fn make_png_cover(r: u8, g: u8, b: u8) -> Vec<u8> {
     bytes
 }
 
-fn boot_test_core(root: &Path, is_dev: bool) -> (Arc<Core>, Arc<RecordingHost>) {
+/// Boot a temporary `Core` strictly with `is_dev: true` so `host::boot`
+/// never invokes `repair_legacy_mcp_configs` against a real `$HOME`
+/// (`~/.claude.json` / `~/.codex/config.toml`). Production wire/format coverage
+/// still exercises `PublicationRuntimeMode::Production` via the injected
+/// backend.
+fn boot_test_core(root: &Path) -> (Arc<Core>, Arc<RecordingHost>) {
     let host = Arc::new(RecordingHost::default());
     let config = BootConfig {
         app_data_base_dir: root.join("appdata"),
         log_dir: root.join("logs"),
-        is_dev,
+        is_dev: true,
         mcp_binary_path: root.join("quill-mcp"),
         pdfium_path: None,
         dict_path: None,
@@ -348,7 +353,7 @@ fn activation_guards_consent_disclosure_dev_refusal_and_dormant_boot() {
         Err(IcloudError::RefusedInDev)
     );
 
-    let (core, _host) = boot_test_core(dir.path(), true);
+    let (core, _host) = boot_test_core(dir.path());
     // Disabled by default at startup: zero worker threads, zero transfers.
     assert!(!core.sync_worker.is_active());
     assert_eq!(core.sync_worker.status().state, WorkerState::Disabled);
@@ -394,10 +399,68 @@ fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() 
     let lib_b = lib_id("lib-ns-b");
     let writer = WriterId::parse("10000000-0000-4000-8000-000000000001").unwrap();
 
-    // Place legacy iCloud Documents/ data alongside container root; must be ignored.
-    let legacy_dir = shared.container_root().join("Documents");
-    fs::create_dir_all(&legacy_dir).unwrap();
-    fs::write(legacy_dir.join("legacy-library.db"), b"legacy-data").unwrap();
+    // 0. Fresh container with initially missing `Documents/` directory:
+    //    listing and sibling discovery return empty cleanly, and first write
+    //    creates `Documents/v2/libraries/<id>/...` safely.
+    {
+        let fresh_shared =
+            SharedSimulatedIcloudContainer::new(dir.path().join("fresh-no-docs")).unwrap();
+        assert!(!fresh_shared.container_root().join("Documents").exists());
+        let fresh_backend = fresh_shared.device_backend(Some(tok.clone()));
+        let mut fresh_prov = build_provider(
+            Arc::clone(&fresh_backend),
+            fresh_shared.container_root().to_path_buf(),
+            lib_a.clone(),
+            Arc::new(tok.clone()),
+            dir.path().join("fresh-staging"),
+        );
+        assert!(fresh_prov
+            .list_prefix(&ObjectKey::library_prefix(&lib_a))
+            .unwrap()
+            .is_empty());
+        assert!(fresh_prov.discover_sibling_libraries().unwrap().is_empty());
+        let init_key = ObjectKey::manifest(lib_a.clone(), writer, 1).unwrap();
+        assert!(matches!(
+            fresh_prov.put_immutable(&init_key, br#"{"init":1}"#).unwrap(),
+            PutOutcome::Staged { .. }
+        ));
+        assert!(fresh_shared
+            .container_root()
+            .join("Documents")
+            .join(init_key.as_str())
+            .exists());
+    }
+
+    // Place legacy iCloud Documents/ files outside Documents/v2/libraries/,
+    // stray non-Documents v2/ data at container root, AND an M5a-style
+    // `Documents/v2/libraries/<lib>/migrations/sha256-...json` baseline file;
+    // legacy/stray files must be ignored and `migrations/` must stay distinct
+    // from writer manifests, shared blobs, and sibling libraries.
+    let docs_dir = shared.container_root().join("Documents");
+    fs::create_dir_all(docs_dir.join("books")).unwrap();
+    fs::write(docs_dir.join("legacy-library.db"), b"legacy-data").unwrap();
+    fs::write(docs_dir.join("books").join("old-book.epub"), b"legacy-epub").unwrap();
+    let stray_root_v2 = shared
+        .container_root()
+        .join("v2")
+        .join("libraries")
+        .join("lib-stray-outside-docs");
+    fs::create_dir_all(&stray_root_v2).unwrap();
+    fs::write(stray_root_v2.join("stray.json"), b"{}").unwrap();
+    let migrations_dir = docs_dir
+        .join("v2")
+        .join("libraries")
+        .join(lib_a.as_str())
+        .join("migrations");
+    fs::create_dir_all(&migrations_dir).unwrap();
+    let migration_baseline_path = migrations_dir.join(
+        "sha256-0000000000000000000000000000000000000000000000000000000000000000.json",
+    );
+    fs::write(
+        &migration_baseline_path,
+        br#"{"format_version":2,"protection_mode":"provider_managed"}"#,
+    )
+    .unwrap();
 
     let staging_dir = dir.path().join("local-staging");
     let mut prov = build_provider(
@@ -470,7 +533,13 @@ fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() 
         Err(ProviderError::OccupiedKeyConflict { .. })
     ));
     assert_eq!(
-        fs::read(shared.container_root().join(manifest_key.as_str())).unwrap(),
+        fs::read(
+            shared
+                .container_root()
+                .join("Documents")
+                .join(manifest_key.as_str())
+        )
+        .unwrap(),
         payload_v1
     );
 
@@ -486,6 +555,7 @@ fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() 
     //    `has_unresolved_conflicts = true` fails head/get and ConfirmationStatus::Failed.
     let conflict_copy = shared
         .container_root()
+        .join("Documents")
         .join(manifest_key.as_str().replace(".json", " 2.json"));
     fs::write(&conflict_copy, b"conflict-copy").unwrap();
     let listed = prov.list_prefix(&ObjectKey::library_prefix(&lib_a)).unwrap();
@@ -548,7 +618,10 @@ fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() 
         );
 
         let sym_blob_key = ObjectKey::blob(lib_a.clone(), Sha256Digest::from_bytes(b"sym-target"));
-        let sym_path = shared.container_root().join(sym_blob_key.as_str());
+        let sym_path = shared
+            .container_root()
+            .join("Documents")
+            .join(sym_blob_key.as_str());
         fs::create_dir_all(sym_path.parent().unwrap()).unwrap();
         let outside = dir.path().join("outside-secret.txt");
         fs::write(&outside, b"outside").unwrap();
@@ -569,7 +642,27 @@ fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() 
             prov.put_immutable_file(&sym_blob_key, &src_link, &large_meta),
             Err(ProviderError::LocalSource { ref detail, .. }) if detail == "symlink_rejected"
         ));
+
+        // Symlinked `Documents` directory inside container must also be rejected!
+        let sym_docs_container = dir.path().join("sym-docs-container");
+        fs::create_dir_all(&sym_docs_container).unwrap();
+        symlink(&docs_dir, sym_docs_container.join("Documents")).unwrap();
+        let sym_docs_prov = build_provider(
+            Arc::clone(&backend),
+            sym_docs_container,
+            lib_a.clone(),
+            Arc::new(SimulatedAccountToken::new("acct-ns", 1)),
+            staging_dir.clone(),
+        );
+        assert!(matches!(
+            sym_docs_prov.head(&manifest_key),
+            Err(ProviderError::LocalSource { ref detail, .. }) if detail == "symlink_rejected"
+        ));
     }
+
+    // Legacy Documents/ files and M5a migrations/ file remain completely untouched.
+    assert!(docs_dir.join("legacy-library.db").exists());
+    assert!(migration_baseline_path.exists());
 }
 
 // =============================================================================
@@ -803,7 +896,10 @@ fn placeholders_bounded_concurrency_backoff_cancellation_and_delayed_cover() {
         .map(|i| ObjectKey::blob(lib.clone(), Sha256Digest::from_bytes(&[i; 16])))
         .collect();
     for k in &keys {
-        let p = shared.container_root().join(k.as_str());
+        let p = shared
+            .container_root()
+            .join("Documents")
+            .join(k.as_str());
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, b"placeholder-content").unwrap();
         shared.confirm_upload(k);
@@ -965,7 +1061,9 @@ fn placeholders_bounded_concurrency_backoff_cancellation_and_delayed_cover() {
     assert!(!rep_b_partial.verified_complete);
     assert!(rep_b_partial.last_verified_sync_at.is_none());
     assert!(
-        backend_b.download_requests().contains(&cover_key.as_str()),
+        backend_b
+            .download_requests()
+            .contains(&format!("Documents/{}", cover_key.as_str())),
         "adapter must request download of evicted cover"
     );
 
@@ -1127,8 +1225,21 @@ fn coordinator_failures_corrupt_bytes_and_incomplete_listing_pruning_safety() {
         }
     }
     assert_eq!(manifest_keys.len(), 5);
-    assert!(shared.container_root().join(manifest_keys[0].as_str()).exists());
-    assert!(shared.container_root().join(manifest_keys[1].as_str()).exists());
+    let docs_root = shared.container_root().join("Documents");
+    assert!(docs_root.join(manifest_keys[0].as_str()).exists());
+    assert!(docs_root.join(manifest_keys[1].as_str()).exists());
+
+    // Place an M5a migration baseline under `Documents/v2/libraries/<lib>/migrations/`
+    // to prove it stays completely separate from writer manifests and safe writer pruning!
+    let mig_baseline = docs_root
+        .join("v2")
+        .join("libraries")
+        .join(lib.as_str())
+        .join("migrations")
+        .join("sha256-1111111111111111111111111111111111111111111111111111111111111111.json");
+    fs::create_dir_all(mig_baseline.parent().unwrap()).unwrap();
+    fs::write(&mig_baseline, br#"{"format_version":2,"protection_mode":"provider_managed"}"#)
+        .unwrap();
 
     // 2. Omitted manifest also blocks pruning.
     backend_a.set_listing_complete(true);
@@ -1160,9 +1271,7 @@ fn coordinator_failures_corrupt_bytes_and_incomplete_listing_pruning_safety() {
     backend_a.materialize_download(&manifest_keys[0]);
 
     // 4. Stray conflict copy inside writer dir also blocks pruning.
-    let stray = shared
-        .container_root()
-        .join(manifest_keys[0].as_str().replace(".json", " 2.json"));
+    let stray = docs_root.join(manifest_keys[0].as_str().replace(".json", " 2.json"));
     fs::write(&stray, b"conflict").unwrap();
     let r_stray = reconcile(
         &db_a,
@@ -1191,13 +1300,17 @@ fn coordinator_failures_corrupt_bytes_and_incomplete_listing_pruning_safety() {
         "expected safe prune of 2 old manifests, got {:?}",
         r_pruned.prune
     );
-    assert!(!shared.container_root().join(manifest_keys[0].as_str()).exists());
-    assert!(!shared.container_root().join(manifest_keys[1].as_str()).exists());
-    assert!(shared.container_root().join(manifest_keys[2].as_str()).exists());
-    assert!(shared.container_root().join(manifest_keys[3].as_str()).exists());
-    assert!(shared.container_root().join(manifest_keys[4].as_str()).exists());
+    assert!(!docs_root.join(manifest_keys[0].as_str()).exists());
+    assert!(!docs_root.join(manifest_keys[1].as_str()).exists());
+    assert!(docs_root.join(manifest_keys[2].as_str()).exists());
+    assert!(docs_root.join(manifest_keys[3].as_str()).exists());
+    assert!(docs_root.join(manifest_keys[4].as_str()).exists());
     let epub_blob_key = ObjectKey::blob(lib.clone(), epub_digest.clone());
-    assert!(shared.container_root().join(epub_blob_key.as_str()).exists());
+    assert!(docs_root.join(epub_blob_key.as_str()).exists());
+    assert!(
+        mig_baseline.exists(),
+        "writer pruning must NEVER remove M5a migrations/ objects"
+    );
 
     // 6. Mac B syncs cleanly, then coordinator read failure & corrupt remote blob never damage Mac B's readable copy!
     let rep_b_ok = reconcile(
@@ -1233,7 +1346,7 @@ fn coordinator_failures_corrupt_bytes_and_incomplete_listing_pruning_safety() {
     );
 
     // Tamper remote blob bytes on disk -> a fresh device C MUST reject the corrupt blob (never install corrupt bytes!).
-    let blob_path = shared.container_root().join(epub_blob_key.as_str());
+    let blob_path = docs_root.join(epub_blob_key.as_str());
     fs::write(&blob_path, b"CORRUPT-BYTES-REPLACING-EPUB").unwrap();
     let db_c = Db::init(&dir.path().join("c")).unwrap();
     let sec_c = Secrets::init(&dir.path().join("c")).unwrap();
@@ -1295,7 +1408,7 @@ fn account_binding_native_equality_mid_flight_change_stale_callbacks_and_redacti
     );
 
     let backend = shared.device_backend(Some(tok_alpha_launch1.clone()));
-    let (core, host) = boot_test_core(dir.path(), false);
+    let (core, host) = boot_test_core(dir.path());
 
     let (token, bound_tok, root) = capture_and_bind(&core.db, &core.secrets, backend.as_ref(), lib.clone());
 
@@ -1467,8 +1580,8 @@ fn sibling_library_discovery_simultaneous_creation_and_mixed_mode_fail_closed() 
     let lib_a = lib_id("lib-sim-a");
     let lib_b = lib_id("lib-sim-b");
 
-    let (core_a, _) = boot_test_core(&dir.path().join("core-a"), false);
-    let (core_b, _) = boot_test_core(&dir.path().join("core-b"), false);
+    let (core_a, _) = boot_test_core(&dir.path().join("core-a"));
+    let (core_b, _) = boot_test_core(&dir.path().join("core-b"));
 
     let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib_a.clone());
     let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib_b.clone());
@@ -1575,7 +1688,10 @@ fn sibling_library_discovery_simultaneous_creation_and_mixed_mode_fail_closed() 
         ProtectionMode::UnencryptedTestDraft,
     )
     .unwrap();
-    let draft_path = shared.container_root().join(draft_enc.manifest_key.as_str());
+    let draft_path = shared
+        .container_root()
+        .join("Documents")
+        .join(draft_enc.manifest_key.as_str());
     fs::create_dir_all(draft_path.parent().unwrap()).unwrap();
     fs::write(&draft_path, &draft_enc.manifest_bytes).unwrap();
     shared.confirm_upload(&draft_enc.manifest_key);
@@ -1610,8 +1726,8 @@ fn two_real_sqlite_libraries_bidirectional_epub_pdf_notes_and_covers() {
     let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-bidir", 1)));
     let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-bidir", 2)));
 
-    let (core_a, host_a) = boot_test_core(&dir.path().join("mac-a"), false);
-    let (core_b, host_b) = boot_test_core(&dir.path().join("mac-b"), false);
+    let (core_a, host_a) = boot_test_core(&dir.path().join("mac-a"));
+    let (core_b, host_b) = boot_test_core(&dir.path().join("mac-b"));
     assert_ne!(core_a.device.device_uuid, core_b.device.device_uuid);
 
     let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
@@ -1942,8 +2058,8 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
     let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-life", 2)));
 
     let core_a_dir = dir.path().join("core-a");
-    let (core_a, host_a) = boot_test_core(&core_a_dir, false);
-    let (core_b, _host_b) = boot_test_core(&dir.path().join("core-b"), false);
+    let (core_a, host_a) = boot_test_core(&core_a_dir);
+    let (core_b, _host_b) = boot_test_core(&dir.path().join("core-b"));
 
     let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
     let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib.clone());
@@ -2194,7 +2310,7 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
     // 7. Immediate quit durability: local progress 77 written before debounce/shutdown
     //    survives restart and converges to Mac B once reopened!
     core_a.shutdown();
-    let (core_a2, _) = boot_test_core(&core_a_dir, false);
+    let (core_a2, _) = boot_test_core(&core_a_dir);
     let persisted_prog: i64 = core_a2
         .db
         .reader()
@@ -2454,8 +2570,8 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
     let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 1)));
     let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 2)));
 
-    let (core_a, _) = boot_test_core(&dir.path().join("mac-a"), false);
-    let (core_b, _) = boot_test_core(&dir.path().join("mac-b"), false);
+    let (core_a, _) = boot_test_core(&dir.path().join("mac-a"));
+    let (core_b, _) = boot_test_core(&dir.path().join("mac-b"));
 
     let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
     let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib.clone());

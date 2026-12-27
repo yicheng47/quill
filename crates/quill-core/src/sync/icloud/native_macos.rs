@@ -18,7 +18,7 @@
 //!   `NSKeyedArchiver` / `NSKeyedUnarchiver` round-tripping with redacted
 //!   `Debug` output.
 //! - Account change (`NSUbiquityIdentityDidChangeNotification`) and remote
-//!   metadata updates (`NSMetadataQuery` over `NSMetadataQueryUbiquitousDataScope`)
+//!   metadata updates (`NSMetadataQuery` over `NSMetadataQueryUbiquitousDocumentsScope`)
 //!   run on a dedicated background `NSRunLoop` thread whose observers and query
 //!   are stopped and removed before the thread exits on `stop()`/`Drop`.
 
@@ -45,7 +45,7 @@ use objc2_foundation::{
     NSFileCoordinatorReadingOptions, NSFileCoordinatorWritingOptions, NSFileManager,
     NSKeyedArchiveRootObjectKey, NSKeyedArchiver, NSKeyedUnarchiver, NSMetadataQuery,
     NSMetadataQueryDidFinishGatheringNotification, NSMetadataQueryDidUpdateNotification,
-    NSMetadataQueryUbiquitousDataScope, NSNotification, NSNotificationCenter, NSNumber,
+    NSMetadataQueryUbiquitousDocumentsScope, NSNotification, NSNotificationCenter, NSNumber,
     NSPredicate, NSRunLoop, NSString, NSURLFileSizeKey, NSURLIsDirectoryKey,
     NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLResourceKey,
     NSURLUbiquitousItemDownloadingErrorKey, NSURLUbiquitousItemDownloadingStatusCurrent,
@@ -244,10 +244,11 @@ impl MacOsObserverHandle {
                         if let Some(remote_cb) = on_remote_change {
                             let query = NSMetadataQuery::new();
                             let scope_any: &AnyObject =
-                                unsafe { NSMetadataQueryUbiquitousDataScope }.as_ref();
+                                unsafe { NSMetadataQueryUbiquitousDocumentsScope }.as_ref();
                             let scopes = NSArray::from_slice(&[scope_any]);
-                            // SAFETY: `NSMetadataQueryUbiquitousDataScope` is a
-                            // documented `NSString` search scope for `NSMetadataQuery`.
+                            // SAFETY: `NSMetadataQueryUbiquitousDocumentsScope` is a
+                            // documented `NSString` search scope for `NSMetadataQuery`
+                            // observing `<container>/Documents/v2/libraries/<library-id>/...`.
                             unsafe {
                                 query.setSearchScopes(&scopes);
                             }

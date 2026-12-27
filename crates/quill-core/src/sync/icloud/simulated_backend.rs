@@ -30,10 +30,10 @@ use std::time::Duration;
 use crate::sync::format::ObjectKey;
 
 use super::{
-    icloud_placeholder_path, is_icloud_placeholder_name, normalize_placeholder_relative_path,
-    DownloadAvailability, IcloudConsent, IcloudError, IcloudObserverHandle, IcloudSystemBackend,
-    IcloudTransferErrorKind, ListedContainerEntry, ListingResult, OpaqueAccountToken,
-    UbiquitousItemState,
+    container_relative_key, icloud_placeholder_path, is_icloud_placeholder_name,
+    normalize_placeholder_relative_path, DownloadAvailability, IcloudConsent, IcloudError,
+    IcloudObserverHandle, IcloudSystemBackend, IcloudTransferErrorKind, ListedContainerEntry,
+    ListingResult, OpaqueAccountToken, UbiquitousItemState, ICLOUD_DOCUMENTS_SUBDIR,
 };
 
 /// Injected opaque account token whose `archive_bytes` includes an instance
@@ -190,17 +190,23 @@ impl SharedSimulatedIcloudContainer {
 
     /// Mark one staged object key as remotely confirmed uploaded in iCloud.
     pub fn confirm_upload(&self, key: &ObjectKey) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
         cloud.uploading_paths.remove(&rel);
         cloud.uploading_errors.remove(&rel);
         cloud.uploaded_paths.insert(rel);
     }
 
-    /// Confirm all currently staged files existing under `v2/libraries/` on disk
-    /// that do not have an active upload error or unresolved conflict.
+    /// Confirm all currently staged files existing under
+    /// `Documents/v2/libraries/` on disk that do not have an active upload
+    /// error or unresolved conflict. Never touches legacy `Documents/` files
+    /// outside `Documents/v2/libraries/`.
     pub fn confirm_all_staged_uploads(&self) -> usize {
-        let v2_dir = self.container_root.join("v2").join("libraries");
+        let v2_dir = self
+            .container_root
+            .join(ICLOUD_DOCUMENTS_SUBDIR)
+            .join("v2")
+            .join("libraries");
         if !v2_dir.exists() {
             return 0;
         }
@@ -221,7 +227,7 @@ impl SharedSimulatedIcloudContainer {
     }
 
     pub fn set_uploading(&self, key: &ObjectKey, uploading: bool) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
         if uploading {
             cloud.uploading_paths.insert(rel);
@@ -236,7 +242,7 @@ impl SharedSimulatedIcloudContainer {
         kind: IcloudTransferErrorKind,
         detail: impl Into<String>,
     ) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
         cloud.uploaded_paths.remove(&rel);
         cloud.uploading_paths.remove(&rel);
@@ -244,13 +250,13 @@ impl SharedSimulatedIcloudContainer {
     }
 
     pub fn clear_upload_error(&self, key: &ObjectKey) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
         cloud.uploading_errors.remove(&rel);
     }
 
     pub fn set_unresolved_conflict(&self, key: &ObjectKey, conflicted: bool) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut cloud = self.cloud.lock().unwrap_or_else(|e| e.into_inner());
         if conflicted {
             cloud.conflicted_paths.insert(rel);
@@ -264,7 +270,7 @@ impl SharedSimulatedIcloudContainer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .uploaded_paths
-            .contains(&key.as_str())
+            .contains(&container_relative_key(key))
     }
 }
 
@@ -342,12 +348,12 @@ impl InjectedIcloudBackend {
     /// `DownloadAvailability::NotDownloaded` until `materialize_download`!).
     pub fn mark_evicted(&self, key: &ObjectKey) {
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        dev.evicted_paths.insert(key.as_str());
+        dev.evicted_paths.insert(container_relative_key(key));
     }
 
     /// Materialize a previously evicted/placeholder object on this device.
     pub fn materialize_download(&self, key: &ObjectKey) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         dev.evicted_paths.remove(&rel);
         dev.downloading_paths.remove(&rel);
@@ -367,7 +373,7 @@ impl InjectedIcloudBackend {
         kind: IcloudTransferErrorKind,
         detail: impl Into<String>,
     ) {
-        let rel = key.as_str();
+        let rel = container_relative_key(key);
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         dev.downloading_paths.remove(&rel);
         dev.downloading_errors.insert(rel, (kind, detail.into()));
@@ -378,7 +384,7 @@ impl InjectedIcloudBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .downloading_errors
-            .remove(&key.as_str());
+            .remove(&container_relative_key(key));
     }
 
     pub fn download_requests(&self) -> Vec<String> {
@@ -409,7 +415,7 @@ impl InjectedIcloudBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .omitted_from_list
-            .insert(key.as_str());
+            .insert(container_relative_key(key));
     }
 
     pub fn restore_to_listing(&self, key: &ObjectKey) {
@@ -417,7 +423,7 @@ impl InjectedIcloudBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .omitted_from_list
-            .remove(&key.as_str());
+            .remove(&container_relative_key(key));
     }
 
     pub fn fail_next_coordinator_read(&self, err: IcloudError) {

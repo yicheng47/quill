@@ -9,9 +9,12 @@
 //!   `com.wycstudios.quill` bundle. Never guesses paths from `HOME`, never
 //!   touches development data, and never runs unrequested Apple queries on
 //!   startup.
-//! - Scopes all reads and writes strictly beneath `v2/libraries/<library-id>/`,
-//!   completely separate from legacy `Documents/` folders, rejecting symlinks,
-//!   path aliasing, conflict copies, and cross-library access.
+//! - Scopes all reads and writes strictly beneath
+//!   `<container>/Documents/v2/libraries/<library-id>/` (with portable
+//!   `ObjectKey` strings `v2/libraries/<library-id>/...` relative to
+//!   `Documents/`), keeping v2 completely separate from legacy files directly
+//!   under `Documents/` and rejecting symlinks, path aliasing, conflict copies,
+//!   and cross-library access.
 //! - Uses short coordinated reads/writes off the UI thread with 64 KiB
 //!   streamed file handling, immutable create with content verification, and
 //!   local non-ubiquitous temp staging so temporary files never enter iCloud.
@@ -66,7 +69,8 @@ use crate::sync::publish::{
 };
 
 pub const ICLOUD_PROVIDER_NAME: &str = "icloud";
-pub const V2_LIBRARIES_REL_DIR: &str = "v2/libraries";
+pub const ICLOUD_DOCUMENTS_SUBDIR: &str = "Documents";
+pub const V2_LIBRARIES_REL_DIR: &str = "Documents/v2/libraries";
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 4;
 pub const DEFAULT_MIN_FREE_SPACE_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_DOWNLOAD_INITIAL_BACKOFF_MS: i64 = 2_000;
@@ -1079,6 +1083,13 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         &self.container_root
     }
 
+    /// Directory inside the ubiquity container (`<container_root>/Documents`)
+    /// relative to which portable `v2/libraries/<library-id>/...` object keys
+    /// are stored for cross-client macOS + iOS interoperability.
+    pub fn documents_root(&self) -> PathBuf {
+        self.container_root.join(ICLOUD_DOCUMENTS_SUBDIR)
+    }
+
     pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
     }
@@ -1167,11 +1178,12 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         ))
     }
 
-    /// Inspect `<container_root>/v2/libraries/` for sibling libraries other
-    /// than `self.library_id`, ignoring legacy directories and symlinks.
+    /// Inspect `<container_root>/Documents/v2/libraries/` for sibling libraries
+    /// other than `self.library_id`, ignoring legacy files under `Documents/`
+    /// outside `Documents/v2/libraries/`, non-canonical names, and symlinks.
     pub fn discover_sibling_libraries_detailed(&self) -> Result<SiblingDiscoveryReport, IcloudError> {
         self.check_operational()?;
-        let libs_dir = self.container_root.join("v2").join("libraries");
+        let libs_dir = self.documents_root().join("v2").join("libraries");
         self.verify_no_symlinks_from_root(&libs_dir)?;
         if !libs_dir.exists() {
             return Ok(SiblingDiscoveryReport {
@@ -1188,7 +1200,10 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             if entry.is_symlink {
                 continue;
             }
-            let Some(rest) = entry.relative_path.strip_prefix("v2/libraries/") else {
+            let Some(rest) = entry
+                .relative_path
+                .strip_prefix("Documents/v2/libraries/")
+            else {
                 continue;
             };
             let first_seg = rest.split('/').next().unwrap_or("");
@@ -1324,7 +1339,7 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             return Err(IcloudError::PathAliasingRejected);
         }
         let rel = key.as_str();
-        let path = self.container_root.join(&rel);
+        let path = self.documents_root().join(&rel);
         self.verify_no_symlinks_from_root(&path)?;
         Ok(path)
     }
@@ -1379,6 +1394,7 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         let canon = fs::canonicalize(&cursor).map_err(|e| sanitize_io_error(&e))?;
         let expected_lib_root = self
             .canonical_container_root
+            .join(ICLOUD_DOCUMENTS_SUBDIR)
             .join("v2")
             .join("libraries")
             .join(self.library_id.as_str());
@@ -2085,7 +2101,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         })?;
 
         let trimmed = prefix.trim_end_matches('/');
-        let dir_path = self.container_root.join(trimmed);
+        let dir_path = self.documents_root().join(trimmed);
         self.verify_no_symlinks_from_root(&dir_path).map_err(|e| {
             ProviderError::InvalidPrefix {
                 prefix: format!("rejected({}): {prefix}", e.category_code()),
@@ -2117,7 +2133,10 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             if entry.is_directory || entry.is_symlink {
                 continue;
             }
-            let logical_rel = normalize_placeholder_relative_path(&entry.relative_path);
+            let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
+                continue;
+            };
+            let logical_rel = normalize_placeholder_relative_path(doc_rel);
             if !logical_rel.starts_with(prefix) {
                 continue;
             }
@@ -2136,7 +2155,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 continue;
             }
 
-            let abs_path = self.container_root.join(&logical_rel);
+            let abs_path = self.documents_root().join(&logical_rel);
             let Ok(state) = self.backend.item_state(&abs_path) else {
                 continue;
             };
@@ -2179,11 +2198,14 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         }
         self.check_operational()
             .map_err(|e| map_icloud_to_provider_err(key, e))?;
-        // Never allow deleting shared blobs through pruning!
-        if matches!(key, ObjectKey::Blob { .. }) {
+        // Local-writer pruning may delete ONLY writer-owned manifests and
+        // metadata chunks — never shared blobs, M5a migration baselines
+        // (`v2/libraries/<lib>/migrations/...`), or any other shared object!
+        if !matches!(key, ObjectKey::Manifest { .. } | ObjectKey::Chunk { .. }) {
             return Err(ProviderError::LocalSource {
                 key: Box::new(key.clone()),
-                detail: "shared blobs cannot be deleted via local-writer pruning".to_string(),
+                detail: "only writer-owned manifests and chunks may be deleted via local-writer pruning"
+                    .to_string(),
             });
         }
 
@@ -2230,7 +2252,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         if self.check_operational().is_err() {
             return Ok(false);
         }
-        let dir_path = self.container_root.join(writer_prefix.trim_end_matches('/'));
+        let dir_path = self.documents_root().join(writer_prefix.trim_end_matches('/'));
         if self.verify_no_symlinks_from_root(&dir_path).is_err() {
             return Ok(false);
         }
@@ -2259,7 +2281,10 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 // means manifest coverage cannot be proved complete.
                 return Ok(false);
             }
-            let logical_rel = normalize_placeholder_relative_path(&entry.relative_path);
+            let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
+                return Ok(false);
+            };
+            let logical_rel = normalize_placeholder_relative_path(doc_rel);
             let Ok(key) = ObjectKey::parse(&logical_rel) else {
                 // Unrecognized or conflict-copy filename under writer prefix -> unsafe!
                 return Ok(false);
@@ -2267,7 +2292,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             if !matches!(key, ObjectKey::Manifest { .. }) {
                 continue;
             }
-            let abs_path = self.container_root.join(&logical_rel);
+            let abs_path = self.documents_root().join(&logical_rel);
             let Ok(state) = self.backend.item_state(&abs_path) else {
                 return Ok(false);
             };
@@ -2321,6 +2346,17 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
+
+/// Map a portable `ObjectKey` (`v2/libraries/<library-id>/...`) to its
+/// container-relative path (`Documents/v2/libraries/<library-id>/...`).
+pub(crate) fn container_relative_key(key: &ObjectKey) -> String {
+    format!("{ICLOUD_DOCUMENTS_SUBDIR}/{}", key.as_str())
+}
+
+/// Strip the leading `Documents/` prefix from a container-relative path.
+pub(crate) fn strip_documents_prefix(container_rel: &str) -> Option<&str> {
+    container_rel.strip_prefix("Documents/")
+}
 
 /// Given `/path/to/foo.json`, return `/path/to/.foo.json.icloud`.
 pub(crate) fn icloud_placeholder_path(path: &Path) -> Option<PathBuf> {
