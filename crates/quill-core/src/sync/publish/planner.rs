@@ -1095,19 +1095,66 @@ pub fn reconstruct_library_view<P: SyncObjectProvider>(
     provider: &P,
     library_id: &LibraryId,
 ) -> ReconstructResult<(ReplicaState, BTreeMap<WriterId, LatestGenerationScan>)> {
+    reconstruct_library_view_with_mode(provider, library_id, None)
+}
+
+/// Reconstruct the merged full-library `ReplicaState` across all discovered
+/// writers in `library_id`, failing closed if ANY visible manifest across any
+/// writer (not just the newest complete generation) or any chunk of a selected
+/// generation mismatches `expected_protection_mode`.
+pub fn reconstruct_library_view_with_mode<P: SyncObjectProvider>(
+    provider: &P,
+    library_id: &LibraryId,
+    expected_protection_mode: Option<ProtectionMode>,
+) -> ReconstructResult<(ReplicaState, BTreeMap<WriterId, LatestGenerationScan>)> {
     let prefix = format!("v2/libraries/{}/writers/", library_id.as_str());
     let listed = provider.list_prefix(&prefix)?;
 
     let mut writers = BTreeSet::new();
+    let mut cached_manifests: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
     for item in listed {
         if let ObjectKey::Manifest {
-            library_id: key_lib,
+            library_id: ref key_lib,
             writer_id,
             ..
         } = item.key
         {
-            if key_lib == *library_id {
+            if key_lib == library_id {
                 writers.insert(writer_id);
+                if let Some(expected_mode) = expected_protection_mode {
+                    let bytes = match provider.get(&item.key) {
+                        Ok(b) => b,
+                        Err(ProviderError::NotFound { .. }) => continue,
+                        Err(err) => return Err(ReconstructError::Provider(err)),
+                    };
+                    let actual_meta = ObjectMeta::from_bytes(&bytes);
+                    if actual_meta.byte_length != item.meta.byte_length {
+                        return Err(ReconstructError::Format(FormatError::ByteLengthMismatch {
+                            object_key: item.key.as_str(),
+                            expected: item.meta.byte_length,
+                            actual: actual_meta.byte_length,
+                        }));
+                    }
+                    if actual_meta.digest != item.meta.digest {
+                        return Err(ReconstructError::Format(FormatError::DigestMismatch {
+                            object_key: item.key.as_str(),
+                            expected: item.meta.digest.as_prefixed_str(),
+                            actual: actual_meta.digest.as_prefixed_str(),
+                        }));
+                    }
+                    let decoded =
+                        decode_manifest(library_id, Some(writer_id), &item.key, &bytes)?;
+                    if decoded.protection_mode != expected_mode {
+                        return Err(ReconstructError::Format(
+                            FormatError::ProtectionModeMismatch {
+                                object_key: item.key.as_str(),
+                                expected: expected_mode,
+                                actual: decoded.protection_mode,
+                            },
+                        ));
+                    }
+                    cached_manifests.insert(item.key, bytes);
+                }
             }
         }
     }
@@ -1115,7 +1162,13 @@ pub fn reconstruct_library_view<P: SyncObjectProvider>(
     let mut merged = ReplicaState::new();
     let mut scans = BTreeMap::new();
     for writer_id in writers {
-        let scan = reconstruct_latest_complete_generation(provider, library_id, writer_id)?;
+        let (scan, _) = reconstruct_latest_complete_generation_with_bytes(
+            provider,
+            library_id,
+            writer_id,
+            &cached_manifests,
+            expected_protection_mode,
+        )?;
         if let Some(ref gen_state) = scan.selected {
             merged.merge_into(&gen_state.state)?;
         }

@@ -441,6 +441,11 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
                     reason: format!("unexpected blob key under writer prefix: {key}"),
                 });
             }
+            ObjectKey::MigrationBaseline { .. } => {
+                return Ok(PruneOutcome::SkippedUnsafe {
+                    reason: format!("unexpected migration baseline key under writer prefix: {key}"),
+                });
+            }
         }
     }
 

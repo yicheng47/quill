@@ -1,0 +1,7 @@
+*.bin binary
+*.epub binary
+*.pdf binary
+*.img binary
+*.icloud binary
+*.json -text
+*.jsonl -text

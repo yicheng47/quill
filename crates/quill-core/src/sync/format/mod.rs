@@ -28,6 +28,9 @@ use uuid::Uuid;
 use crate::sync::merge::{AuthoringPair, MergeError, WriterId};
 
 pub use json_strict::validate_strict_json_object;
+pub(crate) use json_strict::{
+    deserialize_strict, parse_strict_json_object, probe_strict_header,
+};
 pub use wire::{
     check_blob_payload_allowed, decode_annotations_chunk, decode_catalog_chunk,
     decode_chat_history_chunk, decode_manifest, decode_orphan_chat_messages_chunk,
@@ -631,6 +634,10 @@ pub enum ObjectKey {
         library_id: LibraryId,
         digest: Sha256Digest,
     },
+    MigrationBaseline {
+        library_id: LibraryId,
+        digest: Sha256Digest,
+    },
 }
 
 impl ObjectKey {
@@ -661,8 +668,16 @@ impl ObjectKey {
         Self::Blob { library_id, digest }
     }
 
+    pub fn migration_baseline(library_id: LibraryId, digest: Sha256Digest) -> Self {
+        Self::MigrationBaseline { library_id, digest }
+    }
+
     pub fn library_prefix(library_id: &LibraryId) -> String {
         format!("v2/libraries/{}/", library_id.as_str())
+    }
+
+    pub fn migrations_prefix(library_id: &LibraryId) -> String {
+        format!("v2/libraries/{}/migrations/", library_id.as_str())
     }
 
     pub fn writer_manifests_prefix(library_id: &LibraryId, writer_id: WriterId) -> String {
@@ -677,7 +692,8 @@ impl ObjectKey {
         match self {
             Self::Manifest { library_id, .. }
             | Self::Chunk { library_id, .. }
-            | Self::Blob { library_id, .. } => library_id,
+            | Self::Blob { library_id, .. }
+            | Self::MigrationBaseline { library_id, .. } => library_id,
         }
     }
 
@@ -707,6 +723,11 @@ impl ObjectKey {
             ),
             Self::Blob { library_id, digest } => format!(
                 "v2/libraries/{}/blobs/{}",
+                library_id.as_str(),
+                digest.path_segment()
+            ),
+            Self::MigrationBaseline { library_id, digest } => format!(
+                "v2/libraries/{}/migrations/{}.json",
                 library_id.as_str(),
                 digest.path_segment()
             ),
@@ -754,6 +775,22 @@ impl ObjectKey {
                 }
                 let digest = Sha256Digest::parse_path_segment(segments[4])?;
                 Ok(Self::Blob { library_id, digest })
+            }
+            "migrations" => {
+                if segments.len() != 5 {
+                    return Err(FormatError::InvalidObjectKey {
+                        raw: raw.to_string(),
+                        reason: "expected v2/libraries/<library-id>/migrations/sha256-<hex>.json",
+                    });
+                }
+                let Some(digest_seg) = segments[4].strip_suffix(".json") else {
+                    return Err(FormatError::InvalidObjectKey {
+                        raw: raw.to_string(),
+                        reason: "migration baseline key must end with .json",
+                    });
+                };
+                let digest = Sha256Digest::parse_path_segment(digest_seg)?;
+                Ok(Self::MigrationBaseline { library_id, digest })
             }
             "writers" => {
                 if segments.len() < 7 {
@@ -833,7 +870,7 @@ impl ObjectKey {
             }
             _ => Err(FormatError::InvalidObjectKey {
                 raw: raw.to_string(),
-                reason: "expected blobs or writers under v2/libraries/<library-id>/",
+                reason: "expected blobs, migrations, or writers under v2/libraries/<library-id>/",
             }),
         }
     }

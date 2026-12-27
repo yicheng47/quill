@@ -23,6 +23,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (15, include_str!("../migrations/015_sync_local_history.sql")),
     (16, include_str!("../migrations/016_sync_publication.sql")),
     (17, include_str!("../migrations/017_sync_reconcile.sql")),
+    (18, include_str!("../migrations/018_sync_recovery.sql")),
 ];
 
 /// SQLite handle for the local library database.
@@ -568,7 +569,7 @@ mod tests {
         let conn = db.conn.lock().unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
     }
 
     #[test]
@@ -615,6 +616,8 @@ mod tests {
         assert!(tables.contains(&"sync_writer_receive_state".to_string()));
         assert!(tables.contains(&"sync_download_queue".to_string()));
         assert!(tables.contains(&"sync_reconcile_state".to_string()));
+        assert!(tables.contains(&"sync_recovery_runs".to_string()));
+        assert!(tables.contains(&"sync_migration_baselines".to_string()));
     }
 
     #[test]
@@ -625,7 +628,7 @@ mod tests {
         Db::run_migrations_on(&conn).unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
     }
 
     #[test]

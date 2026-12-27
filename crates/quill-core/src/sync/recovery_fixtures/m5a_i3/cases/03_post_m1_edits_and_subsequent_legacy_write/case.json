@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "case_id": "03_post_m1_edits_and_subsequent_legacy_write",
+  "description": "Cross-device post-M1 row-level updated_at bump refuses silent overwrite of another device's title or 80% progress by surfacing explicit field decisions, plus detection of subsequent legacy writes",
+  "scenario": "legacy_local_copy_back",
+  "library_id": null,
+  "protection_mode": "unencrypted_test_draft",
+  "legacy_subdir": "legacy",
+  "subsequent_legacy_subdir": "subsequent_legacy",
+  "input_files": [
+    {
+      "rel_path": "legacy/books/book-dune.epub",
+      "byte_length": 1780,
+      "digest": "sha256:7ee6032b9e5edaa20763d27ed2b55bbbc53ca72d1601b1c3dfc6bb336537bd67"
+    },
+    {
+      "rel_path": "legacy/covers/book-dune.img",
+      "byte_length": 98,
+      "digest": "sha256:8db4ab19e1ee9aad32746fb34606da57df67fdce09b3935e006ec57dca2bd1fd"
+    },
+    {
+      "rel_path": "legacy/logs/dev-mac-a.snapshot.json",
+      "byte_length": 858,
+      "digest": "sha256:d0698150a8da3cb218346b5f4d4da2edbde8088424b9f718e372c6391328d026"
+    },
+    {
+      "rel_path": "legacy/logs/dev-mac-b.jsonl",
+      "byte_length": 458,
+      "digest": "sha256:9e18804680ec81f7e08431fe617dc4f54094a8e7c24855cd367f68b2a1af5a05"
+    },
+    {
+      "rel_path": "subsequent_legacy/books/book-dune.epub",
+      "byte_length": 1780,
+      "digest": "sha256:7ee6032b9e5edaa20763d27ed2b55bbbc53ca72d1601b1c3dfc6bb336537bd67"
+    },
+    {
+      "rel_path": "subsequent_legacy/covers/book-dune.img",
+      "byte_length": 98,
+      "digest": "sha256:8db4ab19e1ee9aad32746fb34606da57df67fdce09b3935e006ec57dca2bd1fd"
+    },
+    {
+      "rel_path": "subsequent_legacy/logs/dev-mac-a.snapshot.json",
+      "byte_length": 858,
+      "digest": "sha256:d0698150a8da3cb218346b5f4d4da2edbde8088424b9f718e372c6391328d026"
+    },
+    {
+      "rel_path": "subsequent_legacy/logs/dev-mac-b.jsonl",
+      "byte_length": 458,
+      "digest": "sha256:9e18804680ec81f7e08431fe617dc4f54094a8e7c24855cd367f68b2a1af5a05"
+    },
+    {
+      "rel_path": "subsequent_legacy/logs/dev-legacy-old.jsonl",
+      "byte_length": 175,
+      "digest": "sha256:a3af3be479eafc02375cf30769d3da76c417a7b6a7175761d15d7fd6cb8897fc"
+    }
+  ],
+  "expected_baseline": {
+    "file": "expected/baseline.json",
+    "object_key": "v2/libraries/local-copy-back/migrations/sha256-7a8fdc6f8b334c2dace347b3bb676cfc61a1331557c129ed2dab4747bf9a6121.json",
+    "byte_length": 3931,
+    "digest": "sha256:7a8fdc6f8b334c2dace347b3bb676cfc61a1331557c129ed2dab4747bf9a6121",
+    "baseline_writer_id": "811ebb37-f30b-45b7-b8d1-1ac6ae74719f",
+    "baseline_state_digest": "sha256:496a1db99fb5368be32f7b94e3d8cea6948f69e65945871b456096e428f908c6",
+    "source_coverage_digest": "sha256:3148567da86365e7b316325aaf99e63d6b3f865a66077828c3cf21b55e9a645b"
+  },
+  "devices": [
+    {
+      "device_label": "post_m1_title_bump",
+      "device_uuid": "dev-mac-b",
+      "icloud_enabled": true,
+      "books": [
+        {
+          "id": "book-dune",
+          "title": "Dune (Post-M1 Title)",
+          "author": "Frank Herbert",
+          "description": "Arrakis",
+          "genre": "Sci-Fi",
+          "file_path": "books/book-dune.epub",
+          "format": "epub",
+          "status": "reading",
+          "progress": 40,
+          "current_cfi": "epubcfi(/6/8!)",
+          "created_at": 1000,
+          "updated_at": 9000,
+          "updated_by_device": "dev-mac-b",
+          "cover_path": "covers/book-dune.img",
+          "local_file_fixture": null,
+          "local_cover_fixture": null
+        }
+      ],
+      "highlights": [],
+      "pending_events": [],
+      "decisions": {}
+    }
+  ],
+  "expected_previews": {
+    "post_m1_title_bump": {
+      "can_commit": true,
+      "will_publish_new_baseline": false,
+      "books_added_from_source": 0,
+      "stale_local_rows_covered_by_baseline": 0,
+      "suppressed_deleted_book_ids": [],
+      "proven_local_edit_entity_ids": [],
+      "conflicts_requiring_decision": 2,
+      "required_conflict_ids": [
+        "book:book-dune:reading_state",
+        "book:book-dune:title"
+      ],
+      "expected_unresolved_kinds": [],
+      "expected_diagnostic_kinds": [],
+      "expected_blocker_kinds": []
+    }
+  },
+  "expected_converged_projection": null,
+  "expected_subsequent_legacy_write_count": 1,
+  "expected_repeat_join_zero_puts": false,
+  "forbidden_portable_substrings": [
+    "dev-mac-a",
+    "dev-mac-b",
+    "dev-legacy-old"
+  ]
+}

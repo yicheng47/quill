@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::sync::format::{LibraryId, ObjectKey, Sha256Digest};
+use crate::sync::format::{LibraryId, ObjectKey, ProtectionMode, Sha256Digest};
 
-use super::planner::stream_verify_and_optionally_copy_blob;
+use super::planner::{stream_verify_and_optionally_copy_blob, PublicationRuntimeMode};
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -227,6 +228,23 @@ pub trait SyncObjectProvider {
     fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
         Ok(Vec::new())
     }
+
+    /// Validate that this provider implementation allows `protection_mode` under
+    /// `runtime_mode`. Production cloud adapters such as `IcloudProvider` reject
+    /// `UnencryptedTestDraft` and `OfflineSimulator` fail-closed before any
+    /// destination binding or binary upload.
+    fn validate_runtime_and_protection_mode(
+        &self,
+        _protection_mode: ProtectionMode,
+        _runtime_mode: PublicationRuntimeMode,
+    ) -> ProviderResult<()> {
+        Ok(())
+    }
+
+    /// Attach (or clear with `None`) an external cooperative cancellation flag
+    /// checked alongside the provider's own cancellation flag before and inside
+    /// coordinated object operations.
+    fn set_external_cancellation_flag(&self, _flag: Option<Arc<AtomicBool>>) {}
 }
 
 /// Request and byte counters captured by `SimulatedProvider` for repeatable

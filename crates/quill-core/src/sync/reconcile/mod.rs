@@ -46,11 +46,13 @@ pub use project::AffectedIds;
 pub use prune::{prune_local_writer_history, PruneOutcome, RETAINED_CONFIRMED_GENERATIONS};
 pub use receive::ReceiveOutcome;
 
-use downloads::{
+pub(crate) use downloads::{
     process_download_queue, remove_owned_staged_downloads, sync_download_queue_in_tx,
 };
-use project::{
-    apply_projection_in_tx, inspect_local_assets, unlink_deleted_book_files_after_commit,
+pub(crate) use project::{
+    allocate_distinct_book_rel_path, apply_projection_in_tx, canonical_rel_path_key,
+    inspect_local_assets, is_safe_book_rel_path,
+    unlink_deleted_book_files_after_commit,
 };
 use receive::{load_writer_receive_states_on, receive_remote_updates};
 

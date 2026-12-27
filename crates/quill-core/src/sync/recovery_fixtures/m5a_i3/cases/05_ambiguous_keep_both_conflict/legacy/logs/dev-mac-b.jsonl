@@ -1,0 +1,2 @@
+{"id":"01HYZX000000000000000000B1","ts":1500,"device":"dev-mac-b","v":1,"type":"book.import","payload":{"id":"book-deleted","title":"Temporary Draft","author":"Someone","description":null,"cover_path":null,"file_path":"books/book-deleted.epub","format":"epub","genre":null,"pages":null}}
+{"id":"01HYZX000000000000000000B2","ts":2000,"device":"dev-mac-b","v":1,"type":"book.progress.set","payload":{"book":"book-dune","progress":20,"cfi":"epubcfi(/6/4!/2)"}}
