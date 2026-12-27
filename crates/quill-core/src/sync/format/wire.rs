@@ -181,21 +181,6 @@ pub struct ReconstructedGeneration {
     pub state: ReplicaState,
 }
 
-/// Nullable wire field whose key MUST be explicitly present in the JSON object
-/// (either a value or explicit `null`). Unlike bare `Option<T>`, Serde does not
-/// silently accept a missing field as `None`.
-#[derive(Debug, Clone)]
-struct RequiredOption<T>(Option<T>);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for RequiredOption<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Option::<T>::deserialize(deserializer).map(RequiredOption)
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Raw ordered-entry map deserialization (validates keys before map insertion)
 // -----------------------------------------------------------------------------
@@ -257,11 +242,11 @@ struct WireManifestChunks {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWireManifestChunks {
-    annotations: RequiredOption<WireObjectRef>,
-    catalog: RequiredOption<WireObjectRef>,
+    annotations: Option<WireObjectRef>,
+    catalog: Option<WireObjectRef>,
     chat_histories: RawEntryList<WireObjectRef>,
-    orphan_chat_messages: RequiredOption<WireObjectRef>,
-    reading_state: RequiredOption<WireObjectRef>,
+    orphan_chat_messages: Option<WireObjectRef>,
+    reading_state: Option<WireObjectRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -485,12 +470,12 @@ struct WireBookRecordOut {
 #[serde(deny_unknown_fields)]
 struct WireBookRecordIn {
     author: WireFieldRegisterIn<String>,
-    cover_ref: RequiredOption<WireContentRefIn>,
+    cover_ref: Option<WireContentRefIn>,
     created_at: i64,
-    description: WireFieldRegisterIn<RequiredOption<String>>,
+    description: WireFieldRegisterIn<Option<String>>,
     file_ref: WireContentRefIn,
     format: BookFormat,
-    genre: WireFieldRegisterIn<RequiredOption<String>>,
+    genre: WireFieldRegisterIn<Option<String>>,
     id: String,
     lifecycle: WireFieldRegisterIn<WireLifecycleIn>,
     title: WireFieldRegisterIn<String>,
@@ -540,7 +525,7 @@ struct WireReadingPositionOut {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireReadingPositionIn {
-    locator: RequiredOption<String>,
+    locator: Option<String>,
     progress: i64,
     status: ReadingStatus,
 }
@@ -576,11 +561,11 @@ struct WireHighlightRecordIn {
     book_id: String,
     cfi_range: String,
     color: WireFieldRegisterIn<String>,
-    created_at: RequiredOption<i64>,
+    created_at: Option<i64>,
     id: String,
     lifecycle: WireFieldRegisterIn<WireLifecycleIn>,
-    note: WireFieldRegisterIn<RequiredOption<String>>,
-    text_content: RequiredOption<String>,
+    note: WireFieldRegisterIn<Option<String>>,
+    text_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -600,7 +585,7 @@ struct WireBookmarkRecordIn {
     cfi: String,
     created_at: i64,
     id: String,
-    label: WireFieldRegisterIn<RequiredOption<String>>,
+    label: WireFieldRegisterIn<Option<String>>,
     lifecycle: WireFieldRegisterIn<WireLifecycleIn>,
 }
 
@@ -614,7 +599,7 @@ struct WireVocabScheduleOut {
 #[serde(deny_unknown_fields)]
 struct WireVocabScheduleIn {
     mastery: VocabMastery,
-    next_review_at: RequiredOption<i64>,
+    next_review_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -649,9 +634,9 @@ struct WireVocabWordRecordOut {
 #[serde(deny_unknown_fields)]
 struct WireVocabWordRecordIn {
     book_id: String,
-    cfi: RequiredOption<String>,
-    context_explanation: RequiredOption<String>,
-    context_sentence: RequiredOption<String>,
+    cfi: Option<String>,
+    context_explanation: Option<String>,
+    context_sentence: Option<String>,
     created_at: i64,
     definition: String,
     id: String,
@@ -680,8 +665,8 @@ struct WireChatRecordIn {
     created_at: i64,
     id: String,
     lifecycle: WireFieldRegisterIn<WireLifecycleIn>,
-    metadata: RequiredOption<String>,
-    model: RequiredOption<String>,
+    metadata: Option<String>,
+    model: Option<String>,
     pinned: WireFieldRegisterIn<bool>,
     title: WireFieldRegisterIn<String>,
 }
@@ -704,11 +689,11 @@ struct WireChatMessageRecordOut {
 struct WireChatMessageRecordIn {
     chat_id: String,
     content: String,
-    context: RequiredOption<String>,
+    context: Option<String>,
     created_at: i64,
     id: String,
     lifecycle: WireFieldRegisterIn<WireLifecycleIn>,
-    metadata: RequiredOption<String>,
+    metadata: Option<String>,
     order: i64,
     role: String,
 }
@@ -1931,25 +1916,21 @@ pub fn decode_manifest(
     let catalog = raw
         .chunks
         .catalog
-        .0
         .map(|r| decode_chunk_ref(&library_id, writer_id, ChunkKind::Catalog, r))
         .transpose()?;
     let reading_state = raw
         .chunks
         .reading_state
-        .0
         .map(|r| decode_chunk_ref(&library_id, writer_id, ChunkKind::ReadingState, r))
         .transpose()?;
     let annotations = raw
         .chunks
         .annotations
-        .0
         .map(|r| decode_chunk_ref(&library_id, writer_id, ChunkKind::Annotations, r))
         .transpose()?;
     let orphan_chat_messages = raw
         .chunks
         .orphan_chat_messages
-        .0
         .map(|r| decode_chunk_ref(&library_id, writer_id, ChunkKind::OrphanChatMessages, r))
         .transpose()?;
 
@@ -2047,15 +2028,13 @@ pub fn decode_catalog_chunk(
             id: raw_book.id,
             format: raw_book.format,
             file_ref: decode_content_ref(raw_book.file_ref)?,
-            cover_ref: raw_book.cover_ref.0.map(decode_content_ref).transpose()?,
+            cover_ref: raw_book.cover_ref.map(decode_content_ref).transpose()?,
             created_at: raw_book.created_at,
             lifecycle: decode_lifecycle("book", &book_key, BOOK_COVERED_FIELDS, raw_book.lifecycle)?,
             title: decode_register(&book_key, "book.title", raw_book.title, Ok)?,
             author: decode_register(&book_key, "book.author", raw_book.author, Ok)?,
-            description: decode_register(&book_key, "book.description", raw_book.description, |v| {
-                Ok(v.0)
-            })?,
-            genre: decode_register(&book_key, "book.genre", raw_book.genre, |v| Ok(v.0))?,
+            description: decode_register(&book_key, "book.description", raw_book.description, Ok)?,
+            genre: decode_register(&book_key, "book.genre", raw_book.genre, Ok)?,
         };
         record.validate()?;
         if books.insert(book_key.clone(), record).is_some() {
@@ -2235,7 +2214,7 @@ pub fn decode_reading_state_chunk(
                         detail: format!("{} outside 0..=100", pos.progress),
                     }
                 })?;
-                Ok(ReadingPosition::new(pos.status, progress, pos.locator.0)?)
+                Ok(ReadingPosition::new(pos.status, progress, pos.locator)?)
             },
         )?;
         let record = ReadingStateRecord::new(raw_rs.book_id, position)?;
@@ -2309,8 +2288,8 @@ pub fn decode_annotations_chunk(
             id: raw_hl.id,
             book_id: raw_hl.book_id,
             cfi_range: raw_hl.cfi_range,
-            text_content: raw_hl.text_content.0,
-            created_at: raw_hl.created_at.0,
+            text_content: raw_hl.text_content,
+            created_at: raw_hl.created_at,
             lifecycle: decode_lifecycle(
                 "highlight",
                 &hl_key,
@@ -2318,7 +2297,7 @@ pub fn decode_annotations_chunk(
                 raw_hl.lifecycle,
             )?,
             color: decode_register(&hl_key, "highlight.color", raw_hl.color, Ok)?,
-            note: decode_register(&hl_key, "highlight.note", raw_hl.note, |v| Ok(v.0))?,
+            note: decode_register(&hl_key, "highlight.note", raw_hl.note, Ok)?,
         };
         record.validate()?;
         if highlights.insert(hl_key.clone(), record).is_some() {
@@ -2353,7 +2332,7 @@ pub fn decode_annotations_chunk(
                 BOOKMARK_COVERED_FIELDS,
                 raw_bm.lifecycle,
             )?,
-            label: decode_register(&bm_key, "bookmark.label", raw_bm.label, |v| Ok(v.0))?,
+            label: decode_register(&bm_key, "bookmark.label", raw_bm.label, Ok)?,
         };
         record.validate()?;
         if bookmarks.insert(bm_key.clone(), record).is_some() {
@@ -2401,9 +2380,9 @@ pub fn decode_annotations_chunk(
             book_id: raw_vw.book_id,
             word: raw_vw.word,
             definition: raw_vw.definition,
-            context_sentence: raw_vw.context_sentence.0,
-            context_explanation: raw_vw.context_explanation.0,
-            cfi: raw_vw.cfi.0,
+            context_sentence: raw_vw.context_sentence,
+            context_explanation: raw_vw.context_explanation,
+            cfi: raw_vw.cfi,
             created_at: raw_vw.created_at,
             lifecycle: decode_lifecycle(
                 "vocab_word",
@@ -2418,7 +2397,7 @@ pub fn decode_annotations_chunk(
                 |s| {
                     Ok(VocabSchedule {
                         mastery: s.mastery,
-                        next_review_at: s.next_review_at.0,
+                        next_review_at: s.next_review_at,
                     })
                 },
             )?,
@@ -2470,8 +2449,8 @@ fn decode_chat_message_record(
         chat_id: raw_msg.chat_id,
         role: raw_msg.role,
         content: raw_msg.content,
-        context: raw_msg.context.0,
-        metadata: raw_msg.metadata.0,
+        context: raw_msg.context,
+        metadata: raw_msg.metadata,
         order,
         created_at: raw_msg.created_at,
         lifecycle: decode_lifecycle(
@@ -2553,8 +2532,8 @@ pub fn decode_chat_history_chunk(
         let record = ChatRecord {
             id: raw_chat.id,
             book_id: raw_chat.book_id,
-            model: raw_chat.model.0,
-            metadata: raw_chat.metadata.0,
+            model: raw_chat.model,
+            metadata: raw_chat.metadata,
             created_at: raw_chat.created_at,
             lifecycle: decode_lifecycle("chat", &chat_key, CHAT_COVERED_FIELDS, raw_chat.lifecycle)?,
             title: decode_register(&chat_key, "chat.title", raw_chat.title, Ok)?,

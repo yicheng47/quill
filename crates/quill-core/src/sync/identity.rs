@@ -403,12 +403,38 @@ pub fn ensure_or_rotate_identity(db: &Db) -> AppResult<LocalSyncState> {
 /// local reset, restore handling, and testing), reissuing all unpublished
 /// revisions under the fresh writer while preserving their causal bases.
 pub fn rotate_writer_identity(db: &Db) -> AppResult<LocalSyncState> {
+    let (state, ()) = rotate_writer_identity_with(db, None, |_tx, _state, _old_writer, _now| Ok(()))?;
+    Ok(state)
+}
+
+/// Atomically rotate the replica's writer UUID and backup-excluded installation
+/// token while running `after_rotate` inside the SAME `BEGIN IMMEDIATE`
+/// transaction (for example abandoning a conflicted staged generation and
+/// merging a verified remote fork branch before committing).
+///
+/// When `expected_old_writer` is `Some(w)`, fails closed if another concurrent
+/// process already rotated the writer away from `w`.
+pub(crate) fn rotate_writer_identity_with<T, F>(
+    db: &Db,
+    expected_old_writer: Option<WriterId>,
+    after_rotate: F,
+) -> AppResult<(LocalSyncState, T)>
+where
+    F: FnOnce(&Transaction<'_>, &LocalSyncState, Option<WriterId>, i64) -> AppResult<T>,
+{
     let existing = {
         let conn = db.reader();
         ensure_sync_schema_ready_on(&conn)?;
         load_local_state_opt_on(&conn)?
     };
     let old_writer = existing.as_ref().map(|s| s.writer_id);
+    if let Some(expected) = expected_old_writer {
+        if old_writer != Some(expected) {
+            return Err(AppError::Other(format!(
+                "concurrent writer rotation detected: expected {expected}, found {old_writer:?}"
+            )));
+        }
+    }
     let mut new_writer = WriterId::from_uuid(Uuid::new_v4());
     while Some(new_writer) == old_writer {
         new_writer = WriterId::from_uuid(Uuid::new_v4());
@@ -420,17 +446,27 @@ pub fn rotate_writer_identity(db: &Db) -> AppResult<LocalSyncState> {
     let tx_res = db.with_tx(|tx| {
         ensure_sync_schema_ready_on(tx)?;
         let current = load_local_state_opt_on(tx)?;
+        let current_writer = current.as_ref().map(|s| s.writer_id);
+        if let Some(expected) = expected_old_writer {
+            if current_writer != Some(expected) {
+                return Err(AppError::Other(format!(
+                    "concurrent writer rotation detected: expected {expected}, found {current_writer:?}"
+                )));
+            }
+        }
         let mut chosen_writer = new_writer;
-        while current.as_ref().is_some_and(|s| s.writer_id == chosen_writer) {
+        while current_writer == Some(chosen_writer) {
             chosen_writer = WriterId::from_uuid(Uuid::new_v4());
         }
-        rotate_writer_in_tx(tx, current.as_ref(), chosen_writer, &new_token, now)
+        let rotated = rotate_writer_in_tx(tx, current.as_ref(), chosen_writer, &new_token, now)?;
+        let extra = after_rotate(tx, &rotated, current_writer, now)?;
+        Ok((rotated, extra))
     });
 
     match tx_res {
-        Ok(state) => {
+        Ok(res) => {
             commit_install_token_temp(&tmp_path, &db.data_dir)?;
-            Ok(state)
+            Ok(res)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
@@ -652,6 +688,64 @@ fn rewrite_lifecycle_coverage(
     state.normalize();
 }
 
+fn has_staged_revisions_table(tx: &Transaction<'_>) -> AppResult<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_staged_revisions')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Preserve exact staged-to-rotated revision provenance when a writer rotates
+/// while a previously staged generation is still pending remote observation.
+#[allow(clippy::too_many_arguments)]
+fn record_staged_revision_reissue(
+    tx: &Transaction<'_>,
+    has_staged_table: bool,
+    domain: SyncDomain,
+    entity_id: &str,
+    secondary_id: &str,
+    field: &str,
+    old_writer: WriterId,
+    old_counter: u64,
+    old_rev_seq: u64,
+    new_writer: WriterId,
+    new_counter: u64,
+    new_rev_seq: u64,
+) -> AppResult<()> {
+    if !has_staged_table {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE sync_staged_revisions
+         SET had_newer_edit_at_rotation = CASE
+               WHEN had_newer_edit_at_rotation != 0
+                 OR COALESCE(reissued_counter, counter) != ?1
+                 OR COALESCE(reissued_revision_seq, revision_seq) != ?2
+               THEN 1
+               ELSE 0
+             END,
+             reissued_writer_id = ?3,
+             reissued_counter = ?4,
+             reissued_revision_seq = ?5
+         WHERE domain = ?6 AND entity_id = ?7 AND secondary_id = ?8 AND field = ?9
+           AND COALESCE(reissued_writer_id, writer_id) = ?10",
+        params![
+            old_counter as i64,
+            old_rev_seq as i64,
+            new_writer.to_string(),
+            new_counter as i64,
+            new_rev_seq as i64,
+            domain_as_str(domain),
+            entity_id,
+            secondary_id,
+            field,
+            old_writer.to_string(),
+        ],
+    )?;
+    Ok(())
+}
+
 fn rotate_writer_in_tx(
     tx: &Transaction<'_>,
     current: Option<&LocalSyncState>,
@@ -659,6 +753,7 @@ fn rotate_writer_in_tx(
     new_token: &str,
     now: i64,
 ) -> AppResult<LocalSyncState> {
+    let has_staged_table = has_staged_revisions_table(tx)?;
     let old_writer = current.map(|s| s.writer_id);
     let mut max_revision_seq = current.map_or(0, |s| s.revision_seq);
     let capture_state = match current {
@@ -1068,6 +1163,20 @@ fn rotate_writer_in_tx(
                     row.field,
                 ],
             )?;
+            record_staged_revision_reissue(
+                tx,
+                has_staged_table,
+                row.domain,
+                &row.entity_id,
+                &row.secondary_id,
+                &row.field,
+                row.writer_id,
+                row.counter,
+                row.revision_seq,
+                new_writer,
+                next_counter,
+                next_rev_seq,
+            )?;
 
             let (cov_domain, cov_field) = if row.domain == SyncDomain::ReadingStates {
                 (SyncDomain::Books, "reading_state".to_string())
@@ -1151,6 +1260,20 @@ fn rotate_writer_in_tx(
                     now,
                     row.entity_id,
                 ],
+            )?;
+            record_staged_revision_reissue(
+                tx,
+                has_staged_table,
+                SyncDomain::VocabWords,
+                &row.entity_id,
+                "",
+                "reviews",
+                row.writer_id,
+                row.counter,
+                row.revision_seq,
+                new_writer,
+                attached_counter,
+                next_rev_seq,
             )?;
 
             reissued_reviews.insert(
@@ -1414,6 +1537,20 @@ fn rotate_writer_in_tx(
                     row.secondary_id,
                     row.field,
                 ],
+            )?;
+            record_staged_revision_reissue(
+                tx,
+                has_staged_table,
+                row.domain,
+                &row.entity_id,
+                &row.secondary_id,
+                &row.field,
+                row.writer_id,
+                row.counter,
+                row.revision_seq,
+                new_writer,
+                next_counter,
+                next_rev_seq,
             )?;
         }
     }

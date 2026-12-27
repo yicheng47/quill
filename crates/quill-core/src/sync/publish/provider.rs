@@ -2,10 +2,40 @@
 //! simulator distinguishing local staging from remote confirmation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::sync::format::{ObjectKey, Sha256Digest};
+
+use super::planner::stream_verify_and_optionally_copy_blob;
+
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+struct SimulatorBackingDir(PathBuf);
+
+impl SimulatorBackingDir {
+    fn create() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("quill-sim-provider-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SimulatorBackingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// Verified size and SHA-256 metadata of one stored or staged object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +107,8 @@ pub enum ProviderError {
     Transient { key: Box<ObjectKey>, reason: String },
     #[error("invalid list prefix: {prefix:?}")]
     InvalidPrefix { prefix: String },
+    #[error("local source error for {key}: {detail}")]
+    LocalSource { key: Box<ObjectKey>, detail: String },
 }
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
@@ -88,6 +120,35 @@ pub trait SyncObjectProvider {
     ///
     /// Must reject divergent bytes at any occupied (staged or confirmed) key.
     fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome>;
+
+    /// Create or idempotently retry an immutable file-backed object at `key`,
+    /// verifying its exact length, SHA-256 digest, and non-database header
+    /// before staging. Real cloud providers and `SimulatedProvider` stream
+    /// directly from `path` using bounded 64 KiB buffers without retaining the
+    /// entire library in RAM.
+    fn put_immutable_file(
+        &mut self,
+        key: &ObjectKey,
+        path: &Path,
+        expected: &ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        let _ = stream_verify_and_optionally_copy_blob(
+            key,
+            path,
+            None,
+            &expected.digest,
+            expected.byte_length,
+        )
+        .map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: e.to_string(),
+        })?;
+        let bytes = fs::read(path).map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to read {}: {e}", path.display()),
+        })?;
+        self.put_immutable(key, &bytes)
+    }
 
     /// Observe whether `key` is missing, locally staged, failed, or remotely confirmed.
     fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus>;
@@ -152,9 +213,108 @@ pub enum ProviderOp {
     },
 }
 
+/// Payload custody inside `SimulatedProvider`: small fixture objects stay in
+/// memory while file-backed uploads (`put_immutable_file`) stay on disk inside
+/// a temporary simulator directory with bounded 64 KiB streaming I/O.
+#[derive(Debug, Clone)]
+enum PayloadBacking {
+    InMemory(Vec<u8>),
+    FileBacked(PathBuf),
+}
+
+impl PayloadBacking {
+    fn read_all(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+        match self {
+            Self::InMemory(bytes) => Ok(bytes.clone()),
+            Self::FileBacked(path) => fs::read(path).map_err(|e| ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: format!("failed to read simulated backing file {}: {e}", path.display()),
+            }),
+        }
+    }
+
+    fn equals_with_meta(
+        &self,
+        self_meta: &ObjectMeta,
+        other: &Self,
+        other_meta: &ObjectMeta,
+    ) -> bool {
+        if self_meta != other_meta {
+            return false;
+        }
+        match (self, other) {
+            (Self::InMemory(a), Self::InMemory(b)) => a == b,
+            (Self::FileBacked(a), Self::FileBacked(b)) => stream_files_equal(a, b),
+            (Self::FileBacked(p), Self::InMemory(bytes))
+            | (Self::InMemory(bytes), Self::FileBacked(p)) => stream_file_equals_slice(p, bytes),
+        }
+    }
+}
+
+fn stream_files_equal(a: &Path, b: &Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut buf_a = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut buf_b = vec![0u8; STREAM_BUFFER_BYTES];
+    loop {
+        let na = match fa.read(&mut buf_a) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if na == 0 {
+            return matches!(fb.read(&mut buf_b[..1]), Ok(0));
+        }
+        if read_exact_or_short(&mut fb, &mut buf_b[..na]) != Some(na) {
+            return false;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return false;
+        }
+    }
+}
+
+fn stream_file_equals_slice(path: &Path, expected: &[u8]) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut offset = 0usize;
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            return offset == expected.len();
+        }
+        let end = offset.saturating_add(n);
+        if end > expected.len() || buf[..n] != expected[offset..end] {
+            return false;
+        }
+        offset = end;
+    }
+}
+
+fn read_exact_or_short(f: &mut File, mut buf: &mut [u8]) -> Option<usize> {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match f.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                let rest = buf;
+                buf = &mut rest[n..];
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
 #[derive(Debug, Clone)]
 struct StoredObject {
-    bytes: Vec<u8>,
+    payload: PayloadBacking,
     meta: ObjectMeta,
 }
 
@@ -167,13 +327,15 @@ enum StagedState {
 #[derive(Debug, Clone)]
 struct StagedObject {
     transfer_id: u64,
-    bytes: Vec<u8>,
+    payload: PayloadBacking,
     meta: ObjectMeta,
     state: StagedState,
 }
 
-/// Deterministic in-memory provider simulator supporting:
+/// Deterministic provider simulator supporting:
 /// - immutable create with separate local staging vs remote confirmation,
+/// - bounded file-backed custody for `put_immutable_file` (never buffers large
+///   book files in RAM) alongside lightweight in-memory buffers for small fixtures,
 /// - idempotent retries of identical bytes,
 /// - strict rejection of divergent bytes at occupied keys (both immediate and
 ///   concurrent staged races),
@@ -188,6 +350,7 @@ pub struct SimulatedProvider {
     next_put_failures: BTreeMap<ObjectKey, VecDeque<String>>,
     next_transfer_id: u64,
     ops: Vec<ProviderOp>,
+    backing_dir: Option<Arc<SimulatorBackingDir>>,
 }
 
 impl SimulatedProvider {
@@ -246,6 +409,132 @@ impl SimulatedProvider {
         self.hidden_from_reads.remove(key)
     }
 
+    /// Return true when `key` is stored on disk via `PayloadBacking::FileBacked`
+    /// rather than held in RAM (for verifying bounded memory custody in tests).
+    pub fn is_file_backed(&self, key: &ObjectKey) -> bool {
+        self.confirmed
+            .get(key)
+            .is_some_and(|o| matches!(o.payload, PayloadBacking::FileBacked(_)))
+            || self
+                .staged
+                .get(key)
+                .is_some_and(|s| matches!(s.payload, PayloadBacking::FileBacked(_)))
+    }
+
+    fn ensure_backing_dir(&mut self, key: &ObjectKey) -> ProviderResult<PathBuf> {
+        if let Some(ref dir) = self.backing_dir {
+            return Ok(dir.path().to_path_buf());
+        }
+        let dir = SimulatorBackingDir::create().map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to create simulator backing dir: {e}"),
+        })?;
+        let path = dir.path().to_path_buf();
+        self.backing_dir = Some(Arc::new(dir));
+        Ok(path)
+    }
+
+    fn put_backing(
+        &mut self,
+        key: &ObjectKey,
+        payload: PayloadBacking,
+        attempted_meta: ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        if let Some(existing) = self.confirmed.get(key) {
+            if existing
+                .payload
+                .equals_with_meta(&existing.meta, &payload, &attempted_meta)
+            {
+                if self
+                    .staged
+                    .get(key)
+                    .is_some_and(|s| s.payload.equals_with_meta(&s.meta, &payload, &attempted_meta))
+                {
+                    self.staged.remove(key);
+                }
+                self.ops.push(ProviderOp::PutAlreadyConfirmed { key: key.clone() });
+                return Ok(PutOutcome::AlreadyConfirmed {
+                    meta: existing.meta.clone(),
+                });
+            }
+            self.ops.push(ProviderOp::PutConflict { key: key.clone() });
+            return Err(ProviderError::OccupiedKeyConflict {
+                key: Box::new(key.clone()),
+                existing: Box::new(existing.meta.clone()),
+                attempted: Box::new(attempted_meta),
+            });
+        }
+
+        if let Some(existing) = self.staged.get(key) {
+            if existing
+                .payload
+                .equals_with_meta(&existing.meta, &payload, &attempted_meta)
+            {
+                match existing.state {
+                    StagedState::Pending => {
+                        let transfer_id = existing.transfer_id;
+                        let meta = existing.meta.clone();
+                        self.ops.push(ProviderOp::PutAlreadyStaged {
+                            key: key.clone(),
+                            transfer_id,
+                        });
+                        return Ok(PutOutcome::AlreadyStaged { transfer_id, meta });
+                    }
+                    StagedState::Failed(_) => {
+                        let transfer_id = self.alloc_transfer_id();
+                        let byte_length = attempted_meta.byte_length;
+                        self.staged.insert(
+                            key.clone(),
+                            StagedObject {
+                                transfer_id,
+                                payload,
+                                meta: attempted_meta.clone(),
+                                state: StagedState::Pending,
+                            },
+                        );
+                        self.ops.push(ProviderOp::PutStaged {
+                            key: key.clone(),
+                            transfer_id,
+                            byte_length,
+                        });
+                        return Ok(PutOutcome::Staged {
+                            transfer_id,
+                            meta: attempted_meta,
+                        });
+                    }
+                }
+            }
+            let existing_meta = existing.meta.clone();
+            self.ops.push(ProviderOp::PutConflict { key: key.clone() });
+            return Err(ProviderError::OccupiedKeyConflict {
+                key: Box::new(key.clone()),
+                existing: Box::new(existing_meta),
+                attempted: Box::new(attempted_meta),
+            });
+        }
+
+        let transfer_id = self.alloc_transfer_id();
+        let byte_length = attempted_meta.byte_length;
+        self.staged.insert(
+            key.clone(),
+            StagedObject {
+                transfer_id,
+                payload,
+                meta: attempted_meta.clone(),
+                state: StagedState::Pending,
+            },
+        );
+        self.ops.push(ProviderOp::PutStaged {
+            key: key.clone(),
+            transfer_id,
+            byte_length,
+        });
+        Ok(PutOutcome::Staged {
+            transfer_id,
+            meta: attempted_meta,
+        })
+    }
+
     /// Simulate another device independently confirming an immutable object on
     /// the remote provider (bypassing this device's local staging).
     ///
@@ -256,9 +545,17 @@ impl SimulatedProvider {
         bytes: Vec<u8>,
     ) -> ProviderResult<ObjectMeta> {
         let meta = ObjectMeta::from_bytes(&bytes);
+        let incoming = PayloadBacking::InMemory(bytes);
         if let Some(existing) = self.confirmed.get(&key) {
-            if existing.bytes == bytes {
-                if self.staged.get(&key).is_some_and(|s| s.bytes == bytes) {
+            if existing
+                .payload
+                .equals_with_meta(&existing.meta, &incoming, &meta)
+            {
+                if self
+                    .staged
+                    .get(&key)
+                    .is_some_and(|s| s.payload.equals_with_meta(&s.meta, &incoming, &meta))
+                {
                     self.staged.remove(&key);
                 }
                 return Ok(existing.meta.clone());
@@ -273,14 +570,18 @@ impl SimulatedProvider {
         // bytes so peer confirmation does not leave a stale failure shadowing
         // the confirmed remote object; keep divergent staged entries intact so
         // competing-generation conflicts still trigger.
-        if self.staged.get(&key).is_some_and(|s| s.bytes == bytes) {
+        if self
+            .staged
+            .get(&key)
+            .is_some_and(|s| s.payload.equals_with_meta(&s.meta, &incoming, &meta))
+        {
             self.staged.remove(&key);
         }
         let byte_length = meta.byte_length;
         self.confirmed.insert(
             key.clone(),
             StoredObject {
-                bytes,
+                payload: incoming,
                 meta: meta.clone(),
             },
         );
@@ -303,7 +604,10 @@ impl SimulatedProvider {
                 });
             }
             if let Some(existing) = self.confirmed.get(key) {
-                if existing.bytes == staged.bytes {
+                if existing
+                    .payload
+                    .equals_with_meta(&existing.meta, &staged.payload, &staged.meta)
+                {
                     self.staged.remove(key);
                     self.ops.push(ProviderOp::Confirmed {
                         key: key.clone(),
@@ -330,7 +634,7 @@ impl SimulatedProvider {
             self.confirmed.insert(
                 key.clone(),
                 StoredObject {
-                    bytes: staged.bytes,
+                    payload: staged.payload,
                     meta: staged.meta,
                 },
             );
@@ -438,96 +742,70 @@ impl SyncObjectProvider for SimulatedProvider {
         }
 
         let attempted_meta = ObjectMeta::from_bytes(bytes);
+        self.put_backing(key, PayloadBacking::InMemory(bytes.to_vec()), attempted_meta)
+    }
 
-        if let Some(existing) = self.confirmed.get(key) {
-            if existing.bytes == bytes {
-                if self.staged.get(key).is_some_and(|s| s.bytes == bytes) {
-                    self.staged.remove(key);
+    fn put_immutable_file(
+        &mut self,
+        key: &ObjectKey,
+        path: &Path,
+        expected: &ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        if let Some(queue) = self.next_put_failures.get_mut(key) {
+            if let Some(reason) = queue.pop_front() {
+                if queue.is_empty() {
+                    self.next_put_failures.remove(key);
                 }
-                self.ops.push(ProviderOp::PutAlreadyConfirmed { key: key.clone() });
-                return Ok(PutOutcome::AlreadyConfirmed {
-                    meta: existing.meta.clone(),
+                self.ops.push(ProviderOp::PutTransientFailure {
+                    key: key.clone(),
+                    reason: reason.clone(),
+                });
+                return Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason,
                 });
             }
-            self.ops.push(ProviderOp::PutConflict { key: key.clone() });
-            return Err(ProviderError::OccupiedKeyConflict {
-                key: Box::new(key.clone()),
-                existing: Box::new(existing.meta.clone()),
-                attempted: Box::new(attempted_meta),
-            });
         }
 
-        if let Some(existing) = self.staged.get(key) {
-            if existing.bytes == bytes {
-                match existing.state {
-                    StagedState::Pending => {
-                        let transfer_id = existing.transfer_id;
-                        let meta = existing.meta.clone();
-                        self.ops.push(ProviderOp::PutAlreadyStaged {
-                            key: key.clone(),
-                            transfer_id,
-                        });
-                        return Ok(PutOutcome::AlreadyStaged { transfer_id, meta });
-                    }
-                    StagedState::Failed(_) => {
-                        let transfer_id = self.alloc_transfer_id();
-                        let byte_length = attempted_meta.byte_length;
-                        self.staged.insert(
-                            key.clone(),
-                            StagedObject {
-                                transfer_id,
-                                bytes: bytes.to_vec(),
-                                meta: attempted_meta.clone(),
-                                state: StagedState::Pending,
-                            },
-                        );
-                        self.ops.push(ProviderOp::PutStaged {
-                            key: key.clone(),
-                            transfer_id,
-                            byte_length,
-                        });
-                        return Ok(PutOutcome::Staged {
-                            transfer_id,
-                            meta: attempted_meta,
-                        });
-                    }
-                }
+        let dir = self.ensure_backing_dir(key)?;
+        let tmp_dest = dir.join(format!("obj-{}.tmp", Uuid::new_v4()));
+        let final_dest = dir.join(format!("obj-{}.bin", Uuid::new_v4()));
+        let actual_meta = stream_verify_and_optionally_copy_blob(
+            key,
+            path,
+            Some(&tmp_dest),
+            &expected.digest,
+            expected.byte_length,
+        )
+        .map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: e.to_string(),
+        })?;
+        fs::rename(&tmp_dest, &final_dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_dest);
+            ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: format!("failed to store simulated file backing: {e}"),
             }
-            let existing_meta = existing.meta.clone();
-            self.ops.push(ProviderOp::PutConflict { key: key.clone() });
-            return Err(ProviderError::OccupiedKeyConflict {
-                key: Box::new(key.clone()),
-                existing: Box::new(existing_meta),
-                attempted: Box::new(attempted_meta),
-            });
-        }
+        })?;
 
-        let transfer_id = self.alloc_transfer_id();
-        let byte_length = attempted_meta.byte_length;
-        self.staged.insert(
-            key.clone(),
-            StagedObject {
-                transfer_id,
-                bytes: bytes.to_vec(),
-                meta: attempted_meta.clone(),
-                state: StagedState::Pending,
-            },
-        );
-        self.ops.push(ProviderOp::PutStaged {
-            key: key.clone(),
-            transfer_id,
-            byte_length,
-        });
-        Ok(PutOutcome::Staged {
-            transfer_id,
-            meta: attempted_meta,
-        })
+        let outcome = self.put_backing(key, PayloadBacking::FileBacked(final_dest.clone()), actual_meta);
+        if matches!(
+            outcome,
+            Ok(PutOutcome::AlreadyConfirmed { .. } | PutOutcome::AlreadyStaged { .. }) | Err(_)
+        ) {
+            let _ = fs::remove_file(&final_dest);
+        }
+        outcome
     }
 
     fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
         if let Some(staged) = self.staged.get(key) {
             if let Some(confirmed) = self.confirmed.get(key) {
-                if confirmed.bytes == staged.bytes {
+                if confirmed
+                    .payload
+                    .equals_with_meta(&confirmed.meta, &staged.payload, &staged.meta)
+                {
                     return Ok(ConfirmationStatus::Confirmed {
                         meta: confirmed.meta.clone(),
                     });
@@ -565,12 +843,12 @@ impl SyncObjectProvider for SimulatedProvider {
                 key: Box::new(key.clone()),
             });
         }
-        self.confirmed
-            .get(key)
-            .map(|obj| obj.bytes.clone())
-            .ok_or_else(|| ProviderError::NotFound {
+        let Some(obj) = self.confirmed.get(key) else {
+            return Err(ProviderError::NotFound {
                 key: Box::new(key.clone()),
-            })
+            });
+        };
+        obj.payload.read_all(key)
     }
 
     fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {

@@ -2,13 +2,17 @@
 //! complete-generation reader reconstruction over `SyncObjectProvider`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::sync::format::{
     check_blob_payload_allowed, encode_writer_generation, reconstruct_writer_generation,
     validate_generation, validate_merged_state_wire_invariants, BlobRef, ChunkRef, FormatError,
-    LibraryId, LibraryManifest, ObjectKey, ReconstructedGeneration, Sha256Digest,
+    LibraryId, LibraryManifest, ObjectKey, ProtectionMode, ReconstructedGeneration, Sha256Digest,
 };
 use crate::sync::merge::{MergeError, ReplicaState, WriterId};
 
@@ -16,8 +20,37 @@ use super::provider::{
     ConfirmationStatus, ObjectMeta, ProviderError, PutOutcome, SyncObjectProvider,
 };
 
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Explicit runtime boundary separating offline simulator execution from
+/// production cloud transfer. Production transfer is not enabled yet and MUST
+/// reject `ProtectionMode::UnencryptedTestDraft` fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationRuntimeMode {
+    /// Offline simulator / test execution only.
+    OfflineSimulator,
+    /// Production runtime boundary (rejects `unencrypted_test_draft` fail-closed).
+    Production,
+}
+
+/// Fail closed if a caller attempts to use the test-only draft protection mode
+/// outside the offline simulator.
+pub fn validate_protection_mode_for_runtime(
+    mode: ProtectionMode,
+    runtime: PublicationRuntimeMode,
+) -> PublishResult<()> {
+    match (mode, runtime) {
+        (ProtectionMode::UnencryptedTestDraft, PublicationRuntimeMode::OfflineSimulator) => Ok(()),
+        (ProtectionMode::UnencryptedTestDraft, PublicationRuntimeMode::Production) => {
+            Err(PublishError::DraftProtectionModeRejectedOutsideSimulator)
+        }
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PublishError {
+    #[error("unencrypted_test_draft protection mode is test-only and rejected outside the offline simulator")]
+    DraftProtectionModeRejectedOutsideSimulator,
     #[error("format error while planning publication: {0}")]
     Format(#[from] FormatError),
     #[error("previous manifest belongs to library {actual:?}, expected {expected:?}")]
@@ -74,9 +107,28 @@ pub enum PublishError {
     },
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),
+    #[error("local blob I/O error for {digest}: {detail}")]
+    LocalBlobIo { digest: String, detail: String },
 }
 
 pub type PublishResult<T> = Result<T, PublishError>;
+
+/// Immutable payload source for one newly required blob in a publication plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobPayloadSource {
+    /// Synthetic in-memory bytes (used by offline fixture tests).
+    InMemory(Vec<u8>),
+    /// Immutable file on disk (stream-verified without bulk RAM buffering).
+    PinnedFile(PathBuf),
+}
+
+/// One newly required shared blob scheduled for upload in a `StreamingPublicationPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedBlob {
+    pub key: ObjectKey,
+    pub meta: ObjectMeta,
+    pub source: BlobPayloadSource,
+}
 
 /// One immutable object scheduled for upload in a `PublicationPlan`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,59 +138,166 @@ pub struct PlannedObject {
     pub bytes: Vec<u8>,
 }
 
-/// Complete deterministic publication plan for one immutable writer generation.
-///
-/// Separates objects to upload (new local blobs, changed/new writer chunks, and
-/// the new generation manifest) from unchanged chunks and already-confirmed
-/// shared blobs that are reused without re-uploading or reading local bytes.
+/// Streaming-friendly publication plan sharing the exact same planning logic as
+/// `PublicationPlan` while allowing file-backed blob custody without loading
+/// every library blob into memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicationPlan {
+pub struct StreamingPublicationPlan {
     pub manifest: LibraryManifest,
     pub manifest_object: PlannedObject,
-    pub blobs_to_upload: Vec<PlannedObject>,
+    pub blobs_to_upload: Vec<PlannedBlob>,
     pub chunks_to_upload: Vec<PlannedObject>,
     pub reused_blobs: Vec<BlobRef>,
     pub reused_chunks: Vec<ChunkRef>,
 }
 
-impl PublicationPlan {
-    pub fn total_upload_objects(&self) -> usize {
-        self.blobs_to_upload.len() + self.chunks_to_upload.len() + 1
-    }
+/// Stream a local blob file in bounded 64 KiB chunks, optionally writing an
+/// independent copy to `dest_path`, while verifying its non-database magic
+/// header, exact byte length, and exact SHA-256 digest in a single pass.
+pub(crate) fn stream_verify_and_optionally_copy_blob(
+    key: &ObjectKey,
+    src_path: &Path,
+    dest_path: Option<&Path>,
+    expected_digest: &Sha256Digest,
+    expected_length: u64,
+) -> PublishResult<ObjectMeta> {
+    let mut file = File::open(src_path).map_err(|e| PublishError::LocalBlobIo {
+        digest: expected_digest.as_prefixed_str(),
+        detail: format!("open {}: {e}", src_path.display()),
+    })?;
+    let mut output = match dest_path {
+        Some(dst) => Some(File::create(dst).map_err(|e| PublishError::LocalBlobIo {
+            digest: expected_digest.as_prefixed_str(),
+            detail: format!("create {}: {e}", dst.display()),
+        })?),
+        None => None,
+    };
 
-    pub fn total_upload_bytes(&self) -> u64 {
-        self.blobs_to_upload
-            .iter()
-            .chain(self.chunks_to_upload.iter())
-            .chain(std::iter::once(&self.manifest_object))
-            .map(|o| o.meta.byte_length)
-            .sum()
-    }
+    let run = (|| -> PublishResult<ObjectMeta> {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+        let mut header_buf = Vec::with_capacity(32);
+        let mut header_checked = false;
+        let mut total_bytes: u64 = 0;
 
-    pub fn total_reused_objects(&self) -> usize {
-        self.reused_blobs.len() + self.reused_chunks.len()
+        loop {
+            let n = file.read(&mut buf).map_err(|e| PublishError::LocalBlobIo {
+                digest: expected_digest.as_prefixed_str(),
+                detail: format!("read {}: {e}", src_path.display()),
+            })?;
+            if n == 0 {
+                break;
+            }
+            let slice = &buf[..n];
+            total_bytes = total_bytes
+                .checked_add(n as u64)
+                .ok_or_else(|| PublishError::LocalBlobIo {
+                    digest: expected_digest.as_prefixed_str(),
+                    detail: "byte length overflow".to_string(),
+                })?;
+            if total_bytes > expected_length {
+                return Err(PublishError::LocalBlobMismatch {
+                    digest: expected_digest.as_prefixed_str(),
+                    expected_length,
+                    actual_digest: "<exceeded-expected-length>".to_string(),
+                    actual_length: total_bytes,
+                });
+            }
+            if !header_checked {
+                let need = 32usize.saturating_sub(header_buf.len());
+                let take = need.min(slice.len());
+                header_buf.extend_from_slice(&slice[..take]);
+                if header_buf.len() >= 32 {
+                    check_blob_payload_allowed(key, &header_buf)?;
+                    header_checked = true;
+                }
+            }
+            if let Some(ref mut out) = output {
+                out.write_all(slice).map_err(|e| PublishError::LocalBlobIo {
+                    digest: expected_digest.as_prefixed_str(),
+                    detail: format!("write copy: {e}"),
+                })?;
+            }
+            hasher.update(slice);
+        }
+
+        if !header_checked {
+            check_blob_payload_allowed(key, &header_buf)?;
+        }
+        if let Some(ref mut out) = output {
+            out.flush().map_err(|e| PublishError::LocalBlobIo {
+                digest: expected_digest.as_prefixed_str(),
+                detail: format!("flush copy: {e}"),
+            })?;
+        }
+
+        let digest_hex = format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let actual_digest = Sha256Digest::parse_canonical(&digest_hex)?;
+        if total_bytes != expected_length || actual_digest != *expected_digest {
+            return Err(PublishError::LocalBlobMismatch {
+                digest: expected_digest.as_prefixed_str(),
+                expected_length,
+                actual_digest: actual_digest.as_prefixed_str(),
+                actual_length: total_bytes,
+            });
+        }
+
+        Ok(ObjectMeta {
+            byte_length: total_bytes,
+            digest: actual_digest,
+        })
+    })();
+
+    if run.is_err() {
+        drop(output);
+        if let Some(dst) = dest_path {
+            let _ = fs::remove_file(dst);
+        }
     }
+    run
 }
 
-/// Build a real immutable publication plan for `(library_id, writer_id, generation)`.
+/// Stream-verify a local blob file in bounded 64 KiB chunks outside SQLite
+/// write locks: checks non-database header, exact byte length, and exact SHA-256.
+pub fn verify_blob_file_streaming(
+    key: &ObjectKey,
+    path: &Path,
+    expected_digest: &Sha256Digest,
+    expected_length: u64,
+) -> PublishResult<ObjectMeta> {
+    stream_verify_and_optionally_copy_blob(key, path, None, expected_digest, expected_length)
+}
+
+/// Core shared publication planner used by both offline fixture simulation and
+/// durable SQLite publication.
 ///
-/// - Reuses every unchanged chunk whose `(object_key, digest, byte_length)`
-///   already appeared in `previous_manifest`.
-/// - Reuses every live blob present in `known_remote_blobs` (including remote
-///   books awaiting local download) without requiring local bytes.
-/// - Requires verified local bytes ONLY for live blobs not yet in
-///   `known_remote_blobs`.
-/// - Preserves deleted book records in `catalog` without requiring their
-///   never-uploaded or deleted blobs.
-pub fn plan_publication(
+/// - Reuses every unchanged chunk present in `previous_manifest`.
+/// - Reuses every live blob present in `known_remote_blobs` without ever
+///   invoking `resolve_missing_blob` (so a page turn never reads or stages
+///   unchanged book or cover bytes, and a pending remote download never blocks
+///   an unrelated local edit).
+/// - Invokes `resolve_missing_blob` ONLY for live blobs absent from
+///   `known_remote_blobs` and verifies each returned source's header, length,
+///   and SHA-256 digest.
+pub fn plan_publication_with_resolver<F>(
     library_id: &LibraryId,
     writer_id: WriterId,
     generation: u64,
     state: &ReplicaState,
     previous_manifest: Option<&LibraryManifest>,
     known_remote_blobs: &BTreeMap<Sha256Digest, u64>,
-    local_blobs: &BTreeMap<Sha256Digest, Vec<u8>>,
-) -> PublishResult<PublicationPlan> {
+    mut resolve_missing_blob: F,
+) -> PublishResult<StreamingPublicationPlan>
+where
+    F: FnMut(&BlobRef) -> PublishResult<Option<BlobPayloadSource>>,
+{
     let generation = validate_generation(generation)?;
     if let Some(prev) = previous_manifest {
         if prev.library_id != *library_id {
@@ -212,27 +371,38 @@ pub fn plan_publication(
             continue;
         }
 
-        let Some(bytes) = local_blobs.get(&blob_ref.digest) else {
-            return Err(PublishError::MissingLocalBlob {
-                digest: blob_ref.digest.as_prefixed_str(),
-                byte_length: blob_ref.byte_length,
-            });
+        let Some(source) = resolve_missing_blob(blob_ref)? else {
+            // Resolver verified the blob already exists remotely.
+            reused_blobs.push(blob_ref.clone());
+            continue;
         };
-        let actual_meta = ObjectMeta::from_bytes(bytes);
-        if actual_meta.byte_length != blob_ref.byte_length || actual_meta.digest != blob_ref.digest
-        {
-            return Err(PublishError::LocalBlobMismatch {
-                digest: blob_ref.digest.as_prefixed_str(),
-                expected_length: blob_ref.byte_length,
-                actual_digest: actual_meta.digest.as_prefixed_str(),
-                actual_length: actual_meta.byte_length,
-            });
-        }
-        check_blob_payload_allowed(&blob_ref.object_key, bytes)?;
-        blobs_to_upload.push(PlannedObject {
+
+        let actual_meta = match &source {
+            BlobPayloadSource::InMemory(bytes) => {
+                let meta = ObjectMeta::from_bytes(bytes);
+                if meta.byte_length != blob_ref.byte_length || meta.digest != blob_ref.digest {
+                    return Err(PublishError::LocalBlobMismatch {
+                        digest: blob_ref.digest.as_prefixed_str(),
+                        expected_length: blob_ref.byte_length,
+                        actual_digest: meta.digest.as_prefixed_str(),
+                        actual_length: meta.byte_length,
+                    });
+                }
+                check_blob_payload_allowed(&blob_ref.object_key, bytes)?;
+                meta
+            }
+            BlobPayloadSource::PinnedFile(path) => verify_blob_file_streaming(
+                &blob_ref.object_key,
+                path,
+                &blob_ref.digest,
+                blob_ref.byte_length,
+            )?,
+        };
+
+        blobs_to_upload.push(PlannedBlob {
             key: blob_ref.object_key.clone(),
             meta: actual_meta,
-            bytes: bytes.clone(),
+            source,
         });
     }
     blobs_to_upload.sort_by_key(|a| a.key.as_str());
@@ -247,13 +417,109 @@ pub fn plan_publication(
         bytes: encoded.manifest_bytes,
     };
 
-    Ok(PublicationPlan {
+    Ok(StreamingPublicationPlan {
         manifest: encoded.manifest,
         manifest_object,
         blobs_to_upload,
         chunks_to_upload,
         reused_blobs,
         reused_chunks,
+    })
+}
+
+/// Complete deterministic publication plan for one immutable writer generation.
+///
+/// Separates objects to upload (new local blobs, changed/new writer chunks, and
+/// the new generation manifest) from unchanged chunks and already-confirmed
+/// shared blobs that are reused without re-uploading or reading local bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationPlan {
+    pub manifest: LibraryManifest,
+    pub manifest_object: PlannedObject,
+    pub blobs_to_upload: Vec<PlannedObject>,
+    pub chunks_to_upload: Vec<PlannedObject>,
+    pub reused_blobs: Vec<BlobRef>,
+    pub reused_chunks: Vec<ChunkRef>,
+}
+
+impl PublicationPlan {
+    pub fn total_upload_objects(&self) -> usize {
+        self.blobs_to_upload.len() + self.chunks_to_upload.len() + 1
+    }
+
+    pub fn total_upload_bytes(&self) -> u64 {
+        self.blobs_to_upload
+            .iter()
+            .chain(self.chunks_to_upload.iter())
+            .chain(std::iter::once(&self.manifest_object))
+            .map(|o| o.meta.byte_length)
+            .sum()
+    }
+
+    pub fn total_reused_objects(&self) -> usize {
+        self.reused_blobs.len() + self.reused_chunks.len()
+    }
+}
+
+/// Build a real immutable publication plan for `(library_id, writer_id, generation)`.
+///
+/// - Reuses every unchanged chunk whose `(object_key, digest, byte_length)`
+///   already appeared in `previous_manifest`.
+/// - Reuses every live blob present in `known_remote_blobs` (including remote
+///   books awaiting local download) without requiring local bytes.
+/// - Requires verified local bytes ONLY for live blobs not yet in
+///   `known_remote_blobs`.
+/// - Preserves deleted book records in `catalog` without requiring their
+///   never-uploaded or deleted blobs.
+pub fn plan_publication(
+    library_id: &LibraryId,
+    writer_id: WriterId,
+    generation: u64,
+    state: &ReplicaState,
+    previous_manifest: Option<&LibraryManifest>,
+    known_remote_blobs: &BTreeMap<Sha256Digest, u64>,
+    local_blobs: &BTreeMap<Sha256Digest, Vec<u8>>,
+) -> PublishResult<PublicationPlan> {
+    let streaming = plan_publication_with_resolver(
+        library_id,
+        writer_id,
+        generation,
+        state,
+        previous_manifest,
+        known_remote_blobs,
+        |blob_ref| {
+            let Some(bytes) = local_blobs.get(&blob_ref.digest) else {
+                return Err(PublishError::MissingLocalBlob {
+                    digest: blob_ref.digest.as_prefixed_str(),
+                    byte_length: blob_ref.byte_length,
+                });
+            };
+            Ok(Some(BlobPayloadSource::InMemory(bytes.clone())))
+        },
+    )?;
+
+    let blobs_to_upload = streaming
+        .blobs_to_upload
+        .into_iter()
+        .map(|b| match b.source {
+            BlobPayloadSource::InMemory(bytes) => PlannedObject {
+                key: b.key,
+                meta: b.meta,
+                bytes,
+            },
+            BlobPayloadSource::PinnedFile(_) => {
+                unreachable!("in-memory resolver only returns InMemory sources")
+            }
+        })
+        .collect();
+
+    Ok(PublicationPlan {
+        manifest: streaming.manifest,
+        manifest_object: streaming.manifest_object,
+        blobs_to_upload,
+        chunks_to_upload: streaming.chunks_to_upload,
+        reused_blobs: streaming.reused_blobs,
+        reused_chunks: streaming.reused_chunks,
     })
 }
 
