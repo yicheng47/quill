@@ -283,7 +283,7 @@ impl Sha256Digest {
             });
         }
         let mut out = [0u8; 32];
-        for (idx, chunk) in raw_bytes.chunks_exact(2).enumerate() {
+        for (idx, chunk) in raw_bytes.as_chunks::<2>().0.iter().enumerate() {
             let hi = decode_lower_hex_nibble(chunk[0]).ok_or_else(|| {
                 FormatError::InvalidDigest {
                     raw: original.to_string(),
