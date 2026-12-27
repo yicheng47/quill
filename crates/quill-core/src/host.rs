@@ -1,12 +1,141 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{JoinHandle, ThreadId};
 
 use serde::Serialize;
 
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::sync::device::DeviceIdentity;
 use crate::{logging, mcp, panic_hook, paths, pdfium, secrets::Secrets};
+
+enum WriteJob {
+    Run(Box<dyn FnOnce() + Send + 'static>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Single-threaded FIFO queue for fast SQLite library writes so concurrent
+/// fire-and-forget dispatches (such as rapid page turns) commit in exact
+/// submission order and drain cleanly on close/quit.
+pub(crate) struct OrderedWriteQueue {
+    tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
+    in_flight: Arc<AtomicUsize>,
+    worker_tid: ThreadId,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl OrderedWriteQueue {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let worker_in_flight = Arc::clone(&in_flight);
+        let handle = std::thread::Builder::new()
+            .name("quill-write-queue".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        WriteJob::Run(task) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                            worker_in_flight.fetch_sub(1, Ordering::Release);
+                        }
+                        WriteJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn quill-write-queue thread");
+        let worker_tid = handle.thread().id();
+        Self {
+            tx: Mutex::new(Some(tx)),
+            in_flight,
+            worker_tid,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub(crate) fn submit<T, F>(
+        &self,
+        core: Arc<Core>,
+        f: F,
+    ) -> tokio::sync::oneshot::Receiver<AppResult<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Core) -> AppResult<T> + Send + 'static,
+    {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(sender) = guard.as_ref() {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            let job = WriteJob::Run(Box::new(move || {
+                let result = f(&core);
+                let _ = done_tx.send(result);
+            }));
+            if sender.send(job).is_err() {
+                self.in_flight.fetch_sub(1, Ordering::Release);
+            }
+        } else {
+            let _ = done_tx.send(Err(AppError::Other("Write queue shut down".into())));
+        }
+        done_rx
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn flush(&self) {
+        if std::thread::current().id() == self.worker_tid {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let sent = {
+            let guard = match self.tx.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .as_ref()
+                .is_some_and(|sender| sender.send(WriteJob::Flush(ack_tx)).is_ok())
+        };
+        if sent {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_test_hook(&self, hook: Box<dyn FnOnce() + Send + 'static>) {
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(sender) = guard.as_ref() {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+            if sender.send(WriteJob::Run(hook)).is_err() {
+                self.in_flight.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for OrderedWriteQueue {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if std::thread::current().id() != self.worker_tid {
+            if let Ok(mut handle_guard) = self.handle.lock() {
+                if let Some(handle) = handle_guard.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}
 
 /// Host-shell capabilities required by `quill-core`.
 pub trait ShellHost: Send + Sync + 'static {
@@ -51,6 +180,25 @@ pub struct Core {
     pub api_streams: crate::ai::dispatch::ApiStreams,
     pub dictionary: crate::dictionary::DictionaryManager,
     pub host: Arc<dyn ShellHost>,
+    pub(crate) write_queue: OrderedWriteQueue,
+}
+
+impl Core {
+    pub fn has_pending_writes(&self) -> bool {
+        self.write_queue.has_pending()
+    }
+
+    /// Block until every write already submitted to the ordered write queue has
+    /// committed to SQLite.
+    pub fn flush_pending_writes(&self) {
+        self.write_queue.flush();
+    }
+
+    /// Drain pending library writes and stop child processes before exit.
+    pub fn shutdown(&self) {
+        self.flush_pending_writes();
+        self.codex.shutdown();
+    }
 }
 
 pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>> {
@@ -123,5 +271,6 @@ pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>
         api_streams: Default::default(),
         dictionary,
         host,
+        write_queue: OrderedWriteQueue::new(),
     }))
 }

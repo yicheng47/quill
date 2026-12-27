@@ -120,12 +120,14 @@ export async function deleteBook(id: string): Promise<void> {
 export async function updateReadingProgress(
   id: string,
   progress: number,
-  cfi?: string
+  cfi?: string,
+  initialLayout = false,
 ): Promise<void> {
   return invoke("update_reading_progress", {
     id,
     progress,
     cfi: cfi || null,
+    initialLayout,
   });
 }
 

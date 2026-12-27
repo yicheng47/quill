@@ -1258,6 +1258,87 @@ async fn turn_start_error_and_forget_chat_unsubscribe_abandoned_threads() {
 }
 
 #[tokio::test]
+async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
+    use crate::db::Db;
+    use crate::dictionary::DictionaryManager;
+    use crate::host::{Core, OrderedWriteQueue};
+    use crate::secrets::Secrets;
+    use crate::sync::device::DeviceIdentity;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let local_dir = dir.path().join("data");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let db = Db::init(&local_dir).unwrap();
+    let secrets = Secrets::init(&local_dir).unwrap();
+    let device = DeviceIdentity::load_or_create(&local_dir).unwrap();
+
+    let (codex, state) = codex_with(|_, _, _| None);
+    let host = Arc::new(Recorder::default());
+    let codex = Arc::new(codex);
+    codex.set_host(Arc::clone(&host) as Arc<dyn ShellHost>);
+
+    let core = Arc::new(Core {
+        local_dir: local_dir.clone(),
+        log_dir: dir.path().join("logs"),
+        mcp_binary_path: dir.path().join("quill-mcp"),
+        db,
+        secrets,
+        device,
+        codex: Arc::clone(&codex),
+        api_streams: Default::default(),
+        dictionary: DictionaryManager::new(None, local_dir.join("dictionaries")),
+        host: Arc::clone(&host) as Arc<dyn ShellHost>,
+        write_queue: OrderedWriteQueue::new(),
+    });
+
+    // Seed a live book and chat in SQLite, then run a turn so Codex caches its thread.
+    {
+        let conn = core.db.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO books (id, title, author, file_path, format, status, progress, created_at, updated_at)
+             VALUES ('b1', 'Book', 'Author', 'books/b1.epub', 'epub', 'reading', 0, ?1, ?1)",
+            rusqlite::params![now],
+        )
+        .unwrap();
+    }
+    let chat = crate::commands::chats::do_create_chat("b1", Some("Codex Thread"), None, &core.db)
+        .unwrap();
+    run(&codex, &host, spec("c1", vec![msg("user", "hi")], Some(&chat.id))).await;
+
+    // Delete via `dispatch` (queued SQL delete + Tokio-side `forget_chat`).
+    crate::dispatch::dispatch(
+        Arc::clone(&core),
+        "delete_chat",
+        &json!({ "chatId": chat.id }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..50 {
+        if !state.requests("thread/unsubscribe").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.requests("thread/unsubscribe"),
+        vec![json!({"threadId": "thread-1"})]
+    );
+    let remaining: i64 = core
+        .db
+        .reader()
+        .query_row(
+            "SELECT COUNT(*) FROM chats WHERE id = ?1",
+            rusqlite::params![chat.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
 async fn concurrent_sends_on_same_chat_isolate_cached_thread() {
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));

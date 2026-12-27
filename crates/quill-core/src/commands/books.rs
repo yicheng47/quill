@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::Engine;
 use image::ImageFormat;
 use pdfium_render::prelude::*;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
@@ -13,19 +13,18 @@ use crate::epub;
 use crate::error::{AppError, AppResult};
 use crate::host::Core;
 use crate::pdfium;
+use crate::sync::blob::{
+    book_media_type, copy_file_and_hash, cover_ref_from_bytes, detect_image_media_type,
+};
+use crate::sync::capture::{
+    normalize_reading_position, parse_book_format, parse_reading_status, with_synced_tx,
+    BookCreateInput,
+};
+use crate::sync::identity::prepare_write_guard;
+use crate::sync::merge::{BookFormat, ContentRef, ReadingPosition, ReadingStatus};
 
 pub(crate) fn cover_blob_to_data_uri(bytes: &[u8]) -> String {
-    let mime = if bytes.starts_with(b"\x89PNG") {
-        "image/png"
-    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif"
-    } else if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/png"
-    };
+    let mime = detect_image_media_type(bytes);
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     format!("data:{mime};base64,{b64}")
 }
@@ -221,6 +220,10 @@ fn resolve_paths(book: &mut Book, db: &Db) {
 }
 
 pub(crate) fn do_import_epub(file_path: &str, db: &Db) -> AppResult<Book> {
+    // Reject pre-upgrade DBs and verify local identity before any file I/O
+    // so a rejected import leaves zero stray files on disk.
+    prepare_write_guard(db)?;
+
     let books_dir = db.data_dir.join("books");
     fs::create_dir_all(&books_dir)?;
 
@@ -234,7 +237,9 @@ pub(crate) fn do_import_epub(file_path: &str, db: &Db) -> AppResult<Book> {
 
     let filename = book_filename(&metadata.title, &book_id, "epub");
     let dest = books_dir.join(&filename);
-    fs::copy(src, &dest)?;
+    // Stream-copy and SHA-256 hash in one pass outside SQLite's write lock.
+    let file_ref = copy_file_and_hash(src, &dest, book_media_type(BookFormat::Epub))?;
+    let cover_ref = cover_ref_from_bytes(metadata.cover_data.as_deref())?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let rel_file_path = format!("books/{}", filename);
@@ -261,7 +266,10 @@ pub(crate) fn do_import_epub(file_path: &str, db: &Db) -> AppResult<Book> {
 
     // Persist the raw metadata representation so reads project HTML -> plain text
     // exactly once (matching legacy rows and avoiding double-parsing literal tags/entities).
-    do_insert_book(&book, metadata.cover_data.as_deref(), db)?;
+    if let Err(err) = do_insert_book(&book, metadata.cover_data.as_deref(), file_ref, cover_ref, db) {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
     book.description = book
         .description
         .as_deref()
@@ -272,6 +280,8 @@ pub(crate) fn do_import_epub(file_path: &str, db: &Db) -> AppResult<Book> {
 }
 
 pub(crate) fn do_import_pdf(file_path: &str, db: &Db) -> AppResult<Book> {
+    prepare_write_guard(db)?;
+
     let books_dir = db.data_dir.join("books");
     fs::create_dir_all(&books_dir)?;
 
@@ -283,10 +293,8 @@ pub(crate) fn do_import_pdf(file_path: &str, db: &Db) -> AppResult<Book> {
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
     // pdfium streams via Read+Seek so memory stays bounded regardless of
-    // PDF size; fs::copy then streams the file to its destination. We
-    // give up the "read once" optimization on purpose — for a 500MB
-    // magazine the byte-buffer pattern would spike RAM, and the OS page
-    // cache covers the cost of the second read (fs::copy) anyway.
+    // PDF size; copy_file_and_hash then streams the file to its destination
+    // while computing SHA-256 with a bounded 64 KiB buffer outside the lock.
     let t1 = std::time::Instant::now();
     let extracted = extract_pdf(src, fallback_title);
     let t_extract = t1.elapsed();
@@ -294,7 +302,8 @@ pub(crate) fn do_import_pdf(file_path: &str, db: &Db) -> AppResult<Book> {
     let filename = book_filename(&extracted.title, &book_id, "pdf");
     let dest = books_dir.join(&filename);
     let t2 = std::time::Instant::now();
-    fs::copy(src, &dest)?;
+    let file_ref = copy_file_and_hash(src, &dest, book_media_type(BookFormat::Pdf))?;
+    let cover_ref = cover_ref_from_bytes(extracted.cover.as_deref())?;
     let t_copy = t2.elapsed();
 
     let now = chrono::Utc::now().timestamp_millis();
@@ -320,7 +329,10 @@ pub(crate) fn do_import_pdf(file_path: &str, db: &Db) -> AppResult<Book> {
         cover_data: cover_data_b64,
     };
 
-    do_insert_book(&book, extracted.cover.as_deref(), db)?;
+    if let Err(err) = do_insert_book(&book, extracted.cover.as_deref(), file_ref, cover_ref, db) {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
     book.description = book
         .description
         .as_deref()
@@ -337,8 +349,17 @@ pub(crate) fn do_import_pdf(file_path: &str, db: &Db) -> AppResult<Book> {
     Ok(book)
 }
 
-fn do_insert_book(book: &Book, cover_bytes: Option<&[u8]>, db: &Db) -> AppResult<()> {
-    db.with_tx(|tx| {
+fn do_insert_book(
+    book: &Book,
+    cover_bytes: Option<&[u8]>,
+    file_ref: ContentRef,
+    cover_ref: Option<ContentRef>,
+    db: &Db,
+) -> AppResult<()> {
+    let initial_position =
+        normalize_reading_position(&book.status, book.progress, book.current_cfi.clone())?;
+    let format = parse_book_format(&book.format);
+    with_synced_tx(db, |tx, ctx| {
         tx.execute(
             "INSERT INTO books (id, title, author, description, cover_path, file_path, format, genre, pages, status, progress, current_cfi, created_at, updated_at, cover_data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -359,6 +380,21 @@ fn do_insert_book(book: &Book, cover_bytes: Option<&[u8]>, db: &Db) -> AppResult
                 book.updated_at,
                 cover_bytes,
             ],
+        )?;
+        ctx.record_book_created(
+            tx,
+            BookCreateInput {
+                id: &book.id,
+                format,
+                file_ref: file_ref.clone(),
+                cover_ref: cover_ref.clone(),
+                created_at: book.created_at,
+                title: &book.title,
+                author: &book.author,
+                description: book.description.as_deref(),
+                genre: book.genre.as_deref(),
+                initial_position: initial_position.clone(),
+            },
         )?;
         Ok(())
     })
@@ -738,12 +774,13 @@ pub fn get_book(core: &Core, id: String) -> AppResult<Book> {
 }
 
 pub(crate) fn do_delete_book(id: &str, db: &Db) -> AppResult<()> {
-    let file_path: String = db.with_tx(|tx| {
+    let file_path: String = with_synced_tx(db, |tx, ctx| {
         let file_path: String = tx.query_row(
             "SELECT file_path FROM books WHERE id = ?1",
             params![id],
             |row| row.get(0),
         )?;
+        ctx.record_book_deleted(tx, id)?;
         tx.execute(
             "DELETE FROM chat_messages WHERE chat_id IN (SELECT id FROM chats WHERE book_id = ?1)",
             params![id],
@@ -770,20 +807,71 @@ pub fn delete_book(core: &Core, id: String) -> AppResult<()> {
     do_delete_book(&id, &core.db)
 }
 
+pub(crate) fn do_update_reading_progress_with_options(
+    id: &str,
+    progress: i32,
+    cfi: Option<&str>,
+    initial_layout: bool,
+    db: &Db,
+) -> AppResult<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let clamped = progress.clamp(0, 100) as u8;
+    let locator = cfi.map(str::to_string);
+    with_synced_tx(db, |tx, ctx| {
+        let current_row: Option<(String, i32, Option<String>)> = tx
+            .query_row(
+                "SELECT status, progress, current_cfi FROM books WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((status_raw, cur_progress, cur_cfi)) = current_row else {
+            return Ok(());
+        };
+        let current = normalize_reading_position(&status_raw, cur_progress, cur_cfi)?;
+        let next = if initial_layout {
+            current.open()
+        } else {
+            current
+                .relocate(clamped, locator.clone())
+                .map_err(|e| AppError::Other(e.to_string()))?
+        };
+        let Some(next) = next else {
+            return Ok(());
+        };
+        tx.execute(
+            "UPDATE books SET status = ?1, progress = ?2, current_cfi = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                next.status.as_str(),
+                i32::from(next.progress),
+                next.locator,
+                now,
+                id
+            ],
+        )?;
+        ctx.record_reading_position(tx, id, next)?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn do_update_reading_progress(
+    id: &str,
+    progress: i32,
+    cfi: Option<&str>,
+    db: &Db,
+) -> AppResult<()> {
+    do_update_reading_progress_with_options(id, progress, cfi, false, db)
+}
+
 pub fn update_reading_progress(
     core: &Core,
     id: String,
     progress: i32,
     cfi: Option<String>,
+    initial_layout: bool,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
-        tx.execute(
-            "UPDATE books SET progress = ?1, current_cfi = ?2, updated_at = ?3 WHERE id = ?4",
-            params![progress, cfi, now, id],
-        )?;
-        Ok(())
-    })
+    do_update_reading_progress_with_options(&id, progress, cfi.as_deref(), initial_layout, &core.db)
 }
 
 pub fn update_book_pages(core: &Core, id: String, pages: i32) -> AppResult<()> {
@@ -795,15 +883,35 @@ pub fn update_book_pages(core: &Core, id: String, pages: i32) -> AppResult<()> {
     Ok(())
 }
 
-pub fn mark_finished(core: &Core, id: String) -> AppResult<()> {
+pub(crate) fn do_mark_finished(id: &str, db: &Db) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let current_row: Option<(String, i32, Option<String>)> = tx
+            .query_row(
+                "SELECT status, progress, current_cfi FROM books WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((status_raw, cur_progress, cur_cfi)) = current_row else {
+            return Ok(());
+        };
+        if status_raw == "finished" && cur_progress == 100 {
+            return Ok(());
+        }
+        let next = ReadingPosition::new(ReadingStatus::Finished, 100, cur_cfi)
+            .map_err(|e| AppError::Other(e.to_string()))?;
         tx.execute(
             "UPDATE books SET status = 'finished', progress = 100, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
+        ctx.record_reading_position(tx, id, next)?;
         Ok(())
     })
+}
+
+pub fn mark_finished(core: &Core, id: String) -> AppResult<()> {
+    do_mark_finished(&id, &core.db)
 }
 
 pub(crate) fn do_update_book(
@@ -814,31 +922,81 @@ pub(crate) fn do_update_book(
     status: Option<&str>,
     db: &Db,
 ) -> AppResult<Book> {
+    let parsed_status = match status {
+        Some(s) => Some(parse_reading_status(s)?),
+        None => None,
+    };
     let now = chrono::Utc::now().timestamp_millis();
-    db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let (cur_title, cur_author, cur_genre, cur_status, cur_progress, cur_cfi): (
+            String,
+            String,
+            Option<String>,
+            String,
+            i32,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT title, author, genre, status, progress, current_cfi FROM books WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+
         if let Some(t) = title {
-            tx.execute(
-                "UPDATE books SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                params![t, now, id],
-            )?;
+            if t != cur_title {
+                tx.execute(
+                    "UPDATE books SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![t, now, id],
+                )?;
+                ctx.record_book_title(tx, id, t.to_string())?;
+            }
         }
         if let Some(a) = author {
-            tx.execute(
-                "UPDATE books SET author = ?1, updated_at = ?2 WHERE id = ?3",
-                params![a, now, id],
-            )?;
+            if a != cur_author {
+                tx.execute(
+                    "UPDATE books SET author = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![a, now, id],
+                )?;
+                ctx.record_book_author(tx, id, a.to_string())?;
+            }
         }
         if let Some(g) = genre {
-            tx.execute(
-                "UPDATE books SET genre = ?1, updated_at = ?2 WHERE id = ?3",
-                params![g, now, id],
-            )?;
+            if cur_genre.as_deref() != Some(g) {
+                tx.execute(
+                    "UPDATE books SET genre = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![g, now, id],
+                )?;
+                ctx.record_book_genre(tx, id, Some(g.to_string()))?;
+            }
         }
-        if let Some(s) = status {
-            tx.execute(
-                "UPDATE books SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![s, now, id],
-            )?;
+        if let Some(target_status) = parsed_status {
+            let current_pos = normalize_reading_position(&cur_status, cur_progress, cur_cfi)?;
+            let next_pos = match target_status {
+                ReadingStatus::Finished => current_pos.mark_finished(),
+                ReadingStatus::Unread => current_pos.mark_unread(),
+                ReadingStatus::Reading => current_pos.mark_reading(),
+            };
+            if let Some(next) = next_pos {
+                tx.execute(
+                    "UPDATE books SET status = ?1, progress = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![next.status.as_str(), i32::from(next.progress), now, id],
+                )?;
+                ctx.record_reading_position(tx, id, next)?;
+            } else if target_status == ReadingStatus::Finished && cur_progress != 100 {
+                tx.execute(
+                    "UPDATE books SET status = 'finished', progress = 100, updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                ctx.record_reading_position(tx, id, current_pos)?;
+            }
         }
         Ok(())
     })?;

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -24,15 +26,46 @@ fn to_json<T: Serialize>(value: T) -> AppResult<serde_json::Value> {
     serde_json::to_value(value).map_err(|e| AppError::Other(format!("Serialize output: {e}")))
 }
 
-async fn run_blocking<T, F>(core: Arc<Core>, f: F) -> AppResult<serde_json::Value>
+type DispatchFuture = Pin<Box<dyn Future<Output = AppResult<serde_json::Value>> + Send>>;
+
+fn run_ordered<T, F>(core: Arc<Core>, f: F) -> DispatchFuture
 where
     T: Serialize + Send + 'static,
     F: FnOnce(&Core) -> AppResult<T> + Send + 'static,
 {
-    let result = tokio::task::spawn_blocking(move || f(&core))
-        .await
-        .map_err(|e| AppError::Other(format!("Command task failed: {e}")))??;
-    to_json(result)
+    let rx = core.write_queue.submit(Arc::clone(&core), f);
+    Box::pin(async move {
+        let result = rx
+            .await
+            .map_err(|_| AppError::Other("Ordered write task cancelled".into()))??;
+        to_json(result)
+    })
+}
+
+fn run_blocking<T, F>(core: Arc<Core>, f: F) -> DispatchFuture
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Core) -> AppResult<T> + Send + 'static,
+{
+    Box::pin(async move {
+        let result = tokio::task::spawn_blocking(move || f(&core))
+            .await
+            .map_err(|e| AppError::Other(format!("Command task failed: {e}")))??;
+        to_json(result)
+    })
+}
+
+fn run_read<T, F>(core: Arc<Core>, f: F) -> DispatchFuture
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Core) -> AppResult<T> + Send + 'static,
+{
+    run_blocking(core, move |c| {
+        if c.has_pending_writes() {
+            c.flush_pending_writes();
+        }
+        f(c)
+    })
 }
 
 #[derive(Deserialize)]
@@ -75,6 +108,8 @@ struct UpdateReadingProgressArgs {
     progress: i32,
     #[serde(default)]
     cfi: Option<String>,
+    #[serde(default)]
+    initial_layout: bool,
 }
 
 #[derive(Deserialize)]
@@ -453,31 +488,44 @@ macro_rules! command_table {
             $( $async_name, )*
         ];
 
-        /// Dispatch a frontend command by name with a JSON object payload.
-        ///
-        /// Matches Tauri's camelCase JS argument convention and runs blocking
-        /// database/file commands via `spawn_blocking`.
-        pub async fn dispatch(
+        fn dispatch_inner(
             core: Arc<Core>,
             command: &str,
             args_json: &str,
-        ) -> AppResult<serde_json::Value> {
+        ) -> AppResult<DispatchFuture> {
             match command {
                 $(
                     $sync_name => {
                         let $sync_args = args_json;
                         let $sync_core = core;
-                        $sync_body.await
+                        Ok($sync_body)
                     }
                 )*
                 $(
                     $async_name => {
                         let $async_args = args_json;
                         let $async_core = core;
-                        $async_body.await
+                        Ok(Box::pin($async_body))
                     }
                 )*
                 _ => Err(AppError::Other(format!("Unknown command: {command}"))),
+            }
+        }
+
+        /// Dispatch a frontend command by name with a JSON object payload.
+        ///
+        /// Matches Tauri's camelCase JS argument convention. Ordered SQLite
+        /// writes are enqueued synchronously onto `core.write_queue` before the
+        /// returned future is even polled so concurrent fire-and-forget calls
+        /// preserve submission order at the ingress boundary.
+        pub fn dispatch(
+            core: Arc<Core>,
+            command: &str,
+            args_json: &str,
+        ) -> DispatchFuture {
+            match dispatch_inner(core, command, args_json) {
+                Ok(fut) => fut,
+                Err(err) => Box::pin(std::future::ready(Err(err))),
             }
         }
     };
@@ -497,35 +545,41 @@ command_table! {
         },
         "list_books" => |core, args| {
             let a: ListBooksArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::books::list_books(c, a.filter, a.search, a.collection_id, a.cursor, a.limit)
             })
         },
         "get_book" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::books::get_book(c, a.id))
+            run_read(core, move |c| commands::books::get_book(c, a.id))
         },
         "get_book_counts" => |core, args| {
             let a: OptionalCollectionIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::books::get_book_counts(c, a.collection_id))
+            run_read(core, move |c| commands::books::get_book_counts(c, a.collection_id))
         },
         "delete_book" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::books::delete_book(c, a.id))
+            run_ordered(core, move |c| commands::books::delete_book(c, a.id))
         },
         "update_reading_progress" => |core, args| {
             let a: UpdateReadingProgressArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
-                commands::books::update_reading_progress(c, a.id, a.progress, a.cfi)
+            run_ordered(core, move |c| {
+                commands::books::update_reading_progress(
+                    c,
+                    a.id,
+                    a.progress,
+                    a.cfi,
+                    a.initial_layout,
+                )
             })
         },
         "mark_finished" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::books::mark_finished(c, a.id))
+            run_ordered(core, move |c| commands::books::mark_finished(c, a.id))
         },
         "update_book_status" => |core, args| {
             let a: UpdateBookStatusArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::books::update_book_status(c, a.id, a.status)
             })
         },
@@ -537,7 +591,7 @@ command_table! {
         },
         "update_book_metadata" => |core, args| {
             let a: UpdateBookMetadataArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::books::update_book_metadata(c, a.id, a.title, a.author)
             })
         },
@@ -584,23 +638,23 @@ command_table! {
         // Bookmarks & Highlights
         "add_bookmark" => |core, args| {
             let a: AddBookmarkArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::bookmarks::add_bookmark(c, a.book_id, a.cfi, a.label)
             })
         },
         "remove_bookmark" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::bookmarks::remove_bookmark(c, a.id))
+            run_ordered(core, move |c| commands::bookmarks::remove_bookmark(c, a.id))
         },
         "list_bookmarks" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::bookmarks::list_bookmarks(c, a.book_id)
             })
         },
         "add_highlight" => |core, args| {
             let a: AddHighlightArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::bookmarks::add_highlight(
                     c,
                     a.book_id,
@@ -613,91 +667,91 @@ command_table! {
         },
         "remove_highlight" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::bookmarks::remove_highlight(c, a.id))
+            run_ordered(core, move |c| commands::bookmarks::remove_highlight(c, a.id))
         },
         "list_highlights" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::bookmarks::list_highlights(c, a.book_id)
             })
         },
         "list_all_highlights" => |core, args| {
             let a: ListAllHighlightsArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::bookmarks::list_all_highlights(c, a.book_id, a.search, a.sort)
             })
         },
         "get_highlight_counts" => |core, _args| {
-            run_blocking(core, commands::bookmarks::get_highlight_counts)
+            run_read(core, commands::bookmarks::get_highlight_counts)
         },
         "update_highlight_note" => |core, args| {
             let a: UpdateHighlightNoteArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::bookmarks::update_highlight_note(c, a.id, a.note)
             })
         },
         "update_highlight_color" => |core, args| {
             let a: UpdateHighlightColorArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::bookmarks::update_highlight_color(c, a.id, a.color)
             })
         },
 
         // Collections
         "list_collections" => |core, _args| {
-            run_blocking(core, commands::collections::list_collections)
+            run_read(core, commands::collections::list_collections)
         },
         "create_collection" => |core, args| {
             let a: CreateCollectionArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::create_collection(c, a.name)
             })
         },
         "rename_collection" => |core, args| {
             let a: RenameCollectionArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::rename_collection(c, a.id, a.name)
             })
         },
         "delete_collection" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::delete_collection(c, a.id)
             })
         },
         "reorder_collections" => |core, args| {
             let a: ReorderCollectionsArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::reorder_collections(c, a.ids)
             })
         },
         "add_book_to_collection" => |core, args| {
             let a: CollectionBookArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::add_book_to_collection(c, a.collection_id, a.book_id)
             })
         },
         "remove_book_from_collection" => |core, args| {
             let a: CollectionBookArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::remove_book_from_collection(c, a.collection_id, a.book_id)
             })
         },
         "list_books_in_collection" => |core, args| {
             let a: CollectionIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::collections::list_books_in_collection(c, a.collection_id)
             })
         },
         "list_book_collections" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::collections::list_book_collections(c, a.book_id)
             })
         },
         "add_books_to_collection" => |core, args| {
             let a: AddBooksToCollectionArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::collections::add_books_to_collection(c, a.collection_id, a.book_ids)
             })
         },
@@ -705,7 +759,7 @@ command_table! {
         // Vocabulary
         "add_vocab_word" => |core, args| {
             let a: AddVocabWordArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::vocab::add_vocab_word(
                     c,
                     a.book_id,
@@ -719,21 +773,21 @@ command_table! {
         },
         "remove_vocab_word" => |core, args| {
             let a: IdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::vocab::remove_vocab_word(c, a.id))
+            run_ordered(core, move |c| commands::vocab::remove_vocab_word(c, a.id))
         },
         "list_vocab_words" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::vocab::list_vocab_words(c, a.book_id))
+            run_read(core, move |c| commands::vocab::list_vocab_words(c, a.book_id))
         },
         "check_vocab_exists" => |core, args| {
             let a: CheckVocabExistsArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::vocab::check_vocab_exists(c, a.book_id, a.word)
             })
         },
         "check_vocab_lemma" => |core, args| {
             let a: CheckVocabLemmaArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::vocab::check_vocab_lemma(
                     c,
                     a.lemma,
@@ -745,22 +799,22 @@ command_table! {
         },
         "remove_vocab_lemma" => |core, args| {
             let a: RemoveVocabLemmaArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::vocab::remove_vocab_lemma(c, a.word))
+            run_ordered(core, move |c| commands::vocab::remove_vocab_lemma(c, a.word))
         },
         "list_all_vocab_words" => |core, _args| {
-            run_blocking(core, commands::vocab::list_all_vocab_words)
+            run_read(core, commands::vocab::list_all_vocab_words)
         },
         "update_vocab_mastery" => |core, args| {
             let a: UpdateVocabMasteryArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::vocab::update_vocab_mastery(c, a.id, a.mastery, a.next_review_at)
             })
         },
         "list_vocab_due_for_review" => |core, _args| {
-            run_blocking(core, commands::vocab::list_vocab_due_for_review)
+            run_read(core, commands::vocab::list_vocab_due_for_review)
         },
         "get_vocab_stats" => |core, _args| {
-            run_blocking(core, commands::vocab::get_vocab_stats)
+            run_read(core, commands::vocab::get_vocab_stats)
         },
 
         // Offline Dictionaries
@@ -795,46 +849,57 @@ command_table! {
         // Chats
         "create_chat" => |core, args| {
             let a: CreateChatArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::chats::create_chat(c, a.book_id, a.title, a.model)
             })
         },
         "list_chats" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::chats::list_chats(c, a.book_id))
+            run_read(core, move |c| commands::chats::list_chats(c, a.book_id))
         },
         "list_all_chats" => |core, args| {
             let a: ListAllChatsArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::chats::list_all_chats(c, a.search, a.book_id, a.cursor, a.limit)
             })
         },
         "get_chat_counts" => |core, _args| {
-            run_blocking(core, commands::chats::get_chat_counts)
+            run_read(core, commands::chats::get_chat_counts)
         },
         "get_chat" => |core, args| {
             let a: ChatIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::chats::get_chat(c, a.chat_id))
+            run_read(core, move |c| commands::chats::get_chat(c, a.chat_id))
         },
         "delete_chat" => |core, args| {
             let a: ChatIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| commands::chats::delete_chat(c, a.chat_id))
+            let chat_id = a.chat_id;
+            let sql_chat_id = chat_id.clone();
+            let rx = core.write_queue.submit(Arc::clone(&core), move |c| {
+                commands::chats::do_delete_chat(&sql_chat_id, &c.db)
+            });
+            Box::pin(async move {
+                rx.await
+                    .map_err(|_| AppError::Other("Ordered write task cancelled".into()))??;
+                // Run on the Tokio side so `Handle::try_current()` can send `thread/unsubscribe`.
+                core.codex.forget_chat(&chat_id);
+                to_json(())
+            })
         },
         "rename_chat" => |core, args| {
             let a: RenameChatArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::chats::rename_chat(c, a.chat_id, a.title)
             })
         },
         "list_chat_messages" => |core, args| {
             let a: ChatIdArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_read(core, move |c| {
                 commands::chats::list_chat_messages(c, a.chat_id)
             })
         },
         "save_chat_message" => |core, args| {
             let a: SaveChatMessageArgs = parse_args(args)?;
-            run_blocking(core, move |c| {
+            run_ordered(core, move |c| {
                 commands::chats::save_chat_message(
                     c,
                     a.chat_id,

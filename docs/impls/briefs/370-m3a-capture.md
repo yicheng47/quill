@@ -1,0 +1,25 @@
+# 370 M3a — Capture library edits in SQLite
+
+## Starting point
+
+Part of [#370](https://github.com/yicheng47/quill/issues/370). Use the existing `feat/370-m3a-capture` branch in `/Volumes/samsung/repos/yicheng47/quill/.worktrees/feat-370-m3a-capture`, from `origin/main` at `35f8a81873d8737acc1042581f95ad9912252705`. [M2b](https://github.com/yicheng47/quill/pull/381) is merged. Read [AGENTS.md](../../../AGENTS.md), the [spec](../../features/370-library-sync.md), [M3 local history](../370-library-sync.md#capture-every-local-edit), [task boundaries](../370-library-sync/plan.md), and [validation guide](../../tests/README.md). This PR covers M3a only.
+
+## Outcome
+
+A synced library must never have a durable edit without its corresponding history, even when desktop and standalone MCP race, the app is closed or a previously linked library is offline. Prove this on temporary libraries with sync disabled for users. Keep the default local library usable without any account. Keep all provider access, publication, UI, legacy import and iPhone changes out of this PR.
+
+1. Add the next migration after 014 and register it in `crates/quill-core/src/db.rs`. Preserve shipped migrations, existing data, `device.json` and legacy sync rows. Keep local writer identity, counter, versions, deletion coverage and dirty revisions separate from future destination-bound transfers. Reuse `sync/merge/`. Keep storage incremental and avoid rewriting the entire replica on a page turn.
+2. Give a replica its own writer UUID and a local installation token excluded from backup. Detect missing or mismatched identity and rotate safely without losing unpublished revisions or their causal bases. Remote fork detection belongs to M3b. Keep MCP open-only and read-only behavior intact. Only the desktop migrates. Handle an existing pre-upgrade database without partial writes.
+3. Route all synced mutations through the same immediate transaction as the user edit and counter allocation. Inspect `commands/{books,bookmarks,vocab,collections,chats}.rs`, `mcp/{stdio,tools/}` and any other writers. Include batch edits, review counters, status and locator changes, final position, deletes and cascades. No-op edits create no revision. Capture enough information before deleting a parent to preserve M2b semantics. Exclude local paths, derived page counts, settings, secrets and translations. Keep hashing and file I/O outside the write lock.
+4. Provide a testable initial capture path that preserves existing IDs, covers, references and edits occurring during capture. A disconnected library continues recording changes for reconnect. A never-linked library stays local. Do not alter visible behavior, enable cloud access or silently migrate legacy iCloud data.
+
+## Checks and handoff
+
+- Coder tests fresh and populated upgrades including retained legacy tables, idempotent restart, failed transaction rollback, multiple connections and real MCP writes with desktop closed. Exercise interleaved edits during initial capture, restored writer identity, all domain writes plus no-ops, the last page turn, and delete while disconnected across restart. Assert history and visible rows together. Check the 28 M2 fixtures, `cargo test --workspace` and `cargo clippy --workspace -- -D warnings`. Run relevant JS checks if touched.
+- Reviewer verifies the mutation inventory, transactional boundaries, migration safety, writer isolation, performance of frequent saves and privacy. Hand the reviewed commit and test evidence to QA before push.
+- This migration touches the library and shared write paths, so use the [full applicable regression suite](../../tests/regression/README.md) with sync off. QA lists the selected cases and reasons before running. On Mac cover LIB-01–09, RDR-01–11, AI-01–07, VOC-01, SET-02–04, MCP-01–02 and APP-01–06 in their designated environments. Emphasize upgrade of a populated dev library, reopen and MCP-02 while open. Record measurements where applicable. Use only development data for dev cases, back up and restore it, and serialize live app access with other missions. No access to the installed library. Signed cases require isolated test accounts or VMs. No retired cases.
+- Record evidence, failures, retry results and environment gaps per the validation guide. The operator coordinates the Windows subset on the same reviewed candidate and any outstanding signed prerequisites. Report an unavailable check precisely and never count it as passed. After local review and applicable QA, hand off the exact commit for any cross-host validation. Leave all outstanding checks visible and never merge. Include `core-review` and `risk-high`. Keep #370 open.
+
+## Authorization
+
+Jason delegated #370 to the operator with the Neon trio. This crew may commit on its branch, push the reviewed candidate for cross-host checks after local QA, open a non-draft PR against `main` after clean review and QA and drive CI green. Fold the brief into the work. The operator handles merges, cleanup and further missions. No release.

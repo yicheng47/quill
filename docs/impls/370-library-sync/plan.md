@@ -105,6 +105,8 @@ Track these in [quill-ios](https://github.com/yicheng47/quill-ios). Pin each fix
 
 Prepare a candidate that exposes the opt-in flow on supported Macs. Run the full applicable [regression suite](../../tests/regression/README.md) and the [M6 device matrix](../370-library-sync.md#m6--qualify-the-icloud-release) before that change lands. Use corpus files 01 and 05 and compare file digests, reading state and annotations after both devices restart. Replay the legacy upgrade and failure cases on isolated signed builds. Record the 359-book results and retained storage cost.
 
+After the iCloud implementation is complete, run the entire active Windows smoke suite on the integrated M6 candidate with sync off. Include the [remaining Windows checks from M3a](../../tests/runs/370-m3a-capture-win.md), including a populated upgrade from schema 014, rapid close and quit in both reader formats, and a restart with no pending uploads. Record the candidate, environment, failures, retries and evidence in the qualification run. Complete the [deferred Mac checks](../../tests/runs/370-m3a-capture-mac.md#2026-12-27--qualification-handoff) in isolated test environments. Keep M4a’s signed iCloud access check separate.
+
 Promote the repeatable checks for round trips, concurrent edits, interrupted transfers, account isolation and legacy recovery into the regression suite starting at SYN-05. Update the README, architecture and privacy docs with verified pairings, storage behavior and recovery limits. If I3 is pending, a Mac-only launch needs a separate rollout decision. Keep the upgrade warning until recovery passes. A failed required check blocks that pairing. A clean candidate is ready for release review.
 
 ## M7 — Google Drive after iCloud ships

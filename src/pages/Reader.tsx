@@ -1012,9 +1012,40 @@ export default function Reader() {
         setChapters(chs);
       }
 
+      // Track whether a relocate stems from initial layout or non-navigational
+      // reflow ("anchor") so reopening a book never overwrites Finished status
+      // or emits a spurious sync edit, while deliberate navigation still saves.
+      let initializingView = true;
+      let hasDeliberatelyNavigated = false;
+      let initialLayoutCfi: string | null = null;
+      let lastRendererReason: string | undefined;
+      view.renderer?.addEventListener?.(
+        "relocate",
+        ((ev: CustomEvent) => {
+          lastRendererReason = ev.detail?.reason;
+        }) as EventListener,
+        { capture: true },
+      );
+
       // Listen for location changes
       view.addEventListener("relocate", ((e: CustomEvent) => {
-        const { fraction, location, section, tocItem, cfi, time } = e.detail;
+        const { fraction, location, section, tocItem, cfi, time, reason } = e.detail;
+        const effectiveReason = lastRendererReason ?? reason;
+        lastRendererReason = undefined;
+
+        const isInitialOrLayout =
+          initializingView ||
+          effectiveReason === "anchor" ||
+          (!hasDeliberatelyNavigated &&
+            initialLayoutCfi !== null &&
+            cfi === initialLayoutCfi);
+        if (isInitialOrLayout) {
+          if (!hasDeliberatelyNavigated && typeof cfi === "string") {
+            initialLayoutCfi = cfi;
+          }
+        } else {
+          hasDeliberatelyNavigated = true;
+        }
 
         const pct = Math.round((fraction ?? 0) * 100);
         setProgress(pct);
@@ -1042,7 +1073,7 @@ export default function Reader() {
         }
 
         if (bookId) {
-          updateReadingProgress(bookId, pct, cfi).catch(() => {});
+          updateReadingProgress(bookId, pct, cfi, isInitialOrLayout).catch(() => {});
         }
       }) as EventListener);
 
@@ -1224,7 +1255,11 @@ export default function Reader() {
 
       const startCfi = currentCfiRef.current || book.current_cfi;
       const startLocation: string | undefined = startCfi || undefined;
-      await view.init({ lastLocation: startLocation, showTextStart: !startLocation });
+      try {
+        await view.init({ lastLocation: startLocation, showTextStart: !startLocation });
+      } finally {
+        initializingView = false;
+      }
 
       if (cancelled) {
         disposeEffectView();
@@ -1343,7 +1378,12 @@ export default function Reader() {
         setCurrentChapterIndex(payload.chapterIndex);
       }
       if (bookId && payload.cfi) {
-        updateReadingProgress(bookId, pct, payload.cfi).catch(() => {});
+        updateReadingProgress(
+          bookId,
+          pct,
+          payload.cfi,
+          Boolean(payload.isInitialLayout),
+        ).catch(() => {});
       }
     },
     [bookId],
