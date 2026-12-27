@@ -908,11 +908,8 @@ export default function Reader() {
     let cancelled = false;
     let effectView: FoliateView | null = null;
     let effectHandle: ReaderViewerHandle | null = null;
-    let cleanupRendererRelocateCapture: (() => void) | null = null;
 
     const disposeEffectView = () => {
-      cleanupRendererRelocateCapture?.();
-      cleanupRendererRelocateCapture = null;
       const target = effectView;
       if (!target) return;
       if (foliateViewRef.current === target) {
@@ -1022,27 +1019,13 @@ export default function Reader() {
       let hasDeliberatelyNavigated = false;
       let initialLayoutCfi: string | null = null;
       let lastRendererReason: string | undefined;
-      const renderer = view.renderer as (EventTarget & Node) | undefined;
-      const rendererRoot = (view as unknown as HTMLElement).shadowRoot;
-      if (renderer && rendererRoot && rendererRoot.contains(renderer)) {
-        // Capture on the ancestor shadowRoot so CAPTURING_PHASE observes
-        // `ev.detail.reason` strictly BEFORE `view.js`'s AT_TARGET listener on
-        // `view.renderer` emits `view`'s stripped `relocate` event.
-        const onCaptureRendererRelocate: EventListener = (ev: Event) => {
-          if (ev.target === renderer) {
-            lastRendererReason = (ev as CustomEvent).detail?.reason;
-          }
-        };
-        const onClearRendererRelocate: EventListener = () => {
-          lastRendererReason = undefined;
-        };
-        rendererRoot.addEventListener("relocate", onCaptureRendererRelocate, { capture: true });
-        renderer.addEventListener("relocate", onClearRendererRelocate);
-        cleanupRendererRelocateCapture = () => {
-          rendererRoot.removeEventListener("relocate", onCaptureRendererRelocate, { capture: true });
-          renderer.removeEventListener("relocate", onClearRendererRelocate);
-        };
-      }
+      view.renderer?.addEventListener?.(
+        "relocate",
+        ((ev: CustomEvent) => {
+          lastRendererReason = ev.detail?.reason;
+        }) as EventListener,
+        { capture: true },
+      );
 
       // Listen for location changes
       view.addEventListener("relocate", ((e: CustomEvent) => {
@@ -1050,10 +1033,17 @@ export default function Reader() {
         const effectiveReason = lastRendererReason ?? reason;
         lastRendererReason = undefined;
 
+        const isExplicitNavigation =
+          effectiveReason === "navigation" ||
+          effectiveReason === "page" ||
+          effectiveReason === "scroll" ||
+          effectiveReason === "snap" ||
+          effectiveReason === "selection";
         const isInitialOrLayout =
           initializingView ||
           effectiveReason === "anchor" ||
-          (!hasDeliberatelyNavigated &&
+          (!isExplicitNavigation &&
+            !hasDeliberatelyNavigated &&
             initialLayoutCfi !== null &&
             cfi === initialLayoutCfi);
         if (isInitialOrLayout) {
