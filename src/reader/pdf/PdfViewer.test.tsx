@@ -1516,4 +1516,57 @@ describe("PdfViewer", () => {
       darkSpy.mockRestore();
     }
   });
+
+  it("marks initial open and layout rebuilds as isInitialLayout while leaving deliberate navigation unmarked", async () => {
+    const mock = createMockPdf({ numPages: 10 });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      initialCfi: null,
+      initialProgress: 100,
+      readingMode: "paginated",
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+
+    await act(async () => {
+      root.render(<PdfViewer ref={viewerRef} {...props} />);
+    });
+    await flushAsync();
+
+    // Opening an unopened Finished PDF (NULL CFI, 100% progress) lands on page 10 as initial layout.
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p10",
+        fraction: 1,
+        pageInfo: { current: 10, total: 10 },
+        isInitialLayout: true,
+      }),
+    );
+
+    // Changing readingMode triggers a layout rebuild, still marked as initial/layout.
+    await act(async () => {
+      root.render(<PdfViewer ref={viewerRef} {...props} readingMode="scrolling" />);
+    });
+    await flushAsync();
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p10",
+        isInitialLayout: true,
+      }),
+    );
+
+    // Deliberate navigation (e.g. stepping back to page 9 or jumping to page 1) omits isInitialLayout.
+    await act(async () => {
+      await viewerRef.current!.prev();
+    });
+    await flushAsync();
+    const relocateCalls = vi.mocked(props.onRelocate).mock.calls;
+    const lastCall = relocateCalls[relocateCalls.length - 1]?.[0];
+    expect(lastCall).toEqual(
+      expect.objectContaining({
+        cfi: "pdf:v1:p9",
+        pageInfo: { current: 9, total: 10 },
+      }),
+    );
+    expect(lastCall?.isInitialLayout).toBeUndefined();
+  });
 });

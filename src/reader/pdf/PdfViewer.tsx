@@ -819,7 +819,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     return rows[result] ?? null;
   };
 
-  const emitRelocateForPage = (page: number, force = false) => {
+  const emitRelocateForPage = (page: number, force = false, isInitialLayout = false) => {
     const eng = engineRef.current;
     const pdf = eng.pdf;
     if (!pdf || eng.closed) return;
@@ -850,6 +850,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
       spreadRange,
       chapterIndex: chapterIdx,
       timeLeftMinutes: null,
+      ...(isInitialLayout ? { isInitialLayout: true } : {}),
     });
   };
 
@@ -1099,6 +1100,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     pageNumber: number,
     anchor?: PdfJumpAnchor | null,
     pageProxy?: PDFPageProxy | null,
+    isInitialLayout = false,
   ) => {
     const eng = engineRef.current;
     const scroller = scrollerRef.current;
@@ -1138,7 +1140,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
       if (scaleChanged) {
         centerHorizontalOverflow();
       }
-      emitRelocateForPage(pageNumber, true);
+      emitRelocateForPage(pageNumber, true, isInitialLayout);
       return;
     }
 
@@ -1158,7 +1160,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     scroller.scrollTop = targetTop;
     eng.programmaticScrollLock = { scrollTop: scroller.scrollTop };
     sweepVirtualization();
-    emitRelocateForPage(pageNumber, true);
+    emitRelocateForPage(pageNumber, true, isInitialLayout);
   };
 
   const captureScrollAnchor = (): { page: number; ratio: number } | null => {
@@ -1302,7 +1304,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     },
   });
 
-  const rebuildRows = (targetPage: number) => {
+  const rebuildRows = (targetPage: number, isInitialLayout = false) => {
     const eng = engineRef.current;
     const content = contentRef.current;
     if (!content || !eng.pdf || !eng.scheduler || !eng.selectionController || eng.closed) return;
@@ -1390,7 +1392,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
       renderPaginatedRowIntoDom(eng.currentRowIndex);
     }
 
-    scrollToPageLocation(clampedPage);
+    scrollToPageLocation(clampedPage, null, null, isInitialLayout);
     centerHorizontalOverflow();
   };
 
@@ -1851,7 +1853,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
 
       // Mount row placeholders and jump to initial page (respecting vertical rect if present).
       eng.appliedZoom = zoomRef.current;
-      rebuildRows(startPage);
+      rebuildRows(startPage, true);
       if (initialCfiRef.current) {
         const parsedInitial = parsePdfLocator(initialCfiRef.current);
         if (parsedInitial?.kind === "range" && parsedInitial.pages[0]?.rects[0]) {
@@ -1859,6 +1861,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
             startPage,
             { kind: "rect", rect: parsedInitial.pages[0].rects[0] },
             probedPages.get(startPage) ?? null,
+            true,
           );
         }
       }
@@ -1893,7 +1896,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
           eng.outlineEntries = resolvedEntries;
           const activeChapter = chapterIndexForPage(eng.currentPage);
           if (activeChapter !== eng.lastChapterIndex) {
-            emitRelocateForPage(eng.currentPage, true);
+            emitRelocateForPage(eng.currentPage, true, true);
           }
         })();
       }
@@ -1917,7 +1920,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng.pdf || eng.closed || eng.rows.length === 0) return;
-    rebuildRows(eng.currentPage);
+    rebuildRows(eng.currentPage, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [readingMode, pageColumns]);
 

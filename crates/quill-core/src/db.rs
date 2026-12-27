@@ -20,6 +20,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (12, include_str!("../migrations/012_vocab_context_explanation.sql")),
     (13, include_str!("../migrations/013_covers_in_db.sql")),
     (14, include_str!("../migrations/014_chats_pagination_index.sql")),
+    (15, include_str!("../migrations/015_sync_local_history.sql")),
 ];
 
 /// SQLite handle for the local library database.
@@ -97,6 +98,7 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         let data_dir = db_path
             .parent()
             .unwrap_or_else(|| Path::new(""))
@@ -121,7 +123,7 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
         let data_dir = db_path
             .parent()
             .unwrap_or_else(|| Path::new(""))
@@ -149,7 +151,7 @@ impl Db {
 
         // WAL mode lets concurrent readers (read_conn and the stdio MCP
         // subprocess) coexist with the single writer without blocking.
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=OFF;")?;
 
         Self::run_migrations(&conn)?;
 
@@ -170,15 +172,61 @@ impl Db {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )?;
+        read_conn.execute_batch("PRAGMA busy_timeout=5000;")?;
 
-        Ok((
-            Self {
-                conn: Arc::new(Mutex::new(conn)),
-                read_conn: Arc::new(Mutex::new(read_conn)),
-                data_dir: app_data_dir.to_path_buf(),
-            },
-            needs_cover_backfill,
-        ))
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
+            data_dir: app_data_dir.to_path_buf(),
+        };
+
+        // Ensure replica writer identity & backup-excluded local installation
+        // token exist, rotating safely if restored from backup or mismatched.
+        crate::sync::identity::ensure_or_rotate_identity(&db)?;
+
+        Ok((db, needs_cover_backfill))
+    }
+
+    fn apply_migration(conn: &Connection, version: i64, sql: &str) -> AppResult<()> {
+        if version >= 15 {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let res = (|| -> AppResult<()> {
+                conn.execute_batch(sql)?;
+                conn.execute("DELETE FROM schema_version", [])?;
+                conn.execute(
+                    "INSERT INTO schema_version (version) VALUES (?1)",
+                    params![version],
+                )?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT;")?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    log::error!("db: migration {version} failed: {e}");
+                    return Err(e);
+                }
+            }
+        }
+
+        // ALTER TABLE migrations may fail if column already exists
+        if version == 4 || version == 5 || version == 13 {
+            let _ = conn.execute_batch(sql);
+        } else if let Err(e) = conn.execute_batch(sql) {
+            log::error!("db: migration {version} failed: {e}");
+            return Err(e.into());
+        }
+        // Advance schema_version per migration, so a failure in a later
+        // migration doesn't force successful earlier ones to re-run.
+        conn.execute("DELETE FROM schema_version", [])?;
+        conn.execute(
+            "INSERT INTO schema_version (version) VALUES (?1)",
+            params![version],
+        )?;
+        Ok(())
     }
 
     fn run_migrations(conn: &Connection) -> AppResult<()> {
@@ -195,20 +243,7 @@ impl Db {
         for &(version, sql) in MIGRATIONS {
             if version > current {
                 log::info!("db: applying migration {version}");
-                // ALTER TABLE migrations may fail if column already exists
-                if version == 4 || version == 5 || version == 13 {
-                    let _ = conn.execute_batch(sql);
-                } else if let Err(e) = conn.execute_batch(sql) {
-                    log::error!("db: migration {version} failed: {e}");
-                    return Err(e.into());
-                }
-                // Advance schema_version per migration, so a failure in a later
-                // migration doesn't force successful earlier ones to re-run.
-                conn.execute("DELETE FROM schema_version", [])?;
-                conn.execute(
-                    "INSERT INTO schema_version (version) VALUES (?1)",
-                    params![version],
-                )?;
+                Self::apply_migration(conn, version, sql)?;
                 current = version;
             }
         }
@@ -268,16 +303,7 @@ impl Db {
                 break;
             }
             if version > current {
-                if version == 4 || version == 5 || version == 13 {
-                    let _ = conn.execute_batch(sql);
-                } else {
-                    conn.execute_batch(sql)?;
-                }
-                conn.execute("DELETE FROM schema_version", [])?;
-                conn.execute(
-                    "INSERT INTO schema_version (version) VALUES (?1)",
-                    params![version],
-                )?;
+                Self::apply_migration(conn, version, sql)?;
                 current = version;
             }
         }
@@ -511,7 +537,7 @@ mod tests {
         let conn = db.conn.lock().unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
     }
 
     #[test]
@@ -537,6 +563,17 @@ mod tests {
         assert!(tables.contains(&"_replay_state".to_string()));
         assert!(tables.contains(&"_tombstones".to_string()));
         assert!(tables.contains(&"_pending_publish".to_string()));
+        assert!(tables.contains(&"sync_local_state".to_string()));
+        assert!(tables.contains(&"sync_books".to_string()));
+        assert!(tables.contains(&"sync_reading_states".to_string()));
+        assert!(tables.contains(&"sync_highlights".to_string()));
+        assert!(tables.contains(&"sync_bookmarks".to_string()));
+        assert!(tables.contains(&"sync_vocab_words".to_string()));
+        assert!(tables.contains(&"sync_collections".to_string()));
+        assert!(tables.contains(&"sync_collection_memberships".to_string()));
+        assert!(tables.contains(&"sync_chats".to_string()));
+        assert!(tables.contains(&"sync_chat_messages".to_string()));
+        assert!(tables.contains(&"sync_dirty_revisions".to_string()));
     }
 
     #[test]
@@ -547,7 +584,7 @@ mod tests {
         Db::run_migrations_on(&conn).unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
     }
 
     #[test]

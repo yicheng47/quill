@@ -51,6 +51,7 @@ export interface ViewerRelocatePayload {
   spreadRange?: { start: number; end: number } | null;
   chapterIndex?: number;
   timeLeftMinutes?: number | null;
+  isInitialLayout?: boolean;
 }
 
 export interface ViewerSelectionContextMenuPayload {

@@ -1,12 +1,13 @@
 use std::path::Path;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::books::cover_blob_to_data_uri;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::host::Core;
+use crate::sync::capture::with_synced_tx;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Bookmark {
@@ -53,40 +54,65 @@ pub struct HighlightCounts {
     pub books: Vec<HighlightBookSummary>,
 }
 
-pub fn add_bookmark(
-    core: &Core,
-    book_id: String,
-    cfi: String,
-    label: Option<String>,
+pub(crate) fn do_add_bookmark(
+    book_id: &str,
+    cfi: &str,
+    label: Option<&str>,
+    db: &Db,
 ) -> AppResult<Bookmark> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
 
     let bookmark = Bookmark {
         id: id.clone(),
-        book_id: book_id.clone(),
-        cfi: cfi.clone(),
-        label: label.clone(),
+        book_id: book_id.to_string(),
+        cfi: cfi.to_string(),
+        label: label.map(str::to_string),
         created_at: now,
         updated_at: now,
     };
 
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let book_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |r| r.get(0),
+        )?;
+        if !book_exists {
+            return Err(AppError::Other(format!("Book not found: {book_id}")));
+        }
         tx.execute(
             "INSERT INTO bookmarks (id, book_id, cfi, label, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
             params![id, book_id, cfi, label, now],
         )?;
+        ctx.record_bookmark_created(tx, &id, book_id, cfi, label, now)?;
         Ok(())
     })?;
 
     Ok(bookmark)
 }
 
-pub fn remove_bookmark(core: &Core, id: String) -> AppResult<()> {
-    core.db.with_tx(|tx| {
-        tx.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+pub fn add_bookmark(
+    core: &Core,
+    book_id: String,
+    cfi: String,
+    label: Option<String>,
+) -> AppResult<Bookmark> {
+    do_add_bookmark(&book_id, &cfi, label.as_deref(), &core.db)
+}
+
+pub(crate) fn do_remove_bookmark(id: &str, db: &Db) -> AppResult<()> {
+    with_synced_tx(db, |tx, ctx| {
+        let deleted = tx.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        if deleted > 0 {
+            ctx.record_bookmark_deleted(tx, id)?;
+        }
         Ok(())
     })
+}
+
+pub fn remove_bookmark(core: &Core, id: String) -> AppResult<()> {
+    do_remove_bookmark(&id, &core.db)
 }
 
 /// Shared query helper. Same shape as `list_bookmarks` — both the app
@@ -116,6 +142,64 @@ pub fn list_bookmarks(core: &Core, book_id: String) -> AppResult<Vec<Bookmark>> 
     query_bookmarks(&core.db, &book_id)
 }
 
+pub(crate) fn do_add_highlight(
+    book_id: &str,
+    cfi_range: &str,
+    color: Option<&str>,
+    note: Option<&str>,
+    text_content: Option<&str>,
+    db: &Db,
+) -> AppResult<Highlight> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let color = color.unwrap_or("yellow").to_string();
+    let note = note.filter(|s| !s.is_empty()).map(str::to_string);
+
+    log::debug!("highlights: add_highlight book_id={book_id} color={color}");
+
+    let highlight = Highlight {
+        id: id.clone(),
+        book_id: book_id.to_string(),
+        cfi_range: cfi_range.to_string(),
+        color: color.clone(),
+        note: note.clone(),
+        text_content: text_content.map(str::to_string),
+        created_at: now,
+        updated_at: now,
+        book_title: None,
+        book_author: None,
+    };
+
+    with_synced_tx(db, |tx, ctx| {
+        let book_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |r| r.get(0),
+        )?;
+        if !book_exists {
+            return Err(AppError::Other(format!("Book not found: {book_id}")));
+        }
+        tx.execute(
+            "INSERT INTO highlights (id, book_id, cfi_range, color, note, text_content, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![id, book_id, cfi_range, color, note, text_content, now],
+        )?;
+        ctx.record_highlight_created(
+            tx,
+            &id,
+            book_id,
+            cfi_range,
+            &color,
+            note.as_deref(),
+            text_content,
+            now,
+        )?;
+        Ok(())
+    })?;
+
+    Ok(highlight)
+}
+
 pub fn add_highlight(
     core: &Core,
     book_id: String,
@@ -124,42 +208,28 @@ pub fn add_highlight(
     note: Option<String>,
     text_content: Option<String>,
 ) -> AppResult<Highlight> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().timestamp_millis();
-    let color = color.unwrap_or_else(|| "yellow".to_string());
+    do_add_highlight(
+        &book_id,
+        &cfi_range,
+        color.as_deref(),
+        note.as_deref(),
+        text_content.as_deref(),
+        &core.db,
+    )
+}
 
-    log::debug!("highlights: add_highlight book_id={book_id} color={color}");
-
-    let highlight = Highlight {
-        id: id.clone(),
-        book_id: book_id.clone(),
-        cfi_range: cfi_range.clone(),
-        color: color.clone(),
-        note: note.clone(),
-        text_content: text_content.clone(),
-        created_at: now,
-        updated_at: now,
-        book_title: None,
-        book_author: None,
-    };
-
-    core.db.with_tx(|tx| {
-        tx.execute(
-            "INSERT INTO highlights (id, book_id, cfi_range, color, note, text_content, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            params![id, book_id, cfi_range, color, note, text_content, now],
-        )?;
+pub(crate) fn do_remove_highlight(id: &str, db: &Db) -> AppResult<()> {
+    with_synced_tx(db, |tx, ctx| {
+        let deleted = tx.execute("DELETE FROM highlights WHERE id = ?1", params![id])?;
+        if deleted > 0 {
+            ctx.record_highlight_deleted(tx, id)?;
+        }
         Ok(())
-    })?;
-
-    Ok(highlight)
+    })
 }
 
 pub fn remove_highlight(core: &Core, id: String) -> AppResult<()> {
-    core.db.with_tx(|tx| {
-        tx.execute("DELETE FROM highlights WHERE id = ?1", params![id])?;
-        Ok(())
-    })
+    do_remove_highlight(&id, &core.db)
 }
 
 /// Shared query helper. Mirror of `list_highlights` for the MCP
@@ -335,26 +405,63 @@ pub fn get_highlight_counts(core: &Core) -> AppResult<HighlightCounts> {
     query_highlight_counts(&core.db)
 }
 
-pub fn update_highlight_note(core: &Core, id: String, note: String) -> AppResult<()> {
+pub(crate) fn do_update_highlight_note(id: &str, note: &str, db: &Db) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
+    let next_note = (!note.is_empty()).then(|| note.to_string());
+    with_synced_tx(db, |tx, ctx| {
+        let existing: Option<Option<String>> = tx
+            .query_row(
+                "SELECT note FROM highlights WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_note) = existing else {
+            return Ok(());
+        };
+        if cur_note == next_note {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE highlights SET note = ?1, updated_at = ?2 WHERE id = ?3",
-            params![note, now, id],
+            params![next_note, now, id],
         )?;
+        ctx.record_highlight_note(tx, id, next_note.clone())?;
+        Ok(())
+    })
+}
+
+pub fn update_highlight_note(core: &Core, id: String, note: String) -> AppResult<()> {
+    do_update_highlight_note(&id, &note, &core.db)
+}
+
+pub(crate) fn do_update_highlight_color(id: &str, color: &str, db: &Db) -> AppResult<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    with_synced_tx(db, |tx, ctx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT color FROM highlights WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_color) = existing else {
+            return Ok(());
+        };
+        if cur_color == color {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE highlights SET color = ?1, updated_at = ?2 WHERE id = ?3",
+            params![color, now, id],
+        )?;
+        ctx.record_highlight_color(tx, id, color.to_string())?;
         Ok(())
     })
 }
 
 pub fn update_highlight_color(core: &Core, id: String, color: String) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
-        tx.execute(
-            "UPDATE highlights SET color = ?1, updated_at = ?2 WHERE id = ?3",
-            params![color, now, id],
-        )?;
-        Ok(())
-    })
+    do_update_highlight_color(&id, &color, &core.db)
 }
 
 #[cfg(test)]

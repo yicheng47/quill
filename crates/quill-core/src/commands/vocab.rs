@@ -2,8 +2,10 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::host::Core;
+use crate::sync::capture::{parse_vocab_mastery, with_synced_tx};
+use crate::sync::merge::VocabMastery;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VocabWord {
@@ -80,22 +82,24 @@ fn row_to_vocab_with_book(row: &rusqlite::Row) -> rusqlite::Result<VocabWord> {
 
 const SELECT_COLS: &str = "id, book_id, word, definition, context_sentence, cfi, mastery, review_count, next_review_at, created_at, updated_at, context_explanation";
 
-pub fn add_vocab_word(
-    core: &Core,
-    book_id: String,
-    word: String,
-    definition: String,
-    context_sentence: Option<String>,
-    context_explanation: Option<String>,
-    cfi: Option<String>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn do_add_vocab_word(
+    book_id: &str,
+    word: &str,
+    definition: &str,
+    context_sentence: Option<&str>,
+    context_explanation: Option<&str>,
+    cfi: Option<&str>,
+    db: &Db,
 ) -> AppResult<VocabWord> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
 
     let word = word.trim().to_string();
     let word_lower = word.to_lowercase();
-    let cfi = non_empty_trimmed(cfi.as_deref()).map(str::to_string);
-    let context_sentence = non_empty_trimmed(context_sentence.as_deref()).map(str::to_string);
+    let cfi = non_empty_trimmed(cfi).map(str::to_string);
+    let context_sentence = non_empty_trimmed(context_sentence).map(str::to_string);
+    let context_explanation = context_explanation.map(str::to_string);
 
     log::debug!("vocab: add_vocab_word book_id={book_id} word={word:?}");
 
@@ -103,7 +107,15 @@ pub fn add_vocab_word(
     // falling back to (book_id, lemma, context_sentence) when incoming cfi is
     // absent (matching rows with or without stored cfi) — using Unicode
     // case-folding matching JS trim().toLowerCase().
-    let vocab = core.db.with_tx(|tx| {
+    let vocab = with_synced_tx(db, |tx, ctx| {
+        let book_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |r| r.get(0),
+        )?;
+        if !book_exists {
+            return Err(AppError::Other(format!("Book not found: {book_id}")));
+        }
         let candidates: Vec<VocabWord> = if let Some(cfi_val) = cfi.as_deref() {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {} FROM vocab_words WHERE book_id = ?1 AND TRIM(cfi) = ?2",
@@ -144,11 +156,25 @@ pub fn add_vocab_word(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'new', 0, NULL, ?8, ?8)",
             params![id, book_id, word, definition, context_sentence, context_explanation, cfi, now],
         )?;
+        ctx.record_vocab_created(
+            tx,
+            &id,
+            book_id,
+            &word,
+            definition,
+            context_sentence.as_deref(),
+            context_explanation.as_deref(),
+            cfi.as_deref(),
+            VocabMastery::New,
+            None,
+            0,
+            now,
+        )?;
         Ok(VocabWord {
             id: id.clone(),
-            book_id: book_id.clone(),
+            book_id: book_id.to_string(),
             word: word.clone(),
-            definition: definition.clone(),
+            definition: definition.to_string(),
             context_sentence: context_sentence.clone(),
             context_explanation: context_explanation.clone(),
             cfi: cfi.clone(),
@@ -164,11 +190,38 @@ pub fn add_vocab_word(
     Ok(vocab)
 }
 
-pub fn remove_vocab_word(core: &Core, id: String) -> AppResult<()> {
-    core.db.with_tx(|tx| {
-        tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
+pub fn add_vocab_word(
+    core: &Core,
+    book_id: String,
+    word: String,
+    definition: String,
+    context_sentence: Option<String>,
+    context_explanation: Option<String>,
+    cfi: Option<String>,
+) -> AppResult<VocabWord> {
+    do_add_vocab_word(
+        &book_id,
+        &word,
+        &definition,
+        context_sentence.as_deref(),
+        context_explanation.as_deref(),
+        cfi.as_deref(),
+        &core.db,
+    )
+}
+
+pub(crate) fn do_remove_vocab_word(id: &str, db: &Db) -> AppResult<()> {
+    with_synced_tx(db, |tx, ctx| {
+        let deleted = tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
+        if deleted > 0 {
+            ctx.record_vocab_deleted(tx, id)?;
+        }
         Ok(())
     })
+}
+
+pub fn remove_vocab_word(core: &Core, id: String) -> AppResult<()> {
+    do_remove_vocab_word(&id, &core.db)
 }
 
 pub(crate) fn query_vocab_words(db: &Db, book_id: &str) -> AppResult<Vec<VocabWord>> {
@@ -269,13 +322,13 @@ pub fn check_vocab_lemma(
     })
 }
 
-pub fn remove_vocab_lemma(core: &Core, word: String) -> AppResult<usize> {
+pub(crate) fn do_remove_vocab_lemma(word: &str, db: &Db) -> AppResult<usize> {
     let target_lower = word.trim().to_lowercase();
     if target_lower.is_empty() {
         return Ok(0);
     }
-    core.db.with_tx(|tx| {
-        let ids: Vec<String> = {
+    with_synced_tx(db, |tx, ctx| {
+        let mut ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id, word FROM vocab_words")?;
             let rows = stmt
                 .query_map([], |row| {
@@ -287,11 +340,19 @@ pub fn remove_vocab_lemma(core: &Core, word: String) -> AppResult<usize> {
                 .map(|(id, _)| id)
                 .collect()
         };
+        ids.sort();
         for id in &ids {
-            tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
+            let deleted = tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
+            if deleted > 0 {
+                ctx.record_vocab_deleted(tx, id)?;
+            }
         }
         Ok(ids.len())
     })
+}
+
+pub fn remove_vocab_lemma(core: &Core, word: String) -> AppResult<usize> {
+    do_remove_vocab_lemma(&word, &core.db)
 }
 
 pub fn list_all_vocab_words(core: &Core) -> AppResult<Vec<VocabWord>> {
@@ -305,20 +366,33 @@ pub fn list_all_vocab_words(core: &Core) -> AppResult<Vec<VocabWord>> {
     Ok(words)
 }
 
+pub(crate) fn do_update_vocab_mastery(
+    id: &str,
+    mastery: &str,
+    next_review_at: Option<i64>,
+    db: &Db,
+) -> AppResult<()> {
+    let parsed_mastery = parse_vocab_mastery(mastery)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    with_synced_tx(db, |tx, ctx| {
+        let updated = tx.execute(
+            "UPDATE vocab_words SET mastery = ?1, next_review_at = ?2, review_count = review_count + 1, updated_at = ?3 WHERE id = ?4",
+            params![parsed_mastery.as_str(), next_review_at, now, id],
+        )?;
+        if updated > 0 {
+            ctx.record_vocab_reviewed(tx, id, parsed_mastery, next_review_at)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn update_vocab_mastery(
     core: &Core,
     id: String,
     mastery: String,
     next_review_at: Option<i64>,
 ) -> AppResult<()> {
-    let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
-        tx.execute(
-            "UPDATE vocab_words SET mastery = ?1, next_review_at = ?2, review_count = review_count + 1, updated_at = ?3 WHERE id = ?4",
-            params![mastery, next_review_at, now, id],
-        )?;
-        Ok(())
-    })
+    do_update_vocab_mastery(&id, &mastery, next_review_at, &core.db)
 }
 
 pub(crate) fn query_vocab_due(db: &Db) -> AppResult<Vec<VocabWord>> {

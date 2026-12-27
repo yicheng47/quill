@@ -154,12 +154,22 @@ impl QuillCore {
     }
 
     #[napi]
-    pub async fn dispatch(&self, command: String, args_json: String) -> Result<String> {
-        let value = quill_core::dispatch(Arc::clone(&self.inner), &command, &args_json)
-            .await
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        serde_json::to_string(&value)
-            .map_err(|e| Error::from_reason(format!("Serialize dispatch result: {e}")))
+    pub fn dispatch<'env>(
+        &self,
+        env: &'env Env,
+        command: String,
+        args_json: String,
+    ) -> Result<PromiseRaw<'env, String>> {
+        // Submit synchronously on the JS main thread so ordered SQLite writes
+        // enqueue in exact IPC arrival order before entering the async pool.
+        let fut = quill_core::dispatch(Arc::clone(&self.inner), &command, &args_json);
+        env.spawn_future(async move {
+            let value = fut
+                .await
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            serde_json::to_string(&value)
+                .map_err(|e| Error::from_reason(format!("Serialize dispatch result: {e}")))
+        })
     }
 
     #[napi]
@@ -180,10 +190,11 @@ impl QuillCore {
         self.inner.log_dir.to_string_lossy().into_owned()
     }
 
-    /// Stop the child processes Quill started, such as the Codex app server.
+    /// Flush queued library writes and stop child processes such as the Codex
+    /// app server before the desktop app exits.
     #[napi]
     pub fn shutdown(&self) {
-        self.inner.codex.shutdown();
+        self.inner.shutdown();
     }
 }
 

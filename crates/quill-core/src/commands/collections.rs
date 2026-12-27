@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::host::Core;
+use crate::sync::capture::with_synced_tx;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Collection {
@@ -49,7 +50,7 @@ pub(crate) fn do_create_collection(name: &str, db: &Db) -> AppResult<Collection>
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
 
-    db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
         let max_order: i32 = tx
             .query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM collections",
@@ -62,6 +63,7 @@ pub(crate) fn do_create_collection(name: &str, db: &Db) -> AppResult<Collection>
             "INSERT INTO collections (id, name, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
             params![id, name, sort_order, now],
         )?;
+        ctx.record_collection_created(tx, &id, name, sort_order, now)?;
         Ok(Collection {
             id: id.clone(),
             name: name.to_string(),
@@ -79,11 +81,25 @@ pub fn create_collection(core: &Core, name: String) -> AppResult<Collection> {
 
 pub(crate) fn do_rename_collection(id: &str, name: &str, db: &Db) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT name FROM collections WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_name) = existing else {
+            return Ok(());
+        };
+        if cur_name == name {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE collections SET name = ?1, updated_at = ?2 WHERE id = ?3",
             params![name, now, id],
         )?;
+        ctx.record_collection_renamed(tx, id, name.to_string())?;
         Ok(())
     })
 }
@@ -93,7 +109,16 @@ pub fn rename_collection(core: &Core, id: String, name: String) -> AppResult<()>
 }
 
 pub(crate) fn do_delete_collection(id: &str, db: &Db) -> AppResult<()> {
-    db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        ctx.record_collection_deleted(tx, id)?;
         tx.execute(
             "DELETE FROM collection_books WHERE collection_id = ?1",
             params![id],
@@ -107,18 +132,36 @@ pub fn delete_collection(core: &Core, id: String) -> AppResult<()> {
     do_delete_collection(&id, &core.db)
 }
 
-pub fn reorder_collections(core: &Core, ids: Vec<String>) -> AppResult<()> {
+pub(crate) fn do_reorder_collections(ids: &[String], db: &Db) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
         for (i, id) in ids.iter().enumerate() {
             let sort_order = i as i32;
+            let cur_order: Option<i32> = tx
+                .query_row(
+                    "SELECT sort_order FROM collections WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cur_order) = cur_order else {
+                continue;
+            };
+            if cur_order == sort_order {
+                continue;
+            }
             tx.execute(
                 "UPDATE collections SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
                 params![sort_order, now, id],
             )?;
+            ctx.record_collection_sort_order(tx, id, sort_order)?;
         }
         Ok(())
     })
+}
+
+pub fn reorder_collections(core: &Core, ids: Vec<String>) -> AppResult<()> {
+    do_reorder_collections(&ids, &core.db)
 }
 
 pub(crate) fn do_add_book_to_collection(
@@ -127,11 +170,32 @@ pub(crate) fn do_add_book_to_collection(
     db: &Db,
 ) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    db.with_tx(|tx| {
-        tx.execute(
+    with_synced_tx(db, |tx, ctx| {
+        let col_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+            params![collection_id],
+            |r| r.get(0),
+        )?;
+        if !col_exists {
+            return Err(AppError::Other(format!(
+                "Collection not found: {collection_id}"
+            )));
+        }
+        let book_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |r| r.get(0),
+        )?;
+        if !book_exists {
+            return Err(AppError::Other(format!("Book not found: {book_id}")));
+        }
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO collection_books (collection_id, book_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
             params![collection_id, book_id, now],
         )?;
+        if inserted > 0 {
+            ctx.record_membership_added(tx, collection_id, book_id)?;
+        }
         Ok(())
     })
 }
@@ -149,11 +213,14 @@ pub(crate) fn do_remove_book_from_collection(
     book_id: &str,
     db: &Db,
 ) -> AppResult<()> {
-    db.with_tx(|tx| {
-        tx.execute(
+    with_synced_tx(db, |tx, ctx| {
+        let deleted = tx.execute(
             "DELETE FROM collection_books WHERE collection_id = ?1 AND book_id = ?2",
             params![collection_id, book_id],
         )?;
+        if deleted > 0 {
+            ctx.record_membership_removed(tx, collection_id, book_id)?;
+        }
         Ok(())
     })
 }
@@ -203,15 +270,41 @@ pub(crate) fn do_add_books_to_collection(
 ) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut seen = HashSet::with_capacity(book_ids.len());
-    db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let col_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+            params![collection_id],
+            |r| r.get(0),
+        )?;
+        if !col_exists {
+            return Err(AppError::Other(format!(
+                "Collection not found: {collection_id}"
+            )));
+        }
+        seen.clear();
+        let mut unique_ids = Vec::with_capacity(book_ids.len());
         for book_id in book_ids {
             if !seen.insert(book_id.as_str()) {
                 continue;
             }
-            tx.execute(
+            let book_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+                params![book_id],
+                |r| r.get(0),
+            )?;
+            if !book_exists {
+                return Err(AppError::Other(format!("Book not found: {book_id}")));
+            }
+            unique_ids.push(book_id.as_str());
+        }
+        for book_id in unique_ids {
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO collection_books (collection_id, book_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
                 params![collection_id, book_id, now],
             )?;
+            if inserted > 0 {
+                ctx.record_membership_added(tx, collection_id, book_id)?;
+            }
         }
         Ok(())
     })

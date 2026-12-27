@@ -1698,3 +1698,73 @@ fn covered_competitor_does_not_block_edits_or_conflict_resolution_by_deleter_wri
         Some("Merged A + B")
     );
 }
+
+#[test]
+fn add_chat_message_overflow_at_u64_max_leaves_state_and_counter_unchanged() {
+    let w_a = WriterId::parse("10000000-0000-4000-8000-000000000001").unwrap();
+    let w_b = WriterId::parse("20000000-0000-4000-8000-000000000002").unwrap();
+
+    let mut rep = Replica::new(w_a, 0, ReplicaState::new()).unwrap();
+    rep.create_book(
+        "book-1".to_string(),
+        BookFormat::Epub,
+        ContentRef::new("sha256:chat-overflow", 1024, "application/epub+zip").unwrap(),
+        None,
+        1_700_000_000_000,
+        "Book".to_string(),
+        "Author".to_string(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    rep.create_chat(
+        "chat-1".to_string(),
+        "book-1".to_string(),
+        "Overflow Thread".to_string(),
+        None,
+        false,
+        None,
+        1_700_000_000_100,
+    )
+    .unwrap();
+
+    // Merge a valid remote message carrying `order = u64::MAX`.
+    let mut remote = ReplicaState::new();
+    let max_author = AuthoringPair::new(w_b, 1).unwrap();
+    let max_msg = ChatMessageRecord {
+        id: "msg-max".to_string(),
+        chat_id: "chat-1".to_string(),
+        role: "user".to_string(),
+        content: "At u64::MAX".to_string(),
+        context: None,
+        metadata: None,
+        order: u64::MAX,
+        created_at: 1_700_000_000_200,
+        lifecycle: FieldRegister::from_candidate(
+            FieldCandidate::new(LifecycleState::alive(), max_author, VersionVector::new()).unwrap(),
+        )
+        .unwrap(),
+    };
+    max_msg.validate().unwrap();
+    remote.chat_messages.insert(max_msg.id.clone(), max_msg);
+    rep.merge_from(&remote).unwrap();
+
+    let counter_before = rep.counter();
+    let state_before = rep.state().clone();
+
+    let err = rep
+        .add_chat_message(
+            "msg-overflow".to_string(),
+            "chat-1".to_string(),
+            "assistant".to_string(),
+            "Would overflow".to_string(),
+            None,
+            None,
+            1_700_000_000_300,
+        )
+        .unwrap_err();
+    assert_eq!(err, MergeError::InvalidMessageOrder(0));
+    assert_eq!(rep.counter(), counter_before);
+    assert_eq!(rep.state(), &state_before);
+}

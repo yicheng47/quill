@@ -1,9 +1,10 @@
 use base64::Engine;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::host::Core;
+use crate::sync::capture::with_synced_tx;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Chat {
@@ -128,21 +129,21 @@ fn row_to_msg(row: &rusqlite::Row) -> rusqlite::Result<ChatMsg> {
     })
 }
 
-pub fn create_chat(
-    core: &Core,
-    book_id: String,
-    title: Option<String>,
-    model: Option<String>,
+pub(crate) fn do_create_chat(
+    book_id: &str,
+    title: Option<&str>,
+    model: Option<&str>,
+    db: &Db,
 ) -> AppResult<Chat> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
-    let title = title.unwrap_or_else(|| "New chat".to_string());
+    let title = title.unwrap_or("New chat").to_string();
 
     let chat = Chat {
         id: id.clone(),
-        book_id: book_id.clone(),
+        book_id: book_id.to_string(),
         title: title.clone(),
-        model: model.clone(),
+        model: model.map(str::to_string),
         pinned: false,
         metadata: None,
         created_at: now,
@@ -152,16 +153,34 @@ pub fn create_chat(
         last_message: None,
     };
 
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let book_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM books WHERE id = ?1)",
+            params![book_id],
+            |r| r.get(0),
+        )?;
+        if !book_exists {
+            return Err(AppError::Other(format!("Book not found: {book_id}")));
+        }
         tx.execute(
             "INSERT INTO chats (id, book_id, title, model, pinned, metadata, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5, ?5)",
             params![id, book_id, title, model, now],
         )?;
+        ctx.record_chat_created(tx, &id, book_id, &title, model, false, None, now)?;
         Ok(())
     })?;
 
     Ok(chat)
+}
+
+pub fn create_chat(
+    core: &Core,
+    book_id: String,
+    title: Option<String>,
+    model: Option<String>,
+) -> AppResult<Chat> {
+    do_create_chat(&book_id, title.as_deref(), model.as_deref(), &core.db)
 }
 
 pub(crate) fn query_chats(db: &Db, book_id: &str) -> AppResult<Vec<Chat>> {
@@ -331,28 +350,59 @@ pub fn get_chat(core: &Core, chat_id: String) -> AppResult<Chat> {
     Ok(chat)
 }
 
-pub fn delete_chat(core: &Core, chat_id: String) -> AppResult<()> {
-    core.db.with_tx(|tx| {
+pub(crate) fn do_delete_chat(chat_id: &str, db: &Db) -> AppResult<()> {
+    with_synced_tx(db, |tx, ctx| {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        ctx.record_chat_deleted(tx, chat_id)?;
         tx.execute(
             "DELETE FROM chat_messages WHERE chat_id = ?1",
             params![chat_id],
         )?;
         tx.execute("DELETE FROM chats WHERE id = ?1", params![chat_id])?;
         Ok(())
-    })?;
+    })
+}
+
+pub fn delete_chat(core: &Core, chat_id: String) -> AppResult<()> {
+    do_delete_chat(&chat_id, &core.db)?;
     core.codex.forget_chat(&chat_id);
     Ok(())
 }
 
-pub fn rename_chat(core: &Core, chat_id: String, title: String) -> AppResult<()> {
+pub(crate) fn do_rename_chat(chat_id: &str, title: &str, db: &Db) -> AppResult<()> {
     let now = chrono::Utc::now().timestamp_millis();
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT title FROM chats WHERE id = ?1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur_title) = existing else {
+            return Ok(());
+        };
+        if cur_title == title {
+            return Ok(());
+        }
         tx.execute(
             "UPDATE chats SET title = ?1, updated_at = ?2 WHERE id = ?3",
             params![title, now, chat_id],
         )?;
+        ctx.record_chat_renamed(tx, chat_id, title.to_string())?;
         Ok(())
     })
+}
+
+pub fn rename_chat(core: &Core, chat_id: String, title: String) -> AppResult<()> {
+    do_rename_chat(&chat_id, &title, &core.db)
 }
 
 pub(crate) fn query_chat_messages(db: &Db, chat_id: &str) -> AppResult<Vec<ChatMsg>> {
@@ -372,29 +422,42 @@ pub fn list_chat_messages(core: &Core, chat_id: String) -> AppResult<Vec<ChatMsg
     query_chat_messages(&core.db, &chat_id)
 }
 
-pub fn save_chat_message(
-    core: &Core,
-    chat_id: String,
-    role: String,
-    content: String,
-    context: Option<String>,
-    metadata: Option<String>,
+pub(crate) fn do_save_chat_message(
+    chat_id: &str,
+    role: &str,
+    content: &str,
+    context: Option<&str>,
+    metadata: Option<&str>,
+    db: &Db,
 ) -> AppResult<ChatMsg> {
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().timestamp_millis();
 
     let msg = ChatMsg {
         id: id.clone(),
-        chat_id: chat_id.clone(),
-        role: role.clone(),
-        content: content.clone(),
-        context: context.clone(),
-        metadata: metadata.clone(),
+        chat_id: chat_id.to_string(),
+        role: role.to_string(),
+        content: content.to_string(),
+        context: context.map(str::to_string),
+        metadata: metadata.map(str::to_string),
         created_at: now,
         updated_at: now,
     };
 
-    core.db.with_tx(|tx| {
+    with_synced_tx(db, |tx, ctx| {
+        let chat_live: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM chats c
+                INNER JOIN books b ON b.id = c.book_id
+                WHERE c.id = ?1
+             )",
+            params![chat_id],
+            |r| r.get(0),
+        )?;
+        if !chat_live {
+            return Err(AppError::Other(format!("Chat not found: {chat_id}")));
+        }
         tx.execute(
             "INSERT INTO chat_messages (id, chat_id, role, content, context, metadata, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -404,10 +467,29 @@ pub fn save_chat_message(
             "UPDATE chats SET updated_at = MAX(updated_at, ?1) WHERE id = ?2",
             params![now, chat_id],
         )?;
+        ctx.record_chat_message_created(tx, &id, chat_id, role, content, context, metadata, now)?;
         Ok(())
     })?;
 
     Ok(msg)
+}
+
+pub fn save_chat_message(
+    core: &Core,
+    chat_id: String,
+    role: String,
+    content: String,
+    context: Option<String>,
+    metadata: Option<String>,
+) -> AppResult<ChatMsg> {
+    do_save_chat_message(
+        &chat_id,
+        &role,
+        &content,
+        context.as_deref(),
+        metadata.as_deref(),
+        &core.db,
+    )
 }
 
 #[cfg(test)]

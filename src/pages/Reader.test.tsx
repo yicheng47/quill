@@ -21,6 +21,7 @@ const testState = vi.hoisted(() => ({
   focusWindow: vi.fn<(label: string) => Promise<boolean>>(() => Promise.resolve(true)),
   getBook: vi.fn(),
   updateBookStatus: vi.fn<(id: string, status: "reading" | "finished" | "unread") => Promise<void>>(() => Promise.resolve()),
+  updateReadingProgress: vi.fn<(id: string, progress: number, cfi?: string, initialLayout?: boolean) => Promise<void>>(() => Promise.resolve()),
   getAllSettings: vi.fn(),
   viewGoTo: vi.fn<(target: string) => Promise<void>>(() => Promise.resolve()),
   viewInit: vi.fn(() => Promise.resolve()),
@@ -90,7 +91,8 @@ vi.mock("../platform", () => ({
 vi.mock("../hooks/useBooks", () => ({
   getBook: (...args: unknown[]) => testState.getBook(...args),
   updateBookStatus: (id: string, status: "reading" | "finished" | "unread") => testState.updateBookStatus(id, status),
-  updateReadingProgress: () => Promise.resolve(),
+  updateReadingProgress: (id: string, progress: number, cfi?: string, initialLayout?: boolean) =>
+    testState.updateReadingProgress(id, progress, cfi, initialLayout),
 }));
 
 vi.mock("../hooks/useSettings", () => ({
@@ -372,6 +374,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     testState.focusWindow.mockReset().mockResolvedValue(true);
     testState.getBook.mockReset();
     testState.updateBookStatus.mockReset().mockResolvedValue(undefined);
+    testState.updateReadingProgress.mockReset().mockResolvedValue(undefined);
     testState.getAllSettings.mockReset();
     testState.viewGoTo.mockClear();
     testState.viewInit.mockClear();
@@ -1884,6 +1887,125 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
     await flushAsync();
     expect(testState.pdfViewerProps?.adaptPdfColors).toBe(false);
+  });
+
+  it("forwards initialLayout flag for PDF and EPUB opens/reflows and clears it on deliberate navigation", async () => {
+    // 1. PDF initial layout vs deliberate navigation
+    testState.getBook.mockResolvedValue({
+      id: "pdf-fin-1",
+      title: "Finished PDF",
+      author: "Author",
+      format: "pdf",
+      file_path: "/tmp/fin.pdf",
+      pages: 100,
+      progress: 100,
+      status: "finished",
+      current_cfi: null,
+      available: true,
+    });
+    testState.getAllSettings.mockResolvedValue({});
+
+    await renderReader("/reader/pdf-fin-1");
+    await flushAsync();
+
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p100",
+        fraction: 1,
+        pageInfo: { current: 100, total: 100 },
+        isInitialLayout: true,
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "pdf-fin-1",
+      100,
+      "pdf:v1:p100",
+      true,
+    );
+    expect(testState.updateBookStatus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p99",
+        fraction: 0.99,
+        pageInfo: { current: 99, total: 100 },
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "pdf-fin-1",
+      99,
+      "pdf:v1:p99",
+      false,
+    );
+
+    // 2. EPUB initial view.init() relocate + anchor reflow vs deliberate page turn
+    await act(async () => {
+      root.unmount();
+    });
+    testState.updateReadingProgress.mockClear();
+    testState.getBook.mockResolvedValue({
+      id: "epub-fin-1",
+      title: "Finished EPUB",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/fin.epub",
+      pages: 10,
+      progress: 100,
+      status: "finished",
+      current_cfi: null,
+      available: true,
+    });
+    testState.viewInit.mockImplementationOnce(async () => {
+      const viewEl = container.querySelector("foliate-view")!;
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0, cfi: "epubcfi(/6/4!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+
+    root = createRoot(container);
+    await renderReader("/reader/epub-fin-1");
+    await flushAsync();
+
+    // Initial relocate during view.init() is tagged initialLayout = true.
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-fin-1",
+      0,
+      "epubcfi(/6/4!/4/2)",
+      true,
+    );
+
+    const viewEl = container.querySelector("foliate-view")!;
+    // Anchor reflow after init stays initialLayout = true.
+    await act(async () => {
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.01, cfi: "epubcfi(/6/4!/4/2/1:4)", reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-fin-1",
+      1,
+      "epubcfi(/6/4!/4/2/1:4)",
+      true,
+    );
+
+    // Deliberate page turn clears initialLayout = false.
+    await act(async () => {
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.05, cfi: "epubcfi(/6/4!/4/8)", reason: "page" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-fin-1",
+      5,
+      "epubcfi(/6/4!/4/8)",
+      false,
+    );
   });
 });
 

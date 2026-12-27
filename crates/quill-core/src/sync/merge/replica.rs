@@ -2683,7 +2683,9 @@ impl Replica {
             .map(|m| m.order)
             .max()
             .unwrap_or(0);
-        let order = max_order + 1;
+        let order = max_order
+            .checked_add(1)
+            .ok_or(MergeError::InvalidMessageOrder(0))?;
         let lifecycle_author = self.alloc_author()?;
 
         let record = ChatMessageRecord {
