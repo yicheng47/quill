@@ -103,9 +103,12 @@ struct RegisteredObserver {
 
 pub type CoordHook = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 pub type ObserverStopHook = Arc<dyn Fn(Duration) -> bool + Send + Sync>;
+pub type ObserverStartHook = Arc<dyn Fn() + Send + Sync>;
 
 struct DeviceInjectedState {
     account_token: Option<Arc<dyn OpaqueAccountToken>>,
+    /// Optional injected error returned by `current_account_token()`.
+    account_token_error: Option<IcloudError>,
     /// Relative paths evicted/placeholder on THIS device specifically.
     evicted_paths: BTreeSet<String>,
     /// Relative paths with stale local copy (`DownloadAvailability::Downloaded`).
@@ -120,10 +123,14 @@ struct DeviceInjectedState {
     item_state_errors: BTreeMap<String, IcloudError>,
     /// Relative paths omitted from `list_tree` on this device (partial listing).
     omitted_from_list: BTreeSet<String>,
+    /// Whether initial metadata gathering has completed (mirrors macOS `NSMetadataQuery`).
+    metadata_gathering_finished: bool,
     /// Whether `list_tree` reports `listing_complete = true`.
     listing_complete: bool,
     /// Whether `list_tree` reports `authoritative_for_pruning = true`.
     authoritative_for_pruning: bool,
+    /// Injected `list_tree` failures (FIFO queue).
+    next_list_tree_failures: VecDeque<IcloudError>,
     /// Injected coordinator read failures (FIFO queue).
     next_coord_read_failures: VecDeque<IcloudError>,
     /// Injected coordinator write failures (FIFO queue).
@@ -134,6 +141,9 @@ struct DeviceInjectedState {
     /// Optional hook invoked during `coordinate_write` (can block on barriers or
     /// return a redirected path to test path-aliasing rejection).
     coord_write_hook: Option<CoordHook>,
+    /// Optional hook invoked during `start_observers` (e.g. barrier to test
+    /// bounded shutdown while `attach` is blocked in observer startup).
+    observer_start_hook: Option<ObserverStartHook>,
     /// Optional hook invoked during `SimulatedObserverHandle::stop_bounded`.
     observer_stop_hook: Option<ObserverStopHook>,
     /// Injected `start_downloading` call log (relative paths).
@@ -152,6 +162,7 @@ impl Default for DeviceInjectedState {
     fn default() -> Self {
         Self {
             account_token: None,
+            account_token_error: None,
             evicted_paths: BTreeSet::new(),
             stale_downloaded_paths: BTreeSet::new(),
             downloading_paths: BTreeSet::new(),
@@ -159,12 +170,15 @@ impl Default for DeviceInjectedState {
             downloading_errors: BTreeMap::new(),
             item_state_errors: BTreeMap::new(),
             omitted_from_list: BTreeSet::new(),
+            metadata_gathering_finished: true,
             listing_complete: true,
             authoritative_for_pruning: true,
+            next_list_tree_failures: VecDeque::new(),
             next_coord_read_failures: VecDeque::new(),
             next_coord_write_failures: VecDeque::new(),
             coord_read_hook: None,
             coord_write_hook: None,
+            observer_start_hook: None,
             observer_stop_hook: None,
             download_requests: Vec::new(),
             available_disk_bytes: Some(10 * 1024 * 1024 * 1024),
@@ -340,6 +354,35 @@ impl InjectedIcloudBackend {
     pub fn set_account(&self, token: Option<SimulatedAccountToken>) {
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         dev.account_token = token.map(|t| Arc::new(t) as Arc<dyn OpaqueAccountToken>);
+    }
+
+    pub fn set_account_token_error(&self, err: Option<IcloudError>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .account_token_error = err;
+    }
+
+    pub fn set_metadata_gathering_finished(&self, finished: bool) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .metadata_gathering_finished = finished;
+    }
+
+    pub fn fail_next_list_tree(&self, err: IcloudError) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_list_tree_failures
+            .push_back(err);
+    }
+
+    pub fn set_observer_start_hook(&self, hook: Option<ObserverStartHook>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observer_start_hook = hook;
     }
 
     pub fn fire_account_change(&self) {
@@ -581,6 +624,9 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
 
     fn current_account_token(&self) -> Result<Option<Arc<dyn OpaqueAccountToken>>, IcloudError> {
         let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = dev.account_token_error {
+            return Err(err.clone());
+        }
         Ok(dev.account_token.clone())
     }
 
@@ -772,7 +818,10 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         container_root: &Path,
         dir_path: &Path,
     ) -> Result<ListingResult, IcloudError> {
-        let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = dev.next_list_tree_failures.pop_front() {
+            return Err(err);
+        }
         let mut entries = Vec::new();
         let mut had_error = false;
         walk_injected_tree(
@@ -783,7 +832,10 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             &mut entries,
             &mut had_error,
         );
-        let listing_complete = dev.listing_complete && dev.omitted_from_list.is_empty() && !had_error;
+        let listing_complete = dev.metadata_gathering_finished
+            && dev.listing_complete
+            && dev.omitted_from_list.is_empty()
+            && !had_error;
         let authoritative_for_pruning = listing_complete && dev.authoritative_for_pruning;
         Ok(ListingResult {
             entries,
@@ -806,6 +858,13 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         on_account_change: Arc<dyn Fn() + Send + Sync>,
         on_remote_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
+        let start_hook = {
+            let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            dev.observer_start_hook.clone()
+        };
+        if let Some(hook) = start_hook {
+            hook();
+        }
         let active = Arc::new(AtomicBool::new(true));
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         let stop_hook = dev.observer_stop_hook.clone();

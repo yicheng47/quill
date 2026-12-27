@@ -20,8 +20,9 @@ pub(crate) use durable::{
     detect_relayed_writer_fork, ensure_no_live_unsuperseded_abandoned_manifest,
     ensure_publication_schema_ready_on, is_exact_staged_manifest_in_flight,
     load_staged_generation_summary_on, load_writer_confirmed_ceiling_and_abandoned_on,
-    merge_remote_branch_in_tx, pause_destination_unsupported, plan_remote_compatibility_and_forks,
-    publish_cycle_with_remote_check_and_abort, record_abandoned_receipt_in_tx, record_remote_blobs_in_tx, remove_owned_pinned_files,
+    merge_remote_branch_in_tx, observe_and_confirm_staged_with_abort, pause_destination_unsupported,
+    plan_remote_compatibility_and_forks, publish_cycle_with_remote_check_and_abort,
+    record_abandoned_receipt_in_tx, record_remote_blobs_in_tx, remove_owned_pinned_files,
     replica_state_is_empty, verify_active_binding_on, VerifiedRemoteBranch,
 };
 pub use durable::{

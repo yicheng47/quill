@@ -219,6 +219,26 @@ impl Core {
 }
 
 pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>> {
+    boot_inner(config, host, None)
+}
+
+/// Test-only entry point exercising the exact `host::boot` code path with
+/// injected Claude/Codex MCP config paths so tests never touch real `$HOME`.
+#[cfg(test)]
+pub(crate) fn boot_with_mcp_config_paths(
+    config: BootConfig,
+    host: Arc<dyn ShellHost>,
+    claude_path: Option<&Path>,
+    codex_path: Option<&Path>,
+) -> AppResult<Arc<Core>> {
+    boot_inner(config, host, Some((claude_path, codex_path)))
+}
+
+fn boot_inner(
+    config: BootConfig,
+    host: Arc<dyn ShellHost>,
+    mcp_config_paths: Option<(Option<&Path>, Option<&Path>)>,
+) -> AppResult<Arc<Core>> {
     // Install the panic hook before anything else so any panic during setup
     // still lands in the log file once logging is active.
     panic_hook::install();
@@ -293,7 +313,23 @@ pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>
         })),
     );
 
-    crate::commands::mcp::repair_legacy_mcp_configs(config.is_dev, &config.mcp_binary_path);
+    match mcp_config_paths {
+        Some((claude, codex)) => {
+            let binary = config.mcp_binary_path.to_string_lossy().into_owned();
+            crate::commands::mcp::repair_legacy_mcp_configs_with_paths(
+                config.is_dev,
+                &binary,
+                claude,
+                codex,
+            );
+        }
+        None => {
+            crate::commands::mcp::repair_legacy_mcp_configs(
+                config.is_dev,
+                &config.mcp_binary_path,
+            );
+        }
+    }
 
     let codex = Arc::new(crate::ai::codex::Codex::new(local_dir.join("codex-workspace")));
     codex.set_host(Arc::clone(&host));

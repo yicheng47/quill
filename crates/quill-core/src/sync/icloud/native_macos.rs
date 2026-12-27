@@ -46,7 +46,7 @@ use objc2_foundation::{
     NSKeyedArchiveRootObjectKey, NSKeyedArchiver, NSKeyedUnarchiver, NSMetadataQuery,
     NSMetadataQueryDidFinishGatheringNotification, NSMetadataQueryDidUpdateNotification,
     NSMetadataQueryUbiquitousDocumentsScope, NSNotification, NSNotificationCenter, NSNumber,
-    NSPredicate, NSRunLoop, NSString, NSURLFileSizeKey, NSURLIsDirectoryKey,
+    NSOperationQueue, NSPredicate, NSRunLoop, NSString, NSURLFileSizeKey, NSURLIsDirectoryKey,
     NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLResourceKey,
     NSURLUbiquitousItemDownloadingErrorKey, NSURLUbiquitousItemDownloadingStatusCurrent,
     NSURLUbiquitousItemDownloadingStatusDownloaded,
@@ -333,17 +333,22 @@ impl MacOsObserverHandle {
                             None => unsafe { NSUbiquityIdentityDidChangeNotification },
                         };
 
+                    let notif_queue = NSOperationQueue::new();
+                    notif_queue.setMaxConcurrentOperationCount(1);
+
                     let notif_cb = Arc::clone(&on_notification);
                     let notif_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
                         notif_cb();
                     });
                     // SAFETY: Observer token is retained until explicitly removed
-                    // with `center.removeObserver` before this thread exits.
+                    // with `center.removeObserver` before this thread exits. Using
+                    // a dedicated serial background `NSOperationQueue` ensures
+                    // delivery always runs off the main/posting thread.
                     let notif_observer = unsafe {
                         center.addObserverForName_object_queue_usingBlock(
                             Some(notif_name_ref),
                             None,
-                            None,
+                            Some(&notif_queue),
                             &notif_block,
                         )
                     };
@@ -443,6 +448,7 @@ impl MacOsObserverHandle {
                     unsafe {
                         center.removeObserver(notif_observer.as_ref());
                     }
+                    notif_queue.cancelAllOperations();
                 });
 
                 let (ex_lock, ex_cvar) = &*exited_for_thread;
@@ -532,14 +538,21 @@ impl Drop for MacOsObserverHandle {
     }
 }
 
+#[derive(Clone)]
+struct AuthorizedContainer {
+    root: PathBuf,
+    allow_writes: bool,
+}
+
 /// Real macOS Foundation backend implementing `IcloudSystemBackend`.
 ///
 /// Every ubiquity/container API remains locked until `resolve_container_root`
 /// succeeds under explicit consent, non-dev, off-main-thread, and signed +
-/// entitled `com.wycstudios.quill` verification.
+/// entitled `com.wycstudios.quill` verification. Read-only discovery consent
+/// keeps `coordinate_write` locked fail-closed.
 pub struct MacOsIcloudBackend {
     metadata_gathering_finished: Arc<AtomicBool>,
-    authorized_container: Mutex<Option<PathBuf>>,
+    authorized_container: Mutex<Option<AuthorizedContainer>>,
 }
 
 impl Default for MacOsIcloudBackend {
@@ -560,7 +573,7 @@ impl MacOsIcloudBackend {
         self.metadata_gathering_finished.load(Ordering::Acquire)
     }
 
-    fn require_authorized_container(&self) -> Result<PathBuf, IcloudError> {
+    fn require_authorized_container(&self) -> Result<AuthorizedContainer, IcloudError> {
         self.authorized_container
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -568,9 +581,16 @@ impl MacOsIcloudBackend {
             .ok_or(IcloudError::ConsentRequired)
     }
 
-    fn require_path_in_authorized_container(&self, path: &Path) -> Result<(), IcloudError> {
-        let root = self.require_authorized_container()?;
-        if !path.starts_with(&root) {
+    fn require_path_in_authorized_container(
+        &self,
+        path: &Path,
+        require_write: bool,
+    ) -> Result<(), IcloudError> {
+        let auth = self.require_authorized_container()?;
+        if require_write && !auth.allow_writes {
+            return Err(IcloudError::ConsentRequired);
+        }
+        if !path.starts_with(&auth.root) {
             return Err(IcloudError::PathAliasingRejected);
         }
         Ok(())
@@ -798,7 +818,10 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         *self
             .authorized_container
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some(AuthorizedContainer {
+            root: resolved.clone(),
+            allow_writes: consent.has_provider_managed_disclosure(),
+        });
         Ok(resolved)
     }
 
@@ -821,7 +844,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
 
     fn item_state(&self, path: &Path) -> Result<UbiquitousItemState, IcloudError> {
         require_off_main()?;
-        self.require_path_in_authorized_container(path)?;
+        self.require_path_in_authorized_container(path, false)?;
 
         // Check lstat first so symlinks are NEVER followed and missing items
         // check sibling `.name.icloud` placeholders cleanly.
@@ -978,7 +1001,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
 
     fn start_downloading(&self, path: &Path) -> Result<(), IcloudError> {
         require_off_main()?;
-        self.require_path_in_authorized_container(path)?;
+        self.require_path_in_authorized_container(path, false)?;
         autoreleasepool(|_| {
             let target = if path.exists() {
                 path.to_path_buf()
@@ -1010,7 +1033,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         without_changes: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        self.require_path_in_authorized_container(path)?;
+        self.require_path_in_authorized_container(path, false)?;
         self.coordinate_read_raw(path, without_changes, accessor)
     }
 
@@ -1020,7 +1043,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         for_deleting: bool,
         accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
     ) -> Result<(), IcloudError> {
-        self.require_path_in_authorized_container(path)?;
+        self.require_path_in_authorized_container(path, true)?;
         self.coordinate_write_raw(path, for_deleting, accessor)
     }
 
@@ -1031,26 +1054,21 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
     ) -> Result<ListingResult, IcloudError> {
         require_off_main()?;
         let authorized = self.require_authorized_container()?;
-        if container_root != authorized || !dir_path.starts_with(&authorized) {
+        if container_root != authorized.root || !dir_path.starts_with(&authorized.root) {
             return Err(IcloudError::PathAliasingRejected);
         }
         let mut entries = Vec::new();
         let mut had_error = false;
-        let mut saw_placeholder = false;
-        walk_tree_no_symlinks(
-            container_root,
-            dir_path,
-            &mut entries,
-            &mut had_error,
-            &mut saw_placeholder,
-        );
-        // Real iCloud Drive provides NO server-authoritative strong-consistency
-        // guarantee that local `read_dir` sees every remote clone generation
-        // referencing old chunks, so native macOS ALWAYS declines destructive
-        // pruning (`authoritative_for_pruning = false`).
-        let listing_complete = self.metadata_gathering_finished.load(Ordering::Acquire)
-            && !had_error
-            && !saw_placeholder;
+        walk_tree_no_symlinks(container_root, dir_path, &mut entries, &mut had_error);
+        // Separate directory enumeration completeness from individual object
+        // placeholder readiness: `listing_complete` proves initial metadata
+        // gathering finished and recursive enumeration encountered zero I/O
+        // errors (individual placeholders are marked per entry so unrelated
+        // evicted blobs or `migrations/` placeholders never deadlock page
+        // turns, while unknown/stale writer manifests still block publication).
+        // Real iCloud Drive provides NO server-authoritative proof for
+        // destructive pruning, so `authoritative_for_pruning` stays `false`.
+        let listing_complete = self.metadata_gathering_finished.load(Ordering::Acquire) && !had_error;
         Ok(ListingResult {
             entries,
             listing_complete,
@@ -1084,7 +1102,7 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
         require_off_main()?;
         let authorized = self.require_authorized_container()?;
-        if container_root != authorized {
+        if container_root != authorized.root {
             return Err(IcloudError::PathAliasingRejected);
         }
         let handle = MacOsObserverHandle::spawn_notification_loop(
@@ -1113,7 +1131,6 @@ pub(crate) fn walk_tree_no_symlinks(
     dir_path: &Path,
     out: &mut Vec<ListedContainerEntry>,
     had_error: &mut bool,
-    saw_placeholder: &mut bool,
 ) {
     let read_dir = match fs::read_dir(dir_path) {
         Ok(rd) => rd,
@@ -1152,9 +1169,6 @@ pub(crate) fn walk_tree_no_symlinks(
             && (is_icloud_placeholder_name(&name_str)
                 || (meta.st_flags() & SF_DATALESS) != 0
                 || (meta.blocks() == 0 && meta.len() > 0));
-        if is_placeholder {
-            *saw_placeholder = true;
-        }
         out.push(ListedContainerEntry {
             relative_path: rel_str,
             is_directory,
@@ -1162,7 +1176,7 @@ pub(crate) fn walk_tree_no_symlinks(
             is_placeholder,
         });
         if is_directory {
-            walk_tree_no_symlinks(container_root, &path, out, had_error, saw_placeholder);
+            walk_tree_no_symlinks(container_root, &path, out, had_error);
         }
     }
 }
@@ -1276,20 +1290,21 @@ mod tests {
 
     #[test]
     fn native_run_loop_observer_receives_synthetic_notification_and_stops_cleanly() {
-        let (tx, rx) = mpsc::sync_channel::<()>(4);
+        let (tx, rx) = mpsc::sync_channel::<std::thread::ThreadId>(4);
         let notif_str = "com.wycstudios.quill.test.SyntheticRunLoopEvent";
         let gathered = Arc::new(AtomicBool::new(false));
         let handle = MacOsObserverHandle::spawn_notification_loop(
             false,
             Some(notif_str.to_string()),
             Arc::new(move || {
-                let _ = tx.try_send(());
+                let _ = tx.try_send(std::thread::current().id());
             }),
             None,
             gathered,
         )
         .unwrap();
 
+        let posting_thread = std::thread::current().id();
         autoreleasepool(|_| {
             let center = NSNotificationCenter::defaultCenter();
             let ns_name = NSString::from_str(notif_str);
@@ -1298,8 +1313,13 @@ mod tests {
             }
         });
 
-        rx.recv_timeout(Duration::from_secs(2))
+        let delivered_thread = rx
+            .recv_timeout(Duration::from_secs(2))
             .expect("active run-loop observer must receive notification");
+        assert_ne!(
+            delivered_thread, posting_thread,
+            "notification observer must deliver off the posting/main thread via NSOperationQueue"
+        );
 
         handle.stop();
         // Verify notifications posted AFTER stop do NOT fire the callback!
@@ -1337,5 +1357,66 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(unbundled_res, Err(IcloudError::RefusedUnbundled));
+    }
+
+    #[test]
+    fn native_macos_read_only_authorization_refuses_writes_and_list_tree_separates_placeholders() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let docs = root.join("Documents");
+        let blobs = docs.join("v2").join("libraries").join("lib-ro").join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let file_path = docs.join("sample.txt");
+        fs::write(&file_path, b"hello-ro").unwrap();
+        fs::write(blobs.join(".old-blob.icloud"), b"placeholder").unwrap();
+
+        let backend = Arc::new(MacOsIcloudBackend::new());
+        *backend.authorized_container.lock().unwrap() = Some(AuthorizedContainer {
+            root: root.clone(),
+            allow_writes: false,
+        });
+
+        let b = Arc::clone(&backend);
+        let f_read = file_path.clone();
+        let f_write = file_path.clone();
+        let r_clone = root.clone();
+        let missing_dir = docs.join("v2").join("libraries").join("lib-missing");
+        std::thread::spawn(move || {
+            // Read-only authorization allows coordinated reads, NEVER writes!
+            let mut saw_bytes = Vec::new();
+            b.coordinate_read(&f_read, true, &mut |p| {
+                saw_bytes = fs::read(p).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(saw_bytes, b"hello-ro");
+            assert_eq!(
+                b.coordinate_write(&f_write, false, &mut |_| Ok(())),
+                Err(IcloudError::ConsentRequired)
+            );
+            assert_eq!(
+                b.coordinate_write(&f_write, true, &mut |_| Ok(())),
+                Err(IcloudError::ConsentRequired)
+            );
+
+            // Pre-gather absence reports `listing_complete = false`.
+            let pre_gather = b.list_tree(&r_clone, &missing_dir).unwrap();
+            assert!(!pre_gather.listing_complete);
+            assert!(!pre_gather.authoritative_for_pruning);
+
+            // Post-gather listing marks placeholder entries individually without
+            // failing directory enumeration (`listing_complete == true`), while
+            // keeping native pruning disabled (`authoritative_for_pruning == false`).
+            b.metadata_gathering_finished.store(true, Ordering::Release);
+            let post_gather = b.list_tree(&r_clone, &docs).unwrap();
+            assert!(post_gather.listing_complete);
+            assert!(!post_gather.authoritative_for_pruning);
+            assert!(post_gather
+                .entries
+                .iter()
+                .any(|e| e.relative_path.ends_with(".old-blob.icloud") && e.is_placeholder));
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -130,17 +130,37 @@ impl IcloudConsent {
 }
 
 /// Explicit user confirmation token required to switch an active or paused
-/// iCloud binding to a DIFFERENT Apple account. Never auto-created on account
-/// change events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// iCloud binding to a DIFFERENT Apple account. Pins the previous account, the
+/// intended new opaque account token, and the intended library ID so a
+/// confirmation for A->B on library L1 can NEVER be reused for account C or
+/// library L2.
+#[derive(Clone)]
 pub struct AccountSwitchConfirmation {
     pub previous_account_id: String,
+    pub intended_new_token: Arc<dyn OpaqueAccountToken>,
+    pub intended_library_id: LibraryId,
     pub acknowledged_disclosure_id: String,
+}
+
+impl fmt::Debug for AccountSwitchConfirmation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountSwitchConfirmation")
+            .field("previous_account_id", &self.previous_account_id)
+            .field("intended_new_token", &"<redacted>")
+            .field("intended_library_id", &self.intended_library_id)
+            .field(
+                "acknowledged_disclosure_id",
+                &self.acknowledged_disclosure_id,
+            )
+            .finish()
+    }
 }
 
 impl AccountSwitchConfirmation {
     pub fn new(
         previous_account_id: impl Into<String>,
+        intended_new_token: Arc<dyn OpaqueAccountToken>,
+        intended_library_id: LibraryId,
         acknowledged_disclosure_id: &str,
     ) -> Result<Self, IcloudError> {
         if acknowledged_disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID {
@@ -148,6 +168,8 @@ impl AccountSwitchConfirmation {
         }
         Ok(Self {
             previous_account_id: previous_account_id.into(),
+            intended_new_token,
+            intended_library_id,
             acknowledged_disclosure_id: acknowledged_disclosure_id.to_string(),
         })
     }
@@ -352,12 +374,22 @@ pub(crate) fn file_identity_from_metadata(meta: &fs::Metadata) -> FileIdentity {
 /// Sealed capability representing a container root resolved strictly through
 /// `IcloudSystemBackend::resolve_container_root` under explicit consent.
 /// Prevents bypassing consent or passing arbitrary native container paths to
-/// `IcloudProvider::new`.
-#[derive(Debug, Clone)]
+/// `IcloudProvider::new`. Custom `Debug` redacts the private container path.
+#[derive(Clone)]
 pub struct ResolvedIcloudContainer {
     root: PathBuf,
     consent: IcloudConsent,
     is_native: bool,
+}
+
+impl fmt::Debug for ResolvedIcloudContainer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedIcloudContainer")
+            .field("root", &"<redacted>")
+            .field("consent", &self.consent)
+            .field("is_native", &self.is_native)
+            .finish()
+    }
 }
 
 impl ResolvedIcloudContainer {
@@ -858,7 +890,9 @@ pub fn confirm_icloud_account_switch<B: IcloudSystemBackend>(
     {
         return Err(IcloudError::DisclosureNotAcknowledged);
     }
-    if confirmation.previous_account_id != previous_destination.account_id {
+    if confirmation.previous_account_id != previous_destination.account_id
+        || confirmation.intended_library_id != new_library_id
+    {
         return Err(IcloudError::AccountSwitchConfirmationRequired);
     }
 
@@ -878,6 +912,12 @@ pub fn confirm_icloud_account_switch<B: IcloudSystemBackend>(
     let Some(live_token) = backend.current_account_token()? else {
         return Err(IcloudError::AccountSignedOut);
     };
+
+    // Pin to the exact live Apple account token the user confirmed (native
+    // `isEqual:`); fail closed if the account changed again (e.g., A->B->C).
+    if !live_token.token_equals(confirmation.intended_new_token.as_ref()) {
+        return Err(IcloudError::AccountSwitchConfirmationRequired);
+    }
 
     if let Ok(prev_token) =
         load_bound_account_token(secrets, backend, &previous_destination.account_id)
@@ -1477,6 +1517,9 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
     /// Inspect `<container_root>/Documents/v2/libraries/` for sibling libraries
     /// other than `self.library_id`, ignoring legacy files under `Documents/`
     /// outside `Documents/v2/libraries/`, non-canonical names, and symlinks.
+    /// Always consults `backend.list_tree` even when the directory does not
+    /// exist locally yet so pre-gather absence cannot masquerade as an empty
+    /// complete container.
     pub fn discover_sibling_libraries_detailed(&self) -> Result<SiblingDiscoveryReport, IcloudError> {
         self.check_operational()?;
         if let Ok(mut map) = self.discovery_issues.lock() {
@@ -1484,15 +1527,17 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         }
         let libs_dir = self.documents_root().join("v2").join("libraries");
         self.verify_no_symlinks_from_root(&libs_dir)?;
-        if !libs_dir.exists() {
-            return Ok(SiblingDiscoveryReport {
-                bound_library_id: self.library_id.clone(),
-                siblings: Vec::new(),
-                listing_complete: true,
-            });
-        }
 
-        let listing = self.backend.list_tree(&self.container_root, &libs_dir)?;
+        let listing = match self.backend.list_tree(&self.container_root, &libs_dir) {
+            Ok(l) => l,
+            Err(err) => {
+                self.record_discovery_issue(
+                    "__siblings__",
+                    format!("sibling_discovery_failed:{}", err.category_code()),
+                );
+                return Err(err);
+            }
+        };
         if !listing.listing_complete {
             self.record_discovery_issue("__siblings__", "incomplete_sibling_listing");
         }
@@ -2125,6 +2170,12 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
     ) -> ProviderResult<PutOutcome> {
         self.check_operational()
             .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if !matches!(key, ObjectKey::Blob { .. }) {
+            return Err(ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: "put_immutable_file_requires_blob_key".to_string(),
+            });
+        }
 
         // Stream-verify source file (length, SHA-256, non-SQLite header) into a
         // private temp file outside the iCloud container using 64 KiB buffers.
@@ -2696,20 +2747,22 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             }
         })?;
 
-        if !dir_path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let listing = self
-            .backend
-            .list_tree(&self.container_root, &dir_path)
-            .map_err(|e| ProviderError::Transient {
-                key: Box::new(ObjectKey::blob(
-                    self.library_id.clone(),
-                    Sha256Digest::from_bytes(&[]),
-                )),
-                reason: e.category_code().to_string(),
-            })?;
+        let listing = match self.backend.list_tree(&self.container_root, &dir_path) {
+            Ok(l) => l,
+            Err(err) => {
+                self.record_discovery_issue(
+                    prefix,
+                    format!("list_tree_failed:{}", err.category_code()),
+                );
+                return Err(ProviderError::Transient {
+                    key: Box::new(ObjectKey::blob(
+                        self.library_id.clone(),
+                        Sha256Digest::from_bytes(&[]),
+                    )),
+                    reason: err.category_code().to_string(),
+                });
+            }
+        };
 
         if !listing.listing_complete {
             self.record_discovery_issue(prefix, "incomplete_listing");
@@ -2748,6 +2801,9 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
 
             if entry.is_placeholder {
                 self.record_placeholder(&key);
+                if matches!(key, ObjectKey::Manifest { .. }) {
+                    self.record_discovery_issue(key.as_str(), "unresolved_manifest_placeholder");
+                }
                 let _ = self.request_placeholder_download(&key, force_retry);
                 continue;
             }
@@ -2782,7 +2838,12 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             if state.download_status != DownloadAvailability::Current || state.is_downloading {
                 // Treat BOTH `NotDownloaded` and stale `Downloaded` as
                 // unresolved and request downloads even when `!is_uploaded`.
+                // Unknown or stale manifests MUST also block unsafe local
+                // publication until materialized and verified!
                 self.record_placeholder(&key);
+                if matches!(key, ObjectKey::Manifest { .. }) {
+                    self.record_discovery_issue(key.as_str(), "unresolved_manifest_placeholder");
+                }
                 let _ = self.request_placeholder_download(&key, force_retry);
                 continue;
             }

@@ -396,6 +396,7 @@ impl PendingTrigger {
 
 type ExitSignal = Arc<(Mutex<bool>, Condvar)>;
 type AccountCheckerFn = Arc<dyn Fn() -> Result<AccountVerification, IcloudError> + Send + Sync>;
+type DisconnectDbResultSlot = Arc<(Mutex<Option<Result<(), DurablePublishError>>>, Condvar)>;
 
 struct ActiveRuntime {
     session_gen: u64,
@@ -406,6 +407,7 @@ struct ActiveRuntime {
     account_checker: AccountCheckerFn,
     observers: Option<Box<dyn IcloudObserverHandle>>,
     stop_flag: Arc<AtomicBool>,
+    attach_exited: ExitSignal,
     worker_exited: ExitSignal,
     thread: Option<JoinHandle<()>>,
 }
@@ -435,7 +437,7 @@ pub struct SyncWorker {
     signals: Arc<(Mutex<SignalState>, Condvar)>,
     status: Arc<Mutex<SyncWorkerStatus>>,
     last_report: Arc<Mutex<Option<ReconcileReport>>>,
-    lifecycle_lock: Mutex<()>,
+    pending_disconnect_token: Mutex<Option<BindingToken>>,
     lingering_exits: Mutex<Vec<ExitSignal>>,
     runtime: Mutex<Option<ActiveRuntime>>,
 }
@@ -458,7 +460,7 @@ impl SyncWorker {
             signals: Arc::new((Mutex::new(SignalState::default()), Condvar::new())),
             status: Arc::new(Mutex::new(SyncWorkerStatus::default())),
             last_report: Arc::new(Mutex::new(None)),
-            lifecycle_lock: Mutex::new(()),
+            pending_disconnect_token: Mutex::new(None),
             lingering_exits: Mutex::new(Vec::new()),
             runtime: Mutex::new(None),
         })
@@ -533,11 +535,6 @@ impl SyncWorker {
         provider: P,
         config: SyncWorkerConfig,
     ) -> Result<u64, IcloudError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
         if runtime_mode != PublicationRuntimeMode::Production {
             return Err(IcloudError::ConsentRequired);
         }
@@ -558,7 +555,7 @@ impl SyncWorker {
         }
 
         // Refuse to start a second worker while any prior timed-out worker
-        // thread or observer teardown is still running.
+        // thread, observer teardown, attach, or disconnect DB write is still running.
         if self.has_lingering_runtime() {
             return Err(IcloudError::Io {
                 code: "previous_worker_still_stopping".to_string(),
@@ -593,7 +590,14 @@ impl SyncWorker {
         }
 
         // Stop any prior active runtime first; refuse reattach if teardown timed out.
-        if self.stop_runtime_locked(config.shutdown_timeout, false) == ShutdownOutcome::TimedOut {
+        if self.stop_runtime_until(Instant::now() + config.shutdown_timeout)
+            == ShutdownOutcome::TimedOut
+        {
+            return Err(IcloudError::Io {
+                code: "previous_worker_still_stopping".to_string(),
+            });
+        }
+        if self.has_lingering_runtime() {
             return Err(IcloudError::Io {
                 code: "previous_worker_still_stopping".to_string(),
             });
@@ -602,35 +606,23 @@ impl SyncWorker {
         let session_gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let session_aborted = Arc::new(AtomicBool::new(false));
-        let worker_exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let attach_exited: ExitSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_exited: ExitSignal = Arc::new((Mutex::new(true), Condvar::new()));
 
         let provider_name = provider.provider_name().to_string();
         let library_id_str = token.destination.library_id.as_str().to_string();
         let account_checker = provider.account_checker();
-
-        // Register system observers (account change + remote updates) bound to
-        // THIS exact `session_gen` so stale callbacks invalidate immediately.
-        let account_worker = Arc::downgrade(self);
-        let account_session_gen = session_gen;
-        let on_account_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(worker) = account_worker.upgrade() {
-                worker.handle_account_notification_for_session(account_session_gen);
-            }
-        });
-
-        let remote_worker = Arc::downgrade(self);
-        let remote_session_gen = session_gen;
-        let on_remote_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(worker) = remote_worker.upgrade() {
-                worker.handle_remote_notification_for_session(remote_session_gen);
-            }
-        });
-
-        let observers = provider.start_system_observers(on_account_change, on_remote_change)?;
         let cancel_flag = provider.cancellation_flag();
         let provider_box: Arc<Mutex<Box<dyn SyncWorkerProvider>>> =
             Arc::new(Mutex::new(Box::new(provider)));
 
+        // Install `signals`, fresh status, and `ActiveRuntime` BEFORE starting
+        // observers so:
+        // 1. Any account/remote notification arriving during observer startup
+        //    is delivered to this `session_gen` instead of being discarded.
+        // 2. A concurrent `shutdown()` / `disconnect()` while observer startup
+        //    is blocked invalidates immediately without deadlocking on a
+        //    coarse lifecycle lock.
         {
             let (lock, cvar) = &*self.signals;
             let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,11 +638,16 @@ impl SyncWorker {
             }
             cvar.notify_all();
         }
-
-        // Clear all stale status/report fields from any prior binding!
         {
             let mut last_rep = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
             *last_rep = None;
+        }
+        {
+            let mut pending_disc = self
+                .pending_disconnect_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *pending_disc = None;
         }
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -667,16 +664,86 @@ impl SyncWorker {
                 last_error_code: None,
             };
         }
+        {
+            let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt_guard.is_some() {
+                let (l, c) = &*attach_exited;
+                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                c.notify_all();
+                return Err(IcloudError::Io {
+                    code: "previous_worker_still_stopping".to_string(),
+                });
+            }
+            *rt_guard = Some(ActiveRuntime {
+                session_gen,
+                token: token.clone(),
+                provider: Arc::clone(&provider_box),
+                cancel_flag,
+                session_aborted: Arc::clone(&session_aborted),
+                account_checker,
+                observers: None,
+                stop_flag: Arc::clone(&stop_flag),
+                attach_exited: Arc::clone(&attach_exited),
+                worker_exited: Arc::clone(&worker_exited),
+                thread: None,
+            });
+        }
+
+        // Register system observers (account change + remote updates) bound to
+        // THIS exact `session_gen` with `self.runtime` unlocked!
+        let account_worker = Arc::downgrade(self);
+        let account_session_gen = session_gen;
+        let on_account_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(worker) = account_worker.upgrade() {
+                worker.handle_account_notification_for_session(account_session_gen);
+            }
+        });
+
+        let remote_worker = Arc::downgrade(self);
+        let remote_session_gen = session_gen;
+        let on_remote_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(worker) = remote_worker.upgrade() {
+                worker.handle_remote_notification_for_session(remote_session_gen);
+            }
+        });
+
+        let observers_res = {
+            let prov = provider_box.lock().unwrap_or_else(|e| e.into_inner());
+            prov.start_system_observers(on_account_change, on_remote_change)
+        };
+
+        let observers = match observers_res {
+            Ok(obs) => obs,
+            Err(err) => {
+                self.cleanup_aborted_attach(session_gen, &attach_exited);
+                return Err(err);
+            }
+        };
+
+        // Check if shutdown, disconnect, or account mismatch invalidated us
+        // while `start_system_observers` was running!
+        if !self.is_session_current(session_gen, &stop_flag)
+            || session_aborted.load(Ordering::Acquire)
+        {
+            observers.stop();
+            self.cleanup_aborted_attach(session_gen, &attach_exited);
+            return Err(IcloudError::Cancelled);
+        }
+
+        {
+            let (ex_lock, _) = &*worker_exited;
+            *ex_lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
 
         let worker_arc = Arc::clone(self);
         let thread_provider = Arc::clone(&provider_box);
-        let thread_token = token.clone();
-        let thread_config = config.clone();
+        let thread_token = token;
+        let thread_config = config;
         let thread_stop = Arc::clone(&stop_flag);
         let thread_aborted = Arc::clone(&session_aborted);
         let thread_exited = Arc::clone(&worker_exited);
 
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("quill-sync-worker".into())
             .spawn(move || {
                 worker_arc.run_loop(
@@ -692,29 +759,82 @@ impl SyncWorker {
                 let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
                 *done = true;
                 ex_cvar.notify_all();
-            })
-            .map_err(|_| {
-                observers.stop();
-                IcloudError::Io {
-                    code: "sync_worker_spawn_failed".to_string(),
+            }) {
+            Ok(h) => h,
+            Err(_) => {
+                {
+                    let (ex_lock, ex_cvar) = &*worker_exited;
+                    *ex_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    ex_cvar.notify_all();
                 }
-            })?;
+                observers.stop();
+                self.cleanup_aborted_attach(session_gen, &attach_exited);
+                return Err(IcloudError::Io {
+                    code: "sync_worker_spawn_failed".to_string(),
+                });
+            }
+        };
 
-        let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        *rt_guard = Some(ActiveRuntime {
-            session_gen,
-            token,
-            provider: provider_box,
-            cancel_flag,
-            session_aborted,
-            account_checker,
-            observers: Some(observers),
-            stop_flag,
-            worker_exited,
-            thread: Some(handle),
-        });
+        let rejected_resources = {
+            let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut rt) = *rt_guard {
+                if rt.session_gen == session_gen
+                    && self.is_session_current(session_gen, &stop_flag)
+                    && !session_aborted.load(Ordering::Acquire)
+                {
+                    rt.observers = Some(observers);
+                    rt.thread = Some(handle);
+                    None
+                } else {
+                    Some((observers, handle))
+                }
+            } else {
+                Some((observers, handle))
+            }
+        };
+
+        if let Some((obs, worker_handle)) = rejected_resources {
+            stop_flag.store(true, Ordering::Release);
+            session_aborted.store(true, Ordering::Release);
+            {
+                let (_, cvar) = &*self.signals;
+                cvar.notify_all();
+            }
+            obs.stop();
+            let _ = worker_handle.join();
+            self.cleanup_aborted_attach(session_gen, &attach_exited);
+            return Err(IcloudError::Cancelled);
+        }
+
+        {
+            let (l, c) = &*attach_exited;
+            *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            c.notify_all();
+        }
 
         Ok(session_gen)
+    }
+
+    fn cleanup_aborted_attach(&self, session_gen: u64, attach_exited: &ExitSignal) {
+        {
+            let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if rt_guard.as_ref().is_some_and(|r| r.session_gen == session_gen) {
+                rt_guard.take();
+            }
+        }
+        {
+            let (lock, cvar) = &*self.signals;
+            let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if sig.active_session_gen == Some(session_gen) {
+                sig.active_session_gen = None;
+                sig.stop_requested = true;
+                sig.pending_triggers.clear();
+            }
+            cvar.notify_all();
+        }
+        let (l, c) = &**attach_exited;
+        *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        c.notify_all();
     }
 
     /// Notify the worker that a local synced edit committed in SQLite.
@@ -770,13 +890,11 @@ impl SyncWorker {
     /// Deliver an account-change notification stamped with `session_gen`.
     /// Stale notifications from prior sessions are ignored.
     ///
-    /// On active sign-out or account mismatch, invalidates `cancel_flag`,
-    /// `session_aborted`, `session_counter`, and the exact bound row in
-    /// `sync_destinations` IMMEDIATELY — without waiting for any in-flight
-    /// reconciliation pass to finish!
-    pub fn handle_account_notification_for_session(&self, session_gen: u64) -> bool {
-        // Grab lock-free handles for this exact session, then drop `runtime`
-        // before calling the native account check or touching SQLite.
+    /// On active sign-out, account mismatch, OR indeterminate identity check
+    /// error, invalidates `cancel_flag`, `session_aborted`, `stop_flag`, and
+    /// `session_counter` IMMEDIATELY — never blocking the posting thread on a
+    /// contended SQLite mutex and never letting an in-flight pass commit.
+    pub fn handle_account_notification_for_session(self: &Arc<Self>, session_gen: u64) -> bool {
         let handles = {
             let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt_guard
@@ -806,8 +924,68 @@ impl SyncWorker {
             }
         }
 
+        // If invoked on the main thread, fail closed immediately for any
+        // in-flight pass and perform the native check + persistence off-main!
+        if !crate::sync::icloud_probe::is_off_main_thread() {
+            cancel_flag.store(true, Ordering::Release);
+            session_aborted.store(true, Ordering::Release);
+            let worker = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("quill-sync-acct-recheck".into())
+                .spawn(move || {
+                    let res = account_checker();
+                    worker.apply_account_notification_result(
+                        session_gen,
+                        &token,
+                        &cancel_flag,
+                        &session_aborted,
+                        &stop_flag,
+                        res,
+                    );
+                });
+            return true;
+        }
+
         // Check live account identity OFF all worker locks and OFF DB locks.
-        match account_checker() {
+        let res = account_checker();
+        self.apply_account_notification_result(
+            session_gen,
+            &token,
+            &cancel_flag,
+            &session_aborted,
+            &stop_flag,
+            res,
+        )
+    }
+
+    fn persist_account_pause_nonblocking(&self, token: BindingToken, observed: Option<&'static str>) {
+        // Persist immediately if `db.conn` is uncontended; if another thread
+        // holds the DB lock, offload persistence to a background thread so
+        // notification callbacks NEVER block the posting thread on SQLite!
+        let can_lock_now = self.db.conn.try_lock().is_ok();
+        if can_lock_now {
+            let _ = pause_binding_for_account_change(&self.db, &token, observed);
+        } else {
+            let db = self.db.clone();
+            let _ = std::thread::Builder::new()
+                .name("quill-sync-acct-pause-db".into())
+                .spawn(move || {
+                    let _ = pause_binding_for_account_change(&db, &token, observed);
+                });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_account_notification_result(
+        &self,
+        session_gen: u64,
+        token: &BindingToken,
+        cancel_flag: &AtomicBool,
+        session_aborted: &AtomicBool,
+        stop_flag: &AtomicBool,
+        res: Result<AccountVerification, IcloudError>,
+    ) -> bool {
+        match res {
             Ok(AccountVerification::SignedOut) => {
                 cancel_flag.store(true, Ordering::Release);
                 session_aborted.store(true, Ordering::Release);
@@ -822,8 +1000,8 @@ impl SyncWorker {
                     )
                     .is_ok()
                 {
-                    let _ = pause_binding_for_account_change(&self.db, &token, None);
                     self.mark_paused_for_account_session(session_gen);
+                    self.persist_account_pause_nonblocking(token.clone(), None);
                 }
                 true
             }
@@ -841,16 +1019,35 @@ impl SyncWorker {
                     )
                     .is_ok()
                 {
-                    let _ = pause_binding_for_account_change(
-                        &self.db,
-                        &token,
+                    self.mark_paused_for_account_session(session_gen);
+                    self.persist_account_pause_nonblocking(
+                        token.clone(),
                         Some("icloud-unmatched-account"),
                     );
-                    self.mark_paused_for_account_session(session_gen);
                 }
                 true
             }
-            Ok(AccountVerification::Matched) | Err(_) => {
+            Err(err) => {
+                // Fail closed immediately on indeterminate account identity so
+                // an in-flight pass can NEVER write, delete, or commit!
+                cancel_flag.store(true, Ordering::Release);
+                session_aborted.store(true, Ordering::Release);
+                stop_flag.store(true, Ordering::Release);
+                if self
+                    .session_counter
+                    .compare_exchange(
+                        session_gen,
+                        session_gen.saturating_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.mark_indeterminate_account_error(session_gen, err.category_code());
+                }
+                true
+            }
+            Ok(AccountVerification::Matched) => {
                 let (lock, cvar) = &*self.signals;
                 let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if sig.active_session_gen != Some(session_gen) || sig.stop_requested {
@@ -861,6 +1058,33 @@ impl SyncWorker {
                 true
             }
         }
+    }
+
+    fn mark_indeterminate_account_error(&self, session_gen: u64, code: &str) {
+        let matched = {
+            let (lock, cvar) = &*self.signals;
+            let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let is_match = sig.active_session_gen == Some(session_gen);
+            if is_match {
+                sig.paused_for_account = true;
+                sig.pending_triggers.clear();
+                sig.local_edit_first_at = None;
+                sig.local_edit_last_at = None;
+            }
+            cvar.notify_all();
+            is_match
+        };
+        if !matched {
+            return;
+        }
+        let snapshot = {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.state = WorkerState::Error;
+            st.verified_complete = false;
+            st.last_error_code = Some(code.to_string());
+            st.clone()
+        };
+        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
     }
 
     /// Trigger an immediate non-blocking manual sync (bypasses local-edit
@@ -948,17 +1172,70 @@ impl SyncWorker {
         }
     }
 
-    /// Disconnect the active destination cleanly: invalidates callbacks and
-    /// SQLite binding IMMEDIATELY (so any in-flight pass fails pre-commit
-    /// verification), cancels in-flight transfers, tears down native observers
-    /// and joins the worker thread strictly within `timeout`, preserving local
-    /// files and history.
+    /// Disconnect the active destination cleanly: invalidates in-memory
+    /// session/cancel/abort flags FIRST, persists SQLite disconnection within
+    /// `timeout` (propagating errors or timeouts and preserving a retry path
+    /// without ever claiming `Disconnected` while SQLite stays active!), and
+    /// tears down observers and the worker thread within the same shared
+    /// `timeout` deadline.
     pub fn disconnect(&self, timeout: Duration) -> Result<ShutdownOutcome, IcloudError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let outcome = self.stop_runtime_locked(timeout, true);
+        let deadline = Instant::now() + timeout;
+
+        // 1. Take active runtime (if any) and invalidate immediately BEFORE
+        //    any SQLite wait or observer teardown.
+        let mut active_rt = {
+            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+
+        let token_to_disconnect = if let Some(ref active) = active_rt {
+            self.invalidate_active_runtime(active);
+            let tok = active.token.clone();
+            *self
+                .pending_disconnect_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+            Some(tok)
+        } else {
+            self.pending_disconnect_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+
+        // 2. Persist SQLite disconnection strictly bounded by `deadline`.
+        let mut persist_err: Option<IcloudError> = None;
+        if let Some(ref token) = token_to_disconnect {
+            match self.disconnect_destination_bounded(token, deadline) {
+                Ok(()) => {
+                    *self
+                        .pending_disconnect_token
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Err(err) => {
+                    persist_err = Some(err);
+                }
+            }
+        }
+
+        // 3. Finish observer/attach/worker teardown within the same `deadline`.
+        let outcome = match active_rt {
+            Some(ref mut active) => self.finish_teardown_until(active, deadline),
+            None => ShutdownOutcome::NotRunning,
+        };
+
+        if let Some(err) = persist_err {
+            {
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                st.state = WorkerState::Error;
+                st.verified_complete = false;
+                st.last_error_code = Some(err.category_code().to_string());
+            }
+            self.emit_status_snapshot();
+            return Err(err);
+        }
+
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Disconnected;
@@ -971,16 +1248,100 @@ impl SyncWorker {
         Ok(outcome)
     }
 
+    fn disconnect_destination_bounded(
+        &self,
+        token: &BindingToken,
+        deadline: Instant,
+    ) -> Result<(), IcloudError> {
+        let db_clone = self.db.clone();
+        let token_clone = token.clone();
+        let result_slot: DisconnectDbResultSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let exited_sig: ExitSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let res_for_thread = Arc::clone(&result_slot);
+        let exited_for_thread = Arc::clone(&exited_sig);
+
+        let join_res = std::thread::Builder::new()
+            .name("quill-sync-disconnect-db".into())
+            .spawn(move || {
+                let res = disconnect_destination(&db_clone, &token_clone);
+                {
+                    let (l, c) = &*res_for_thread;
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    c.notify_all();
+                }
+                {
+                    let (l, c) = &*exited_for_thread;
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    c.notify_all();
+                }
+            });
+
+        let handle = match join_res {
+            Ok(h) => h,
+            Err(_) => {
+                return Err(IcloudError::Io {
+                    code: "disconnect_db_spawn_failed".to_string(),
+                });
+            }
+        };
+
+        let (l, c) = &*result_slot;
+        let mut guard = l.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(guard);
+                self.record_lingering(exited_sig);
+                return Err(IcloudError::Io {
+                    code: "disconnect_timed_out".to_string(),
+                });
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (next, wait_res) = c
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if wait_res.timed_out() && guard.is_none() {
+                drop(guard);
+                self.record_lingering(exited_sig);
+                return Err(IcloudError::Io {
+                    code: "disconnect_timed_out".to_string(),
+                });
+            }
+        }
+        let outcome = guard.take().expect("result populated");
+        drop(guard);
+        let _ = handle.join();
+
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(DurablePublishError::StaleBinding { .. }) => {
+                // Only treat `StaleBinding` as already-disconnected if SQLite
+                // actually confirms this destination row is no longer active!
+                let still_active = load_destination(&self.db, &token.destination)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.is_active && row.binding_epoch == token.binding_epoch);
+                if still_active {
+                    Err(IcloudError::DurableState {
+                        code: "disconnect_failed".to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            Err(other) => Err(IcloudError::DurableState {
+                code: super::icloud::sanitize_detail(&other.to_string()),
+            }),
+        }
+    }
+
     /// Bounded shutdown invoked from `Core::shutdown()` AFTER
     /// `Core::flush_pending_writes()` has committed the final local reading
-    /// position durably in SQLite. Never hangs app quit on slow cloud I/O or
-    /// slow observer teardown.
+    /// position durably in SQLite. Never hangs app quit on slow cloud I/O,
+    /// blocked observer startup, or slow observer teardown.
     pub fn shutdown(&self, timeout: Duration) -> ShutdownOutcome {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let outcome = self.stop_runtime_locked(timeout, false);
+        let outcome = self.stop_runtime_until(Instant::now() + timeout);
         if outcome != ShutdownOutcome::NotRunning {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Disabled;
@@ -1002,26 +1363,7 @@ impl SyncWorker {
         cvar.notify_all();
     }
 
-    fn stop_runtime_locked(
-        &self,
-        timeout: Duration,
-        disconnect_in_db: bool,
-    ) -> ShutdownOutcome {
-        // Compute ONE shared deadline BEFORE observer teardown or thread wait
-        // so the entire shutdown/disconnect stays strictly bounded by `timeout`.
-        let deadline = Instant::now() + timeout;
-
-        let mut rt = {
-            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        let Some(ref mut active) = rt else {
-            return ShutdownOutcome::NotRunning;
-        };
-
-        // 1. Invalidate session generation, abort flag, and cancel flag
-        //    IMMEDIATELY so no in-flight commit or callback can land after
-        //    this instant.
+    fn invalidate_active_runtime(&self, active: &ActiveRuntime) {
         let _ = self.session_counter.compare_exchange(
             active.session_gen,
             active.session_gen.saturating_add(1),
@@ -1032,34 +1374,71 @@ impl SyncWorker {
         active.session_aborted.store(true, Ordering::Release);
         active.cancel_flag.store(true, Ordering::Release);
 
-        // 2. If disconnecting, immediately mark the destination disconnected in
-        //    SQLite BEFORE waiting for teardown so any in-flight transaction's
-        //    `verify_active_binding_on` fails closed right away!
-        if disconnect_in_db {
-            let _ = disconnect_destination(&self.db, &active.token);
-        }
-
-        // 3. Wake the worker loop and mark stop requested.
         {
             let (lock, cvar) = &*self.signals;
             let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-            sig.active_session_gen = None;
-            sig.stop_requested = true;
-            sig.pending_triggers.clear();
-            sig.local_edit_first_at = None;
-            sig.local_edit_last_at = None;
+            if sig.active_session_gen == Some(active.session_gen) {
+                sig.active_session_gen = None;
+                sig.stop_requested = true;
+                sig.pending_triggers.clear();
+                sig.local_edit_first_at = None;
+                sig.local_edit_last_at = None;
+            }
             cvar.notify_all();
         }
 
-        // 4. Clear scheduler state when uncontended (lock-free `cancel_flag` is
-        //    already armed even while an active pass holds `provider` mutex).
         if let Ok(prov) = active.provider.try_lock() {
             prov.cancel_transfers();
         }
+    }
 
+    fn stop_runtime_until(&self, deadline: Instant) -> ShutdownOutcome {
+        let mut rt = {
+            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(ref mut active) = rt else {
+            return ShutdownOutcome::NotRunning;
+        };
+        self.invalidate_active_runtime(active);
+        self.finish_teardown_until(active, deadline)
+    }
+
+    fn wait_exit_signal_until(sig: &ExitSignal, deadline: Instant) -> bool {
+        let (ex_lock, ex_cvar) = &**sig;
+        let mut exited = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*exited {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, res) = ex_cvar
+                .wait_timeout(exited, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            exited = guard;
+            if res.timed_out() && !*exited {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_teardown_until(
+        &self,
+        active: &mut ActiveRuntime,
+        deadline: Instant,
+    ) -> ShutdownOutcome {
         let mut timed_out = false;
 
-        // 5. Tear down native run-loop observers strictly within `deadline`.
+        // 1. If an attach is still mid-observer-startup, wait strictly up to
+        //    `deadline` for it to observe cancellation and tear down.
+        if !Self::wait_exit_signal_until(&active.attach_exited, deadline) {
+            timed_out = true;
+            self.record_lingering(Arc::clone(&active.attach_exited));
+        }
+
+        // 2. Tear down native run-loop observers strictly within `deadline`.
         if let Some(obs) = active.observers.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let obs_exited_sig = obs.exited_signal();
@@ -1134,33 +1513,13 @@ impl SyncWorker {
             }
         }
 
-        // 6. Wait up to the SAME `deadline` for the worker thread to finish.
-        let (ex_lock, ex_cvar) = &*active.worker_exited;
-        let mut exited = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !*exited {
-            let now = Instant::now();
-            if now >= deadline {
-                timed_out = true;
-                break;
-            }
-            let wait = deadline.saturating_duration_since(now);
-            let (guard, res) = ex_cvar
-                .wait_timeout(exited, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            exited = guard;
-            if res.timed_out() && !*exited {
-                timed_out = true;
-                break;
-            }
-        }
-        let worker_finished = *exited;
-        drop(exited);
-
-        if worker_finished {
+        // 3. Wait up to the SAME `deadline` for the worker thread to finish.
+        if Self::wait_exit_signal_until(&active.worker_exited, deadline) {
             if let Some(handle) = active.thread.take() {
                 let _ = handle.join();
             }
         } else {
+            timed_out = true;
             self.record_lingering(Arc::clone(&active.worker_exited));
         }
 

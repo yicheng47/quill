@@ -24,7 +24,7 @@ use crate::sync::publish::{
     detect_relayed_writer_fork, ensure_no_live_unsuperseded_abandoned_manifest,
     is_exact_staged_manifest_in_flight, load_staged_generation_summary_on,
     load_writer_confirmed_ceiling_and_abandoned_on, merge_remote_branch_in_tx,
-    observe_and_confirm_staged, pause_destination_unsupported,
+    observe_and_confirm_staged_with_abort, pause_destination_unsupported,
     plan_remote_compatibility_and_forks, record_abandoned_receipt_in_tx, record_remote_blobs_in_tx,
     remove_owned_pinned_files, replica_state_is_empty, validate_protection_mode_for_runtime,
     verify_active_binding_on, BindingToken, ConfirmOutcome, DestinationKey, DurablePublishError,
@@ -1404,8 +1404,14 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
         //    NEVER commits remote branch merges or rotations before projection!
         //    Isolates transient errors on unrelated peer manifests so healthy
         //    peers still receive while unsafe local publication stays blocked.
-        let mut planned =
-            plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, true)?;
+        let mut planned = plan_remote_compatibility_and_forks(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            true,
+            abort_flag,
+        )?;
 
         // 2. Credit our own already-confirmed active staged generation BEFORE
         //    inspecting remote peers for relayed forks.
@@ -1415,15 +1421,24 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
             load_staged_generation_summary_on(&conn, &token.destination)?.is_some()
         };
         if has_active_staged {
-            if let ConfirmOutcome::GenerationConflict { .. } = observe_and_confirm_staged(
-                db,
-                token,
-                runtime_mode,
-                provider,
-                observed_account_id,
-            )? {
-                planned =
-                    plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, true)?;
+            if let ConfirmOutcome::GenerationConflict { .. } =
+                observe_and_confirm_staged_with_abort(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    observed_account_id,
+                    abort_flag,
+                )?
+            {
+                planned = plan_remote_compatibility_and_forks(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    true,
+                    abort_flag,
+                )?;
             }
         }
         let current_writer = planned.active_writer;
@@ -2115,6 +2130,7 @@ fn commit_receive_in_tx(
         }
     }
 
+    check_not_aborted(abort_flag)?;
     tx.commit()?;
     Ok((apply_res, queued, retired_downloads))
 }

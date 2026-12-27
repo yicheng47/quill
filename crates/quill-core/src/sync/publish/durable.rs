@@ -2839,7 +2839,9 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
     runtime_mode: PublicationRuntimeMode,
     provider: &P,
     staged: &StagedGenerationSummary,
+    abort_flag: Option<&AtomicBool>,
 ) -> DurablePublishResult<PriorStageReconcileOutcome> {
+    check_not_aborted(abort_flag)?;
     let (manifest_bytes, objects, prior_max_confirmed, prior_abandoned) = {
         let mut conn = db.reader();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -2874,6 +2876,7 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
 
     let mut all_confirmed = true;
     for obj in &objects {
+        check_not_aborted(abort_flag)?;
         let expected_meta = ObjectMeta {
             byte_length: obj.byte_length,
             digest: obj.digest.clone(),
@@ -2915,12 +2918,14 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
             });
         }
 
+        check_not_aborted(abort_flag)?;
         let retired_pins = {
             let mut conn = db
                 .conn
                 .lock()
                 .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_not_aborted(abort_flag)?;
             let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
             let Some(current) = load_staged_generation_summary_on(&tx, &token.destination)? else {
                 return Ok(PriorStageReconcileOutcome::None);
@@ -2938,6 +2943,7 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
                 now,
             )?;
             let retired = delete_staged_rows_in_tx(&tx, &token.destination)?;
+            check_not_aborted(abort_flag)?;
             tx.commit()?;
             retired
         };
@@ -2953,6 +2959,7 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
     // `manifest_bytes` (preserving unavailable-object behavior when hidden),
     // and reconstruct strictly from those exact verified bytes so a stale body
     // can never credit the stage while dropping edits or reviews.
+    check_not_aborted(abort_flag)?;
     let fetched_manifest = match provider.get(&staged.manifest_key) {
         Ok(b) => b,
         Err(ProviderError::NotFound { .. }) => {
@@ -3003,12 +3010,14 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
 
     let confirmed_state_fp = compute_state_fingerprint(&confirmed_gen.state)?;
 
+    check_not_aborted(abort_flag)?;
     let (cleared_revisions, retained_newer_revisions, retired_pins) = {
         let mut conn = db
             .conn
             .lock()
             .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_not_aborted(abort_flag)?;
         let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
         let Some(current) = load_staged_generation_summary_on(&tx, &token.destination)? else {
             return Ok(PriorStageReconcileOutcome::None);
@@ -3313,6 +3322,7 @@ fn reconcile_prior_writer_staged_generation<P: SyncObjectProvider>(
         )?;
 
         let retired = delete_staged_rows_in_tx(&tx, &token.destination)?;
+        check_not_aborted(abort_flag)?;
         tx.commit()?;
         (cleared, retained, retired)
     };
@@ -3697,7 +3707,7 @@ pub fn check_remote_compatibility_and_forks<P: SyncObjectProvider>(
     provider: &P,
 ) -> DurablePublishResult<RemoteCheckOutcome> {
     let planned =
-        plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, false)?;
+        plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, false, None)?;
 
     let mut active_writer = planned.active_writer;
     let mut rotated_from = None;
@@ -3844,7 +3854,9 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
     runtime_mode: PublicationRuntimeMode,
     provider: &P,
     allow_transient_peer_errors: bool,
+    abort_flag: Option<&AtomicBool>,
 ) -> DurablePublishResult<PlannedRemoteCheck> {
+    check_not_aborted(abort_flag)?;
     let mut local_state = ensure_or_rotate_identity(db)?;
     {
         let conn = db.reader();
@@ -3880,6 +3892,7 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
             runtime_mode,
             provider,
             &prior_staged,
+            abort_flag,
         )? {
             abandoned_stale_staged_generation = Some((writer_id, generation));
         }
@@ -4406,7 +4419,14 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
         let mut newly_confirmed_gen = 0u64;
         if let Some(ref staged) = snap.staged_summary {
             if staged.writer_id == old_writer && staged.status != "conflicted" {
-                match observe_and_confirm_staged(db, token, runtime_mode, provider, None)? {
+                match observe_and_confirm_staged_with_abort(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    None,
+                    abort_flag,
+                )? {
                     ConfirmOutcome::Confirmed { generation, .. } => {
                         newly_confirmed_gen = generation;
                     }
@@ -6124,6 +6144,7 @@ pub(crate) fn observe_and_confirm_staged_with_abort<P: SyncObjectProvider>(
             runtime_mode,
             provider,
             &staged,
+            abort_flag,
         )? {
             PriorStageReconcileOutcome::None | PriorStageReconcileOutcome::Abandoned { .. } => {
                 Ok(ConfirmOutcome::NoStagedGeneration)
@@ -6314,6 +6335,10 @@ pub(crate) fn observe_and_confirm_staged_with_abort<P: SyncObjectProvider>(
     }
 
     // EVERY required object (blobs, chunks, AND manifest) is remotely confirmed!
+    // Recheck abort BEFORE taking the SQLite write lock so a shutdown/sign-out
+    // after the final provider verification never clears dirty revisions or
+    // deletes staged rows.
+    check_not_aborted(abort_flag)?;
     // Re-verify integrity inside BEGIN IMMEDIATE and commit atomically.
     let (cleared_revisions, retained_newer_revisions, retired_pins) = {
         let mut conn = db
@@ -6584,6 +6609,7 @@ pub(crate) fn observe_and_confirm_staged_with_abort<P: SyncObjectProvider>(
         }
 
         let retired = delete_staged_rows_in_tx(&tx, &token.destination)?;
+        check_not_aborted(abort_flag)?;
         tx.commit()?;
         (cleared, retained, retired)
     };

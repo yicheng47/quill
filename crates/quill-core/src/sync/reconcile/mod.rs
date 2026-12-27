@@ -645,7 +645,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
                 total_affected.merge_from(&late_dl.affected);
                 downloads.merge_from(&late_dl);
             }
-            let _ = provider.discover_sibling_libraries();
+            let sibling_discovery_err = provider.discover_sibling_libraries().err();
             let publish_guard_err = late_rec
                 .transient_peer_manifest_errors
                 .first()
@@ -655,6 +655,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
                         "peer manifest {key} transiently unreadable ({reason}); refusing unsafe publication"
                     ),
                 })
+                .or(sibling_discovery_err)
                 .or_else(|| {
                     provider
                         .unresolved_discovery_reason(&library_prefix)
@@ -954,6 +955,7 @@ fn finalize_reconcile_state_in_tx(
         ],
     )?;
 
+    check_not_aborted(abort_flag)?;
     tx.commit()?;
     Ok((verified_complete, next_verified))
 }
@@ -1021,6 +1023,9 @@ fn record_reconcile_attempt_error(
             now,
         ],
     )?;
+    if check_not_aborted(abort_flag).is_err() {
+        return Ok(());
+    }
     tx.commit()?;
     Ok(())
 }

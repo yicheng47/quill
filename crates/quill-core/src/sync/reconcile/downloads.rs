@@ -1386,6 +1386,10 @@ fn download_and_install_one<P: SyncObjectProvider>(
                         "staged book file changed right before atomic rename".to_string(),
                     )
                 } else {
+                    if let Err(abort_err) = check_not_aborted(abort_flag) {
+                        let _ = fs::remove_file(&abs_staged_path);
+                        return Err(abort_err.into());
+                    }
                     let abs_target = db.resolve_path(&target_rel);
                     match atomic_replace_file(&abs_staged_path, &abs_target) {
                         Ok(()) => {
@@ -1395,6 +1399,11 @@ fn download_and_install_one<P: SyncObjectProvider>(
                                 &entry.book_id,
                                 entry.asset_kind,
                             )?;
+                            // Recheck abort after rename: leave the renamed
+                            // file in place and roll back SQLite so existing
+                            // crash recovery handles the already-renamed book
+                            // cleanly on next pass without losing data.
+                            check_not_aborted(abort_flag)?;
                             if cur_file_path != target_rel {
                                 tx.execute(
                                     "UPDATE books SET file_path = ?1 WHERE id = ?2",
@@ -1410,6 +1419,7 @@ fn download_and_install_one<P: SyncObjectProvider>(
                 }
             }
             AssetKind::Cover => {
+                check_not_aborted(abort_flag)?;
                 let bytes = cover_bytes.as_deref().expect("cover_bytes loaded above");
                 tx.execute(
                     "UPDATE books SET cover_data = ?1, cover_path = NULL WHERE id = ?2",
@@ -1440,6 +1450,7 @@ fn download_and_install_one<P: SyncObjectProvider>(
                     entry.asset_kind.as_str(),
                 ],
             )?;
+            check_not_aborted(abort_flag)?;
             tx.commit()?;
             PhaseCOutcome::Installed(installed)
         } else {
