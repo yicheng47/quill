@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use uuid::Uuid;
@@ -159,8 +159,81 @@ pub trait SyncObjectProvider {
     /// Read raw bytes of a visible, remotely confirmed object.
     fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>>;
 
+    /// Stream raw bytes of a visible, remotely confirmed object directly into
+    /// `dest` using bounded buffers. Returns the exact number of bytes written.
+    fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+        let bytes = self.get(key)?;
+        let mut out = File::create(dest).map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to create {}: {e}", dest.display()),
+        })?;
+        out.write_all(&bytes).map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to write {}: {e}", dest.display()),
+        })?;
+        out.flush().map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to flush {}: {e}", dest.display()),
+        })?;
+        Ok(bytes.len() as u64)
+    }
+
     /// List visible, remotely confirmed objects under `prefix` in ascending key order.
     fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>>;
+
+    /// Delete one remotely confirmed object at `key` (used strictly by safe
+    /// local-writer manifest/chunk pruning). Returns `Ok(true)` if an object
+    /// was deleted, or `Ok(false)` if already absent.
+    fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool>;
+
+    /// Verify that `visible_confirmed_manifests` is the COMPLETE set of live
+    /// confirmed manifests under `writer_prefix` (with no hidden, omitted, or
+    /// unseen manifests) and that every live in-flight staged manifest under
+    /// `writer_prefix` is accounted for in `accounted_staged_manifests` with
+    /// exact matching metadata.
+    ///
+    /// Defaults conservatively to `Ok(false)` so providers that cannot prove
+    /// complete writer manifest coverage skip destructive pruning safely.
+    fn verify_complete_writer_manifest_coverage(
+        &self,
+        _writer_prefix: &str,
+        _visible_confirmed_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+        _accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+    ) -> ProviderResult<bool> {
+        Ok(false)
+    }
+}
+
+/// Request and byte counters captured by `SimulatedProvider` for repeatable
+/// transfer benchmarks and reuse assertions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProviderMetrics {
+    pub put_requests: u64,
+    pub put_bytes: u64,
+    pub get_requests: u64,
+    pub get_bytes: u64,
+    pub head_requests: u64,
+    pub list_requests: u64,
+    pub list_entries_returned: u64,
+    pub confirmation_status_requests: u64,
+    pub delete_requests: u64,
+    pub read_keys: Vec<(ObjectKey, u64)>,
+    pub put_keys: Vec<(ObjectKey, u64)>,
+}
+
+impl ProviderMetrics {
+    pub fn total_requests(&self) -> u64 {
+        self.put_requests
+            + self.get_requests
+            + self.head_requests
+            + self.list_requests
+            + self.confirmation_status_requests
+            + self.delete_requests
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.put_bytes + self.get_bytes
+    }
 }
 
 /// Deterministic outcome when driving a confirmation event on `SimulatedProvider`.
@@ -211,6 +284,9 @@ pub enum ProviderOp {
         key: ObjectKey,
         byte_length: u64,
     },
+    Deleted {
+        key: ObjectKey,
+    },
 }
 
 /// Payload custody inside `SimulatedProvider`: small fixture objects stay in
@@ -230,6 +306,53 @@ impl PayloadBacking {
                 key: Box::new(key.clone()),
                 detail: format!("failed to read simulated backing file {}: {e}", path.display()),
             }),
+        }
+    }
+
+    fn write_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+        let mut out = File::create(dest).map_err(|e| ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: format!("failed to create {}: {e}", dest.display()),
+        })?;
+        match self {
+            Self::InMemory(bytes) => {
+                out.write_all(bytes).map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to write {}: {e}", dest.display()),
+                })?;
+                out.flush().map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to flush {}: {e}", dest.display()),
+                })?;
+                Ok(bytes.len() as u64)
+            }
+            Self::FileBacked(path) => {
+                let mut input = File::open(path).map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to open simulated backing file {}: {e}", path.display()),
+                })?;
+                let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+                let mut total = 0u64;
+                loop {
+                    let n = input.read(&mut buf).map_err(|e| ProviderError::LocalSource {
+                        key: Box::new(key.clone()),
+                        detail: format!("failed to read simulated backing file {}: {e}", path.display()),
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n]).map_err(|e| ProviderError::LocalSource {
+                        key: Box::new(key.clone()),
+                        detail: format!("failed to write {}: {e}", dest.display()),
+                    })?;
+                    total += n as u64;
+                }
+                out.flush().map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to flush {}: {e}", dest.display()),
+                })?;
+                Ok(total)
+            }
         }
     }
 
@@ -343,19 +466,89 @@ struct StagedObject {
 /// - delayed, failed, repeated, and reordered confirmations,
 /// - remote peer object injection (`inject_remote_object`).
 #[derive(Debug, Default, Clone)]
+struct SimulatedReadState {
+    metrics: ProviderMetrics,
+    next_get_failures: BTreeMap<ObjectKey, VecDeque<String>>,
+    next_get_corruptions: BTreeMap<ObjectKey, VecDeque<Vec<u8>>>,
+    next_list_failures: BTreeMap<String, VecDeque<String>>,
+}
+
+/// Deterministic provider simulator supporting:
+/// - immutable create with separate local staging vs remote confirmation,
+/// - bounded file-backed custody for `put_immutable_file` and `get_to_file`
+///   (never buffers large book files in RAM) alongside lightweight in-memory
+///   buffers for small fixtures,
+/// - idempotent retries of identical bytes,
+/// - strict rejection of divergent bytes at occupied keys (both immediate and
+///   concurrent staged races),
+/// - partial read/list visibility (`hide_key` / `reveal_key`, `omit_from_list`),
+/// - delayed, failed, repeated, reordered, and corrupted objects/listings,
+/// - safe object deletion (`delete`) for local-writer pruning tests,
+/// - deterministic request and byte metrics (`metrics` / `reset_metrics`),
+/// - remote peer object injection (`inject_remote_object`).
+#[derive(Debug, Default)]
 pub struct SimulatedProvider {
     confirmed: BTreeMap<ObjectKey, StoredObject>,
     staged: BTreeMap<ObjectKey, StagedObject>,
     hidden_from_reads: BTreeSet<ObjectKey>,
+    omitted_from_list: BTreeSet<ObjectKey>,
+    list_order_reversed: bool,
+    list_duplicate_entries: bool,
+    extra_list_entries: BTreeMap<String, Vec<ObjectSummary>>,
     next_put_failures: BTreeMap<ObjectKey, VecDeque<String>>,
+    next_delete_failures: BTreeMap<ObjectKey, VecDeque<String>>,
     next_transfer_id: u64,
     ops: Vec<ProviderOp>,
     backing_dir: Option<Arc<SimulatorBackingDir>>,
+    read_state: Mutex<SimulatedReadState>,
+}
+
+impl Clone for SimulatedProvider {
+    fn clone(&self) -> Self {
+        let rs = self
+            .read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .clone();
+        Self {
+            confirmed: self.confirmed.clone(),
+            staged: self.staged.clone(),
+            hidden_from_reads: self.hidden_from_reads.clone(),
+            omitted_from_list: self.omitted_from_list.clone(),
+            list_order_reversed: self.list_order_reversed,
+            list_duplicate_entries: self.list_duplicate_entries,
+            extra_list_entries: self.extra_list_entries.clone(),
+            next_put_failures: self.next_put_failures.clone(),
+            next_delete_failures: self.next_delete_failures.clone(),
+            next_transfer_id: self.next_transfer_id,
+            ops: self.ops.clone(),
+            backing_dir: self.backing_dir.clone(),
+            read_state: Mutex::new(rs),
+        }
+    }
 }
 
 impl SimulatedProvider {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Snapshot deterministic request and byte counters collected since
+    /// creation or the last `reset_metrics`.
+    pub fn metrics(&self) -> ProviderMetrics {
+        self.read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .metrics
+            .clone()
+    }
+
+    /// Reset request and byte counters without modifying stored objects or faults.
+    pub fn reset_metrics(&self) {
+        self.read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .metrics = ProviderMetrics::default();
     }
 
     /// Return the full deterministic operation log.
@@ -398,6 +591,59 @@ impl SimulatedProvider {
             .push_back(reason.into());
     }
 
+    /// Queue a deterministic transient failure for the next `get` / `get_to_file` on `key`.
+    pub fn fail_next_get(&self, key: ObjectKey, reason: impl Into<String>) {
+        self.read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .next_get_failures
+            .entry(key)
+            .or_default()
+            .push_back(reason.into());
+    }
+
+    /// Queue corrupted bytes to be returned by the next `get` / `get_to_file` on `key`
+    /// while leaving stored metadata unchanged (tests reader verification).
+    pub fn corrupt_next_get(&self, key: ObjectKey, corrupt_bytes: Vec<u8>) {
+        self.read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .next_get_corruptions
+            .entry(key)
+            .or_default()
+            .push_back(corrupt_bytes);
+    }
+
+    /// Replace the stored confirmed payload bytes for `key` WITHOUT updating its
+    /// advertised `meta` (simulates silent bit-rot or forged storage).
+    pub fn corrupt_stored_payload(&mut self, key: &ObjectKey, corrupt_bytes: Vec<u8>) -> bool {
+        if let Some(obj) = self.confirmed.get_mut(key) {
+            obj.payload = PayloadBacking::InMemory(corrupt_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Queue a deterministic transient failure for the next `list_prefix` matching `prefix`.
+    pub fn fail_next_list_prefix(&self, prefix: impl Into<String>, reason: impl Into<String>) {
+        self.read_state
+            .lock()
+            .expect("simulated read_state mutex")
+            .next_list_failures
+            .entry(prefix.into())
+            .or_default()
+            .push_back(reason.into());
+    }
+
+    /// Queue a deterministic transient failure for the next `delete` on `key`.
+    pub fn fail_next_delete(&mut self, key: ObjectKey, reason: impl Into<String>) {
+        self.next_delete_failures
+            .entry(key)
+            .or_default()
+            .push_back(reason.into());
+    }
+
     /// Hide a remotely confirmed key from `get`, `head`, and `list_prefix` to
     /// simulate partial visibility across cloud listings and reads.
     pub fn hide_key(&mut self, key: ObjectKey) {
@@ -407,6 +653,41 @@ impl SimulatedProvider {
     /// Reveal a previously hidden key to `get`, `head`, and `list_prefix`.
     pub fn reveal_key(&mut self, key: &ObjectKey) -> bool {
         self.hidden_from_reads.remove(key)
+    }
+
+    /// Omit a remotely confirmed key from `list_prefix` only (still readable
+    /// via `head`/`get`), simulating partial or stale cloud listings.
+    pub fn omit_from_list(&mut self, key: ObjectKey) {
+        self.omitted_from_list.insert(key);
+    }
+
+    /// Restore a key previously omitted from `list_prefix`.
+    pub fn restore_to_list(&mut self, key: &ObjectKey) -> bool {
+        self.omitted_from_list.remove(key)
+    }
+
+    /// Configure `list_prefix` to return entries in reverse order (tests order independence).
+    pub fn set_list_order_reversed(&mut self, reversed: bool) {
+        self.list_order_reversed = reversed;
+    }
+
+    /// Configure `list_prefix` to emit duplicate entries (tests deduplication).
+    pub fn set_list_duplicate_entries(&mut self, duplicate: bool) {
+        self.list_duplicate_entries = duplicate;
+    }
+
+    /// Inject a synthetic extra `ObjectSummary` into `list_prefix(prefix)` (for
+    /// testing duplicate conflicting summaries or cross-library listing injection).
+    pub fn inject_extra_list_entry(&mut self, prefix: impl Into<String>, summary: ObjectSummary) {
+        self.extra_list_entries
+            .entry(prefix.into())
+            .or_default()
+            .push(summary);
+    }
+
+    /// Clear injected extra list entries for `prefix`.
+    pub fn clear_extra_list_entries(&mut self, prefix: &str) {
+        self.extra_list_entries.remove(prefix);
     }
 
     /// Return true when `key` is stored on disk via `PayloadBacking::FileBacked`
@@ -725,6 +1006,10 @@ impl SimulatedProvider {
 
 impl SyncObjectProvider for SimulatedProvider {
     fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.put_requests += 1;
+        }
         if let Some(queue) = self.next_put_failures.get_mut(key) {
             if let Some(reason) = queue.pop_front() {
                 if queue.is_empty() {
@@ -742,7 +1027,13 @@ impl SyncObjectProvider for SimulatedProvider {
         }
 
         let attempted_meta = ObjectMeta::from_bytes(bytes);
-        self.put_backing(key, PayloadBacking::InMemory(bytes.to_vec()), attempted_meta)
+        let outcome = self.put_backing(key, PayloadBacking::InMemory(bytes.to_vec()), attempted_meta);
+        if let Ok(PutOutcome::Staged { ref meta, .. }) = outcome {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.put_bytes += meta.byte_length;
+            rs.metrics.put_keys.push((key.clone(), meta.byte_length));
+        }
+        outcome
     }
 
     fn put_immutable_file(
@@ -751,6 +1042,10 @@ impl SyncObjectProvider for SimulatedProvider {
         path: &Path,
         expected: &ObjectMeta,
     ) -> ProviderResult<PutOutcome> {
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.put_requests += 1;
+        }
         if let Some(queue) = self.next_put_failures.get_mut(key) {
             if let Some(reason) = queue.pop_front() {
                 if queue.is_empty() {
@@ -790,6 +1085,11 @@ impl SyncObjectProvider for SimulatedProvider {
         })?;
 
         let outcome = self.put_backing(key, PayloadBacking::FileBacked(final_dest.clone()), actual_meta);
+        if let Ok(PutOutcome::Staged { ref meta, .. }) = outcome {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.put_bytes += meta.byte_length;
+            rs.metrics.put_keys.push((key.clone(), meta.byte_length));
+        }
         if matches!(
             outcome,
             Ok(PutOutcome::AlreadyConfirmed { .. } | PutOutcome::AlreadyStaged { .. }) | Err(_)
@@ -800,6 +1100,10 @@ impl SyncObjectProvider for SimulatedProvider {
     }
 
     fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.confirmation_status_requests += 1;
+        }
         if let Some(staged) = self.staged.get(key) {
             if let Some(confirmed) = self.confirmed.get(key) {
                 if confirmed
@@ -831,6 +1135,10 @@ impl SyncObjectProvider for SimulatedProvider {
     }
 
     fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.head_requests += 1;
+        }
         if self.hidden_from_reads.contains(key) {
             return Ok(None);
         }
@@ -838,6 +1146,30 @@ impl SyncObjectProvider for SimulatedProvider {
     }
 
     fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+        let (injected_err, injected_corrupt) = {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.get_requests += 1;
+            let err = rs.next_get_failures.get_mut(key).and_then(|q| q.pop_front());
+            if rs.next_get_failures.get(key).is_some_and(VecDeque::is_empty) {
+                rs.next_get_failures.remove(key);
+            }
+            let corrupt = if err.is_none() {
+                let c = rs.next_get_corruptions.get_mut(key).and_then(|q| q.pop_front());
+                if rs.next_get_corruptions.get(key).is_some_and(VecDeque::is_empty) {
+                    rs.next_get_corruptions.remove(key);
+                }
+                c
+            } else {
+                None
+            };
+            (err, corrupt)
+        };
+        if let Some(reason) = injected_err {
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason,
+            });
+        }
         if self.hidden_from_reads.contains(key) {
             return Err(ProviderError::NotFound {
                 key: Box::new(key.clone()),
@@ -848,7 +1180,78 @@ impl SyncObjectProvider for SimulatedProvider {
                 key: Box::new(key.clone()),
             });
         };
-        obj.payload.read_all(key)
+        let bytes = match injected_corrupt {
+            Some(corrupt) => corrupt,
+            None => obj.payload.read_all(key)?,
+        };
+        let len = bytes.len() as u64;
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.get_bytes += len;
+            rs.metrics.read_keys.push((key.clone(), len));
+        }
+        Ok(bytes)
+    }
+
+    fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+        let (injected_err, injected_corrupt) = {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.get_requests += 1;
+            let err = rs.next_get_failures.get_mut(key).and_then(|q| q.pop_front());
+            if rs.next_get_failures.get(key).is_some_and(VecDeque::is_empty) {
+                rs.next_get_failures.remove(key);
+            }
+            let corrupt = if err.is_none() {
+                let c = rs.next_get_corruptions.get_mut(key).and_then(|q| q.pop_front());
+                if rs.next_get_corruptions.get(key).is_some_and(VecDeque::is_empty) {
+                    rs.next_get_corruptions.remove(key);
+                }
+                c
+            } else {
+                None
+            };
+            (err, corrupt)
+        };
+        if let Some(reason) = injected_err {
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason,
+            });
+        }
+        if self.hidden_from_reads.contains(key) {
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        }
+        let Some(obj) = self.confirmed.get(key) else {
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        };
+        let len = match injected_corrupt {
+            Some(corrupt) => {
+                let mut out = File::create(dest).map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to create {}: {e}", dest.display()),
+                })?;
+                out.write_all(&corrupt).map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to write {}: {e}", dest.display()),
+                })?;
+                out.flush().map_err(|e| ProviderError::LocalSource {
+                    key: Box::new(key.clone()),
+                    detail: format!("failed to flush {}: {e}", dest.display()),
+                })?;
+                corrupt.len() as u64
+            }
+            None => obj.payload.write_to_file(key, dest)?,
+        };
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.get_bytes += len;
+            rs.metrics.read_keys.push((key.clone(), len));
+        }
+        Ok(len)
     }
 
     fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
@@ -858,16 +1261,124 @@ impl SyncObjectProvider for SimulatedProvider {
                 prefix: prefix.to_string(),
             });
         }
+        let injected_err = {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.list_requests += 1;
+            let err = rs
+                .next_list_failures
+                .get_mut(prefix)
+                .and_then(|q| q.pop_front());
+            if rs
+                .next_list_failures
+                .get(prefix)
+                .is_some_and(VecDeque::is_empty)
+            {
+                rs.next_list_failures.remove(prefix);
+            }
+            err
+        };
+        if let Some(reason) = injected_err {
+            return Err(ProviderError::Transient {
+                key: Box::new(ObjectKey::parse(
+                    "v2/libraries/list-prefix/blobs/sha256-0000000000000000000000000000000000000000000000000000000000000000",
+                ).expect("static sentinel key")),
+                reason: format!("list_prefix({prefix}): {reason}"),
+            });
+        }
         let mut results: Vec<ObjectSummary> = self
             .confirmed
             .iter()
-            .filter(|(k, _)| !self.hidden_from_reads.contains(*k) && k.as_str().starts_with(prefix))
+            .filter(|(k, _)| {
+                !self.hidden_from_reads.contains(*k)
+                    && !self.omitted_from_list.contains(*k)
+                    && k.as_str().starts_with(prefix)
+            })
             .map(|(k, v)| ObjectSummary {
                 key: k.clone(),
                 meta: v.meta.clone(),
             })
             .collect();
+        if let Some(extras) = self.extra_list_entries.get(prefix) {
+            results.extend(extras.iter().cloned());
+        }
         results.sort_by_key(|a| a.key.as_str());
+        if self.list_order_reversed {
+            results.reverse();
+        }
+        if self.list_duplicate_entries {
+            let dup = results.clone();
+            results.extend(dup);
+        }
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.list_entries_returned += results.len() as u64;
+        }
         Ok(results)
+    }
+
+    fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+        {
+            let mut rs = self.read_state.lock().expect("simulated read_state mutex");
+            rs.metrics.delete_requests += 1;
+        }
+        if let Some(queue) = self.next_delete_failures.get_mut(key) {
+            if let Some(reason) = queue.pop_front() {
+                if queue.is_empty() {
+                    self.next_delete_failures.remove(key);
+                }
+                return Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason,
+                });
+            }
+        }
+        let existed = self.confirmed.remove(key).is_some();
+        self.hidden_from_reads.remove(key);
+        self.omitted_from_list.remove(key);
+        if existed {
+            self.ops.push(ProviderOp::Deleted { key: key.clone() });
+        }
+        Ok(existed)
+    }
+
+    fn verify_complete_writer_manifest_coverage(
+        &self,
+        writer_prefix: &str,
+        visible_confirmed_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+        accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+    ) -> ProviderResult<bool> {
+        if writer_prefix.is_empty()
+            || !writer_prefix.is_ascii()
+            || writer_prefix.contains("..")
+            || writer_prefix.contains('\\')
+        {
+            return Err(ProviderError::InvalidPrefix {
+                prefix: writer_prefix.to_string(),
+            });
+        }
+        // Collect ALL confirmed manifests under `writer_prefix` regardless of
+        // `hidden_from_reads` or `omitted_from_list`.
+        let mut actual_confirmed: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
+        for (key, obj) in &self.confirmed {
+            if matches!(key, ObjectKey::Manifest { .. }) && key.as_str().starts_with(writer_prefix)
+            {
+                actual_confirmed.insert(key.clone(), obj.meta.clone());
+            }
+        }
+        if actual_confirmed != *visible_confirmed_manifests {
+            return Ok(false);
+        }
+        // Fail closed if ANY live staged manifest under `writer_prefix` is
+        // unaccounted for or carries divergent metadata.
+        for (key, staged) in &self.staged {
+            if matches!(key, ObjectKey::Manifest { .. })
+                && key.as_str().starts_with(writer_prefix)
+                && matches!(staged.state, StagedState::Pending)
+                && accounted_staged_manifests.get(key) != Some(&staged.meta)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

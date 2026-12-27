@@ -15,6 +15,16 @@ mod durable_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use durable::{
+    compute_state_fingerprint, delete_staged_rows_in_tx, detect_relayed_writer_fork,
+    ensure_no_live_unsuperseded_abandoned_manifest, ensure_publication_schema_ready_on,
+    is_exact_staged_manifest_in_flight, load_staged_generation_summary_on,
+    load_writer_confirmed_ceiling_and_abandoned_on, merge_remote_branch_in_tx,
+    pause_destination_unsupported, plan_remote_compatibility_and_forks,
+    publish_cycle_with_remote_check, record_abandoned_receipt_in_tx, record_remote_blobs_in_tx,
+    remove_owned_pinned_files, replica_state_is_empty, verify_active_binding_on,
+    VerifiedRemoteBranch,
+};
 pub use durable::{
     abandon_paused_staged_generation, bind_destination, check_remote_compatibility_and_forks,
     deliver_confirmation_callback, disconnect_destination, handle_account_change,
@@ -36,6 +46,6 @@ pub use planner::{
     PublishStatus, ReconstructError, ReconstructResult, StreamingPublicationPlan,
 };
 pub use provider::{
-    ConfirmAction, ConfirmationStatus, ObjectMeta, ObjectSummary, ProviderError, ProviderOp,
-    ProviderResult, PutOutcome, SimulatedProvider, SyncObjectProvider,
+    ConfirmAction, ConfirmationStatus, ObjectMeta, ObjectSummary, ProviderError, ProviderMetrics,
+    ProviderOp, ProviderResult, PutOutcome, SimulatedProvider, SyncObjectProvider,
 };

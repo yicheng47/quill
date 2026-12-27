@@ -75,6 +75,15 @@ fn decode_chat_cursor(cursor: &str) -> Option<ChatCursor> {
     serde_json::from_slice(&json).ok()
 }
 
+fn has_sync_chat_messages_table(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_chat_messages')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 fn chat_search_pattern(search: &str) -> String {
     let escaped = search
         .to_lowercase()
@@ -280,11 +289,26 @@ pub(crate) fn query_all_chats(
     values.push(Box::new((limit + 1) as i64));
     let value_refs: Vec<&dyn rusqlite::types::ToSql> =
         values.iter().map(|value| value.as_ref()).collect();
+    let preview_subquery = if has_sync_chat_messages_table(&conn) {
+        "(SELECT cm.content
+          FROM chat_messages cm
+          LEFT JOIN sync_chat_messages scm ON scm.id = cm.id
+          WHERE cm.chat_id = c.id
+          ORDER BY
+            CASE WHEN scm.msg_order IS NOT NULL THEN 0 ELSE 1 END ASC,
+            scm.msg_order DESC,
+            CASE WHEN scm.msg_order IS NOT NULL THEN cm.id ELSE NULL END DESC,
+            cm.created_at DESC,
+            cm.rowid DESC
+          LIMIT 1)"
+    } else {
+        "(SELECT content FROM chat_messages WHERE chat_id = c.id ORDER BY created_at DESC, rowid DESC LIMIT 1)"
+    };
     let sql = format!(
         "SELECT c.id, c.book_id, c.title, c.model, c.pinned, c.metadata, c.created_at, c.updated_at,
                 b.title,
                 (SELECT COUNT(*) FROM chat_messages WHERE chat_id = c.id),
-                (SELECT content FROM chat_messages WHERE chat_id = c.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
+                {preview_subquery}
          FROM chats c LEFT JOIN books b ON c.book_id = b.id
          {where_clause}
          ORDER BY c.pinned DESC, c.updated_at DESC, c.id ASC
@@ -407,11 +431,23 @@ pub fn rename_chat(core: &Core, chat_id: String, title: String) -> AppResult<()>
 
 pub(crate) fn query_chat_messages(db: &Db, chat_id: &str) -> AppResult<Vec<ChatMsg>> {
     let conn = db.reader();
-    let mut stmt = conn.prepare(
+    let sql = if has_sync_chat_messages_table(&conn) {
+        "SELECT cm.id, cm.chat_id, cm.role, cm.content, cm.context, cm.metadata, cm.created_at, cm.updated_at
+         FROM chat_messages cm
+         LEFT JOIN sync_chat_messages scm ON scm.id = cm.id
+         WHERE cm.chat_id = ?1
+         ORDER BY
+           CASE WHEN scm.msg_order IS NOT NULL THEN 0 ELSE 1 END ASC,
+           scm.msg_order ASC,
+           CASE WHEN scm.msg_order IS NOT NULL THEN cm.id ELSE NULL END ASC,
+           cm.created_at ASC,
+           cm.rowid ASC"
+    } else {
         "SELECT id, chat_id, role, content, context, metadata, created_at, updated_at
          FROM chat_messages WHERE chat_id = ?1
-         ORDER BY created_at ASC",
-    )?;
+         ORDER BY created_at ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let msgs = stmt
         .query_map(params![chat_id], row_to_msg)?
         .collect::<Result<Vec<_>, _>>()?;

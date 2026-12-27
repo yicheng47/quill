@@ -10,6 +10,8 @@
 //! - `format`: draft versioned offline library wire format and fail-closed validator (M3b).
 //! - `publish`: minimal simulated object provider and resumable publication planner (M3b).
 //! - `icloud_probe`: isolated opt-in macOS ubiquity container resolution check (M4a).
+//! - `reconcile`: multi-writer receive, visible SQLite projection, verified
+//!   binary installation, local repair, and safe local-writer pruning (M3c).
 
 pub mod blob;
 pub mod capture;
@@ -19,6 +21,7 @@ pub mod icloud_probe;
 pub mod identity;
 pub mod merge;
 pub mod publish;
+pub mod reconcile;
 
 #[cfg(test)]
 mod capture_tests;

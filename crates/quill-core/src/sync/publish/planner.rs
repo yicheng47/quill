@@ -868,20 +868,21 @@ pub struct LatestGenerationScan {
     pub skipped_incomplete: Vec<(ObjectKey, String)>,
 }
 
-/// Reconstruct one specific manifest key from `provider`.
-pub fn reconstruct_generation_from_provider<P: SyncObjectProvider>(
+/// Reconstruct one specific manifest key from already-fetched verified
+/// `manifest_bytes`, fetching only its referenced chunks from `provider`.
+pub(crate) fn reconstruct_generation_from_manifest_bytes<P: SyncObjectProvider>(
     provider: &P,
     expected_library: &LibraryId,
     expected_writer: Option<WriterId>,
     manifest_key: &ObjectKey,
+    manifest_bytes: &[u8],
 ) -> ReconstructResult<ReconstructedGeneration> {
-    let manifest_bytes = provider.get(manifest_key)?;
     let mut provider_err: Option<ProviderError> = None;
     let result = reconstruct_writer_generation(
         expected_library,
         expected_writer,
         manifest_key,
-        &manifest_bytes,
+        manifest_bytes,
         |chunk_key| match provider.get(chunk_key) {
             Ok(bytes) => Some(bytes),
             Err(ProviderError::NotFound { .. }) => None,
@@ -897,33 +898,54 @@ pub fn reconstruct_generation_from_provider<P: SyncObjectProvider>(
     Ok(result?)
 }
 
+/// Reconstruct one specific manifest key from `provider`.
+pub fn reconstruct_generation_from_provider<P: SyncObjectProvider>(
+    provider: &P,
+    expected_library: &LibraryId,
+    expected_writer: Option<WriterId>,
+    manifest_key: &ObjectKey,
+) -> ReconstructResult<ReconstructedGeneration> {
+    let manifest_bytes = provider.get(manifest_key)?;
+    reconstruct_generation_from_manifest_bytes(
+        provider,
+        expected_library,
+        expected_writer,
+        manifest_key,
+        &manifest_bytes,
+    )
+}
+
 /// Select and reconstruct the newest verified COMPLETE metadata generation for
-/// `(library_id, writer_id)`.
-///
-/// - Partial visibility (manifest visible while a referenced chunk is still
-///   invisible/missing) skips that incomplete generation and keeps the newest
-///   prior verified complete generation.
-/// - Unsupported format versions, unsupported protection modes, corrupt bytes,
-///   cross-library/cross-writer objects, and malformed payloads fail closed
-///   immediately without silently downgrading.
-pub fn reconstruct_latest_complete_generation<P: SyncObjectProvider>(
+/// `(library_id, writer_id)`, returning the exact verified manifest bytes and
+/// digest used for reconstruction so callers never perform a second unchecked
+/// GET for receipt persistence.
+#[allow(clippy::type_complexity)]
+pub(crate) fn reconstruct_latest_complete_generation_with_bytes<P: SyncObjectProvider>(
     provider: &P,
     library_id: &LibraryId,
     writer_id: WriterId,
-) -> ReconstructResult<LatestGenerationScan> {
+    cached_manifests: &BTreeMap<ObjectKey, Vec<u8>>,
+) -> ReconstructResult<(
+    LatestGenerationScan,
+    Option<(ObjectKey, Vec<u8>, Sha256Digest)>,
+)> {
     let prefix = ObjectKey::writer_manifests_prefix(library_id, writer_id);
     let mut manifests = provider.list_prefix(&prefix)?;
     manifests.sort_by_key(|a| std::cmp::Reverse(a.key.as_str()));
 
     let mut skipped_incomplete = Vec::new();
     for entry in manifests {
-        let manifest_bytes = match provider.get(&entry.key) {
-            Ok(bytes) => bytes,
-            Err(ProviderError::NotFound { key }) => {
-                skipped_incomplete.push((entry.key, key.as_str()));
-                continue;
+        let manifest_bytes = if let Some(cached) = cached_manifests.get(&entry.key) {
+            cached.clone()
+        } else {
+            match provider.get(&entry.key) {
+                Ok(bytes) => bytes,
+                Err(ProviderError::NotFound { key }) => {
+                    skipped_incomplete.push((entry.key, key.as_str()));
+                    continue;
+                }
+                Err(err) => return Err(ReconstructError::Provider(err)),
             }
-            Err(err) => return Err(ReconstructError::Provider(err)),
         };
         let actual_meta = ObjectMeta::from_bytes(&manifest_bytes);
         if actual_meta.byte_length != entry.meta.byte_length {
@@ -940,42 +962,59 @@ pub fn reconstruct_latest_complete_generation<P: SyncObjectProvider>(
                 actual: actual_meta.digest.as_prefixed_str(),
             }));
         }
-        let mut provider_err: Option<ProviderError> = None;
-        let result = reconstruct_writer_generation(
+        match reconstruct_generation_from_manifest_bytes(
+            provider,
             library_id,
             Some(writer_id),
             &entry.key,
             &manifest_bytes,
-            |chunk_key| match provider.get(chunk_key) {
-                Ok(bytes) => Some(bytes),
-                Err(ProviderError::NotFound { .. }) => None,
-                Err(err) => {
-                    provider_err = Some(err);
-                    None
-                }
-            },
-        );
-        if let Some(err) = provider_err {
-            return Err(ReconstructError::Provider(err));
-        }
-        match result {
+        ) {
             Ok(reconstructed) => {
-                return Ok(LatestGenerationScan {
-                    selected: Some(reconstructed),
-                    skipped_incomplete,
-                });
+                return Ok((
+                    LatestGenerationScan {
+                        selected: Some(reconstructed),
+                        skipped_incomplete,
+                    },
+                    Some((entry.key, manifest_bytes, actual_meta.digest)),
+                ));
             }
-            Err(FormatError::MissingChunk { object_key }) => {
+            Err(ReconstructError::Format(FormatError::MissingChunk { object_key })) => {
                 skipped_incomplete.push((entry.key, object_key));
             }
-            Err(fatal) => return Err(ReconstructError::Format(fatal)),
+            Err(fatal) => return Err(fatal),
         }
     }
 
-    Ok(LatestGenerationScan {
-        selected: None,
-        skipped_incomplete,
-    })
+    Ok((
+        LatestGenerationScan {
+            selected: None,
+            skipped_incomplete,
+        },
+        None,
+    ))
+}
+
+/// Select and reconstruct the newest verified COMPLETE metadata generation for
+/// `(library_id, writer_id)`.
+///
+/// - Partial visibility (manifest visible while a referenced chunk is still
+///   invisible/missing) skips that incomplete generation and keeps the newest
+///   prior verified complete generation.
+/// - Unsupported format versions, unsupported protection modes, corrupt bytes,
+///   cross-library/cross-writer objects, and malformed payloads fail closed
+///   immediately without silently downgrading.
+pub fn reconstruct_latest_complete_generation<P: SyncObjectProvider>(
+    provider: &P,
+    library_id: &LibraryId,
+    writer_id: WriterId,
+) -> ReconstructResult<LatestGenerationScan> {
+    let (scan, _) = reconstruct_latest_complete_generation_with_bytes(
+        provider,
+        library_id,
+        writer_id,
+        &BTreeMap::new(),
+    )?;
+    Ok(scan)
 }
 
 /// Reconstruct the merged full-library `ReplicaState` across all discovered
