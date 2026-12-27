@@ -110,6 +110,7 @@ impl LibraryManifest {
 /// Decoded writer-owned catalog chunk (`books`, `collections`, `collection_memberships`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogChunk {
+    pub protection_mode: ProtectionMode,
     pub library_id: LibraryId,
     pub writer_id: WriterId,
     pub books: BTreeMap<String, BookRecord>,
@@ -120,6 +121,7 @@ pub struct CatalogChunk {
 /// Decoded writer-owned reading-state chunk (`reading_states`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadingStateChunk {
+    pub protection_mode: ProtectionMode,
     pub library_id: LibraryId,
     pub writer_id: WriterId,
     pub reading_states: BTreeMap<String, ReadingStateRecord>,
@@ -128,6 +130,7 @@ pub struct ReadingStateChunk {
 /// Decoded writer-owned annotations chunk (`highlights`, `bookmarks`, `vocab_words`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationsChunk {
+    pub protection_mode: ProtectionMode,
     pub library_id: LibraryId,
     pub writer_id: WriterId,
     pub highlights: BTreeMap<String, HighlightRecord>,
@@ -138,6 +141,7 @@ pub struct AnnotationsChunk {
 /// Decoded writer-owned per-book chat history chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatHistoryChunk {
+    pub protection_mode: ProtectionMode,
     pub library_id: LibraryId,
     pub writer_id: WriterId,
     pub book_id: String,
@@ -149,6 +153,7 @@ pub struct ChatHistoryChunk {
 /// has not arrived yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanChatMessagesChunk {
+    pub protection_mode: ProtectionMode,
     pub library_id: LibraryId,
     pub writer_id: WriterId,
     pub chat_messages: BTreeMap<String, ChatMessageRecord>,
@@ -998,9 +1003,9 @@ fn check_envelope_identity(
     expected_writer: WriterId,
     expected_kind: ChunkKind,
     header: ChunkEnvelopeHeader<'_>,
-) -> FormatResult<()> {
+) -> FormatResult<ProtectionMode> {
     let _ = verify_format_version(header.format_version)?;
-    let _ = ProtectionMode::parse(header.protection_mode)?;
+    let protection_mode = ProtectionMode::parse(header.protection_mode)?;
     let actual_library = LibraryId::parse(header.library_id)?;
     if actual_library != *expected_library {
         return Err(FormatError::CrossLibraryObject {
@@ -1029,7 +1034,7 @@ fn check_envelope_identity(
             object_key: object_key.as_str(),
         });
     }
-    Ok(())
+    Ok(protection_mode)
 }
 
 // -----------------------------------------------------------------------------
@@ -1373,16 +1378,36 @@ fn wire_object_ref_from_blob(blob_ref: &BlobRef) -> WireObjectRef {
 }
 
 /// Encode a full `ReplicaState` into canonical immutable v2 chunks and a
-/// full-view manifest for `(library_id, writer_id, generation)`.
-///
-/// The input `ReplicaState` is normalized on a clone and never mutated. Empty
-/// domains are omitted from the manifest; deleted books keep their tombstone
-/// history in `catalog` while omitting unreferenced blobs from `manifest.blobs`.
+/// full-view manifest for `(library_id, writer_id, generation)` under
+/// `ProtectionMode::UnencryptedTestDraft` (offline simulator draft fixtures).
 pub fn encode_writer_generation(
     library_id: &LibraryId,
     writer_id: WriterId,
     generation: u64,
     state: &ReplicaState,
+) -> FormatResult<EncodedGeneration> {
+    encode_writer_generation_with_mode(
+        library_id,
+        writer_id,
+        generation,
+        state,
+        ProtectionMode::UnencryptedTestDraft,
+    )
+}
+
+/// Encode a full `ReplicaState` into canonical immutable v2 chunks and a
+/// full-view manifest for `(library_id, writer_id, generation)` using the
+/// explicit `protection_mode` across the manifest and every emitted chunk.
+///
+/// The input `ReplicaState` is normalized on a clone and never mutated. Empty
+/// domains are omitted from the manifest; deleted books keep their tombstone
+/// history in `catalog` while omitting unreferenced blobs from `manifest.blobs`.
+pub fn encode_writer_generation_with_mode(
+    library_id: &LibraryId,
+    writer_id: WriterId,
+    generation: u64,
+    state: &ReplicaState,
+    protection_mode: ProtectionMode,
 ) -> FormatResult<EncodedGeneration> {
     let generation = validate_generation(generation)?;
     let mut normalized = state.clone();
@@ -1426,7 +1451,7 @@ pub fn encode_writer_generation(
             collections,
             format_version: FORMAT_VERSION,
             library_id: library_id.as_str().to_string(),
-            protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+            protection_mode: protection_mode.as_str(),
             writer_id: writer_id.to_string(),
         };
         let encoded = make_encoded_chunk(
@@ -1451,7 +1476,7 @@ pub fn encode_writer_generation(
             chunk_kind: ChunkKind::ReadingState.wire_name(),
             format_version: FORMAT_VERSION,
             library_id: library_id.as_str().to_string(),
-            protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+            protection_mode: protection_mode.as_str(),
             reading_states,
             writer_id: writer_id.to_string(),
         };
@@ -1492,7 +1517,7 @@ pub fn encode_writer_generation(
             format_version: FORMAT_VERSION,
             highlights,
             library_id: library_id.as_str().to_string(),
-            protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+            protection_mode: protection_mode.as_str(),
             vocab_words,
             writer_id: writer_id.to_string(),
         };
@@ -1545,7 +1570,7 @@ pub fn encode_writer_generation(
             chunk_kind: ChunkKind::ChatHistory.wire_name(),
             format_version: FORMAT_VERSION,
             library_id: library_id.as_str().to_string(),
-            protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+            protection_mode: protection_mode.as_str(),
             writer_id: writer_id.to_string(),
         };
         let encoded = make_encoded_chunk(
@@ -1567,7 +1592,7 @@ pub fn encode_writer_generation(
             chunk_kind: ChunkKind::OrphanChatMessages.wire_name(),
             format_version: FORMAT_VERSION,
             library_id: library_id.as_str().to_string(),
-            protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+            protection_mode: protection_mode.as_str(),
             writer_id: writer_id.to_string(),
         };
         let encoded = make_encoded_chunk(
@@ -1613,13 +1638,13 @@ pub fn encode_writer_generation(
         format_version: FORMAT_VERSION,
         generation,
         library_id: library_id.as_str().to_string(),
-        protection_mode: ProtectionMode::UnencryptedTestDraft.as_str(),
+        protection_mode: protection_mode.as_str(),
         writer_id: writer_id.to_string(),
     };
 
     let manifest = LibraryManifest {
         format_version: FORMAT_VERSION,
-        protection_mode: ProtectionMode::UnencryptedTestDraft,
+        protection_mode,
         library_id: library_id.clone(),
         writer_id,
         generation,
@@ -1998,7 +2023,7 @@ pub fn decode_catalog_chunk(
         bytes,
     )?;
     let raw: WireCatalogChunkIn = parse_strict_typed(bytes)?;
-    check_envelope_identity(
+    let protection_mode = check_envelope_identity(
         &expected_ref.object_key,
         expected_library,
         expected_writer,
@@ -2149,6 +2174,7 @@ pub fn decode_catalog_chunk(
     let _ = collect_all_book_blob_lengths(&books)?;
 
     Ok(CatalogChunk {
+        protection_mode,
         library_id: expected_library.clone(),
         writer_id: expected_writer,
         books,
@@ -2177,7 +2203,7 @@ pub fn decode_reading_state_chunk(
         bytes,
     )?;
     let raw: WireReadingStateChunkIn = parse_strict_typed(bytes)?;
-    check_envelope_identity(
+    let protection_mode = check_envelope_identity(
         &expected_ref.object_key,
         expected_library,
         expected_writer,
@@ -2234,6 +2260,7 @@ pub fn decode_reading_state_chunk(
     }
 
     Ok(ReadingStateChunk {
+        protection_mode,
         library_id: expected_library.clone(),
         writer_id: expected_writer,
         reading_states,
@@ -2260,7 +2287,7 @@ pub fn decode_annotations_chunk(
         bytes,
     )?;
     let raw: WireAnnotationsChunkIn = parse_strict_typed(bytes)?;
-    check_envelope_identity(
+    let protection_mode = check_envelope_identity(
         &expected_ref.object_key,
         expected_library,
         expected_writer,
@@ -2420,6 +2447,7 @@ pub fn decode_annotations_chunk(
     }
 
     Ok(AnnotationsChunk {
+        protection_mode,
         library_id: expected_library.clone(),
         writer_id: expected_writer,
         highlights,
@@ -2486,7 +2514,7 @@ pub fn decode_chat_history_chunk(
         bytes,
     )?;
     let raw: WireChatHistoryChunkIn = parse_strict_typed(bytes)?;
-    check_envelope_identity(
+    let protection_mode = check_envelope_identity(
         &expected_ref.object_key,
         expected_library,
         expected_writer,
@@ -2574,6 +2602,7 @@ pub fn decode_chat_history_chunk(
     }
 
     Ok(ChatHistoryChunk {
+        protection_mode,
         library_id: expected_library.clone(),
         writer_id: expected_writer,
         book_id: raw.book_id,
@@ -2602,7 +2631,7 @@ pub fn decode_orphan_chat_messages_chunk(
         bytes,
     )?;
     let raw: WireOrphanChatMessagesChunkIn = parse_strict_typed(bytes)?;
-    check_envelope_identity(
+    let protection_mode = check_envelope_identity(
         &expected_ref.object_key,
         expected_library,
         expected_writer,
@@ -2635,6 +2664,7 @@ pub fn decode_orphan_chat_messages_chunk(
     }
 
     Ok(OrphanChatMessagesChunk {
+        protection_mode,
         library_id: expected_library.clone(),
         writer_id: expected_writer,
         chat_messages,
@@ -2705,6 +2735,13 @@ where
             catalog_ref,
             &bytes,
         )?;
+        if chunk.protection_mode != manifest.protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: catalog_ref.object_key.as_str(),
+                expected: manifest.protection_mode,
+                actual: chunk.protection_mode,
+            });
+        }
         state.books = chunk.books;
         state.collections = chunk.collections;
         state.collection_memberships = chunk.collection_memberships;
@@ -2720,6 +2757,13 @@ where
             rs_ref,
             &bytes,
         )?;
+        if chunk.protection_mode != manifest.protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: rs_ref.object_key.as_str(),
+                expected: manifest.protection_mode,
+                actual: chunk.protection_mode,
+            });
+        }
         state.reading_states = chunk.reading_states;
     }
 
@@ -2733,6 +2777,13 @@ where
             ann_ref,
             &bytes,
         )?;
+        if chunk.protection_mode != manifest.protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: ann_ref.object_key.as_str(),
+                expected: manifest.protection_mode,
+                actual: chunk.protection_mode,
+            });
+        }
         state.highlights = chunk.highlights;
         state.bookmarks = chunk.bookmarks;
         state.vocab_words = chunk.vocab_words;
@@ -2752,6 +2803,13 @@ where
             chat_ref,
             &bytes,
         )?;
+        if chunk.protection_mode != manifest.protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: chat_ref.object_key.as_str(),
+                expected: manifest.protection_mode,
+                actual: chunk.protection_mode,
+            });
+        }
         for (chat_id, chat) in chunk.chats {
             if !seen_chat_ids.insert(chat_id.clone()) {
                 return Err(FormatError::DuplicateCrossChunkRecord {
@@ -2783,6 +2841,13 @@ where
             orphan_ref,
             &bytes,
         )?;
+        if chunk.protection_mode != manifest.protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: orphan_ref.object_key.as_str(),
+                expected: manifest.protection_mode,
+                actual: chunk.protection_mode,
+            });
+        }
         for (msg_id, msg) in chunk.chat_messages {
             if seen_chat_ids.contains(&msg.chat_id) {
                 return Err(FormatError::MisplacedOrphanChatMessage {

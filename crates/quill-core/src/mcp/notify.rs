@@ -1,21 +1,25 @@
 //! Watches the `.mcp-notify` sentinel file and emits shell events so
-//! the frontend can refresh when the MCP subprocess mutates the library.
+//! the frontend can refresh (and an active sync worker can wake) when the MCP
+//! subprocess mutates the library.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use notify::{recommended_watcher, RecursiveMode, Watcher};
+use notify::{recommended_watcher, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::host::ShellHost;
 
-/// Spawn a background thread that watches `sentinel_path` for writes.
-/// On each write, reads the JSON payload and emits the appropriate
-/// event (`mcp:books-changed` or `mcp:collections-changed`).
+/// Spawn a background watcher that observes `sentinel_path` for writes.
+/// On each write, reads the JSON payload, emits the appropriate shell event
+/// (`mcp:books-changed` or `mcp:collections-changed`), and invokes `on_change`
+/// (if provided) so an active sync worker reconciles standalone MCP writes.
 ///
-/// The watcher thread lives for the entire app lifetime. If the
-/// sentinel file doesn't exist yet, the watcher still activates — it
-/// watches the parent directory and fires when the file is created.
-pub fn spawn_watcher(sentinel_path: PathBuf, host: Arc<dyn ShellHost>) {
+/// Returns the live watcher handle so `Core` can drop it cleanly on shutdown.
+pub fn spawn_watcher(
+    sentinel_path: PathBuf,
+    host: Arc<dyn ShellHost>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Option<RecommendedWatcher> {
     let watch_dir = sentinel_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -36,35 +40,38 @@ pub fn spawn_watcher(sentinel_path: PathBuf, host: Arc<dyn ShellHost>) {
             return;
         }
         if let Ok(payload) = std::fs::read_to_string(&sentinel_path) {
-            emit_from_payload(host.as_ref(), &payload);
+            if emit_from_payload(host.as_ref(), &payload) {
+                if let Some(ref cb) = on_change {
+                    cb();
+                }
+            }
         }
     }) {
         Ok(w) => w,
         Err(e) => {
             log::warn!("mcp notify: failed to create watcher: {e}");
-            return;
+            return None;
         }
     };
 
     if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
         log::warn!("mcp notify: failed to watch {}: {e}", watch_dir.display());
-        return;
+        return None;
     }
 
-    // Leak the watcher so it stays alive for the app's lifetime.
-    // The OS hooks are cleaned up on process exit.
-    std::mem::forget(watcher);
+    Some(watcher)
 }
 
-fn emit_from_payload(host: &dyn ShellHost, payload: &str) {
+fn emit_from_payload(host: &dyn ShellHost, payload: &str) -> bool {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return;
+        return false;
     };
     let domain = json["domain"].as_str().unwrap_or("");
     let event_name = match domain {
         "books" => "mcp:books-changed",
         "collections" => "mcp:collections-changed",
-        _ => return,
+        _ => return false,
     };
     host.emit_json(event_name, &payload);
+    true
 }

@@ -63,7 +63,7 @@ use crate::sync::merge::{
 };
 
 use super::planner::{
-    plan_publication_with_resolver, reconstruct_generation_from_manifest_bytes,
+    plan_publication_with_resolver_and_mode, reconstruct_generation_from_manifest_bytes,
     reconstruct_latest_complete_generation_with_bytes, stream_verify_and_optionally_copy_blob,
     validate_protection_mode_for_runtime, BlobPayloadSource, PublicationRuntimeMode, PublishError,
     ReconstructError,
@@ -4031,7 +4031,16 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
             &bytes,
         ) {
             Ok(manifest) => {
-                validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)?;
+                if let Err(err) =
+                    validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
+                {
+                    let detail = err.to_string();
+                    pause_destination_unsupported(db, token, &detail)?;
+                    return Err(DurablePublishError::RemoteFormatUnsupported {
+                        object_key: key.as_str(),
+                        detail,
+                    });
+                }
                 visible_manifests_by_writer
                     .entry(writer_id)
                     .or_default()
@@ -4040,7 +4049,8 @@ pub(crate) fn plan_remote_compatibility_and_forks<P: SyncObjectProvider>(
             }
             Err(
                 err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
+                | FormatError::UnsupportedProtectionMode { .. }
+                | FormatError::ProtectionModeMismatch { .. }),
             ) => {
                 let detail = err.to_string();
                 pause_destination_unsupported(db, token, &detail)?;
@@ -4352,7 +4362,8 @@ pub fn merge_verified_remote_peer<P: SyncObjectProvider>(
         Ok(b) => b,
         Err(DurablePublishError::Reconstruct(ReconstructError::Format(
             err @ (FormatError::UnsupportedFormatVersion { .. }
-            | FormatError::UnsupportedProtectionMode { .. }),
+            | FormatError::UnsupportedProtectionMode { .. }
+            | FormatError::ProtectionModeMismatch { .. }),
         ))) => {
             let detail = err.to_string();
             pause_destination_unsupported(db, token, &detail)?;
@@ -4712,6 +4723,7 @@ fn stage_or_resume_local_inner<P: SyncObjectProvider>(
 
     struct Snapshot {
         local_state: LocalSyncState,
+        protection_mode: ProtectionMode,
         replica_state: ReplicaState,
         dirty_revisions: Vec<DirtyRevision>,
         previous_manifest: Option<LibraryManifest>,
@@ -4724,7 +4736,8 @@ fn stage_or_resume_local_inner<P: SyncObjectProvider>(
     let snapshot = {
         let mut conn = db.reader();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let active_dest = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let protection_mode = ProtectionMode::parse(&active_dest.protection_mode)?;
         let local_state = load_local_state_opt_on(&tx)?
             .ok_or_else(|| DurablePublishError::CorruptState("sync_local_state missing".into()))?;
         if local_state.capture_state != CaptureState::Active {
@@ -4836,6 +4849,7 @@ fn stage_or_resume_local_inner<P: SyncObjectProvider>(
         tx.commit()?;
         Snapshot {
             local_state,
+            protection_mode,
             replica_state,
             dirty_revisions,
             previous_manifest,
@@ -4898,13 +4912,14 @@ fn stage_or_resume_local_inner<P: SyncObjectProvider>(
     let mut newly_created_pins: Vec<String> = Vec::new();
     let mut pinned_blob_reads: usize = 0;
 
-    let plan_res = plan_publication_with_resolver(
+    let plan_res = plan_publication_with_resolver_and_mode(
         &token.destination.library_id,
         snapshot.local_state.writer_id,
         planned_generation,
         &snapshot.replica_state,
         snapshot.previous_manifest.as_ref(),
         &snapshot.known_remote_blobs,
+        snapshot.protection_mode,
         |blob_ref| {
             // Check remote confirmation (head first, then confirmation_status
             // == Confirmed when temporarily hidden under partial visibility).

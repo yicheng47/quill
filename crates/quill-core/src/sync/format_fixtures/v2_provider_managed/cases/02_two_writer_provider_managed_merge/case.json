@@ -1,0 +1,666 @@
+{
+  "id": "02_two_writer_provider_managed_merge",
+  "description": "Two-writer macOS + iPhone merge in provider_managed mode reusing shared EPUB and cover blobs.",
+  "library_id": "lib-pm-02",
+  "objects": [
+    {
+      "file": "annotations_wb_g1_2.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/7fffffff-0000-4000-8000-000000000002/chunks/annotations/sha256-3a5b5df522c60330e372d0c7d13c3678fd19038b1336c096459c3497ee437020.json",
+      "byte_length": 800,
+      "digest": "sha256:3a5b5df522c60330e372d0c7d13c3678fd19038b1336c096459c3497ee437020"
+    },
+    {
+      "file": "blob_cover.bin",
+      "object_key": "v2/libraries/lib-pm-02/blobs/sha256-1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+      "byte_length": 28,
+      "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb"
+    },
+    {
+      "file": "blob_epub.bin",
+      "object_key": "v2/libraries/lib-pm-02/blobs/sha256-c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+      "byte_length": 30,
+      "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee"
+    },
+    {
+      "file": "catalog_wa_g1_0.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-d3d59a78a65c2977179f7c2991124ebf68d53d1272d68312f072d3282d53b6d9.json",
+      "byte_length": 1082,
+      "digest": "sha256:d3d59a78a65c2977179f7c2991124ebf68d53d1272d68312f072d3282d53b6d9"
+    },
+    {
+      "file": "catalog_wb_g1_0.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/7fffffff-0000-4000-8000-000000000002/chunks/catalog/sha256-4df3f0928eda1ea9b5fea9618b773d20ac5cf89df9116d2ed24f26300cdc3462.json",
+      "byte_length": 1082,
+      "digest": "sha256:4df3f0928eda1ea9b5fea9618b773d20ac5cf89df9116d2ed24f26300cdc3462"
+    },
+    {
+      "file": "manifest_wa_g1.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 1261,
+      "digest": "sha256:0352e27b131a1a34c622445f2413dd23b18395c9aec70eea0f93202cd5c12b0c"
+    },
+    {
+      "file": "manifest_wb_g1.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/7fffffff-0000-4000-8000-000000000002/manifests/00000000000000000001.json",
+      "byte_length": 1538,
+      "digest": "sha256:2115c9fbf3fd64e5f27a426c9912f282ca1a7a3c7c32650439351ab62e62e83d"
+    },
+    {
+      "file": "reading_state_wa_g1_1.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-69b417982f1b027d53d1109250d6bdf68fe070fcb284d8b8eda2d33ddbc49444.json",
+      "byte_length": 416,
+      "digest": "sha256:69b417982f1b027d53d1109250d6bdf68fe070fcb284d8b8eda2d33ddbc49444"
+    },
+    {
+      "file": "reading_state_wb_g1_1.json",
+      "object_key": "v2/libraries/lib-pm-02/writers/7fffffff-0000-4000-8000-000000000002/chunks/reading_state/sha256-80c63d0cc6852cbe97a5e4870579eae86f30c795912947a9468b6b5560a2d649.json",
+      "byte_length": 456,
+      "digest": "sha256:80c63d0cc6852cbe97a5e4870579eae86f30c795912947a9468b6b5560a2d649"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-pm-02/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1261,
+      "manifest_digest": "sha256:0352e27b131a1a34c622445f2413dd23b18395c9aec70eea0f93202cd5c12b0c",
+      "expected_state": {
+        "books": {
+          "book-shared-1": {
+            "id": "book-shared-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+              "byte_length": 30,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+              "byte_length": 28,
+              "media_type": "image/png"
+            },
+            "created_at": 1700001000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Cross Device Book",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Grace Hopper",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-shared-1": {
+            "book_id": "book-shared-1",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 15,
+                    "locator": "epubcfi(/6/2!/4/2)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_memberships": {},
+        "chats": {},
+        "chat_messages": {}
+      },
+      "expected_projection": {
+        "books": {
+          "book-shared-1": {
+            "id": "book-shared-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+              "byte_length": 30,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+              "byte_length": 28,
+              "media_type": "image/png"
+            },
+            "created_at": 1700001000,
+            "title": "Cross Device Book",
+            "author": "Grace Hopper",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-shared-1": {
+            "projected": {
+              "status": "reading",
+              "progress": 15,
+              "locator": "epubcfi(/6/2!/4/2)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 4
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {},
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_order": [],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+            "byte_length": 28,
+            "media_type": "image/png"
+          },
+          {
+            "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+            "byte_length": 30,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    },
+    {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-pm-02/writers/7fffffff-0000-4000-8000-000000000002/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1538,
+      "manifest_digest": "sha256:2115c9fbf3fd64e5f27a426c9912f282ca1a7a3c7c32650439351ab62e62e83d",
+      "expected_state": {
+        "books": {
+          "book-shared-1": {
+            "id": "book-shared-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+              "byte_length": 30,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+              "byte_length": 28,
+              "media_type": "image/png"
+            },
+            "created_at": 1700001000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Cross Device Book",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Grace Hopper",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-shared-1": {
+            "book_id": "book-shared-1",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 60,
+                    "locator": "epubcfi(/6/8!/4/6)"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 4
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-ios-1": {
+            "id": "hl-ios-1",
+            "book_id": "book-shared-1",
+            "cfi_range": "epubcfi(/6/8!/4/6/1:0,/4/6/1:18)",
+            "text_content": "Mobile highlight",
+            "created_at": 1700002000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "blue",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Read on iPhone",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_memberships": {},
+        "chats": {},
+        "chat_messages": {}
+      },
+      "expected_projection": {
+        "books": {
+          "book-shared-1": {
+            "id": "book-shared-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+              "byte_length": 30,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+              "byte_length": 28,
+              "media_type": "image/png"
+            },
+            "created_at": 1700001000,
+            "title": "Cross Device Book",
+            "author": "Grace Hopper",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-shared-1": {
+            "projected": {
+              "status": "reading",
+              "progress": 60,
+              "locator": "epubcfi(/6/8!/4/6)"
+            },
+            "projected_authors": [
+              {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 1
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {
+          "hl-ios-1": {
+            "color": "blue",
+            "note": "Read on iPhone",
+            "note_variants": [
+              {
+                "value": "Read on iPhone",
+                "authors": [
+                  {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 4
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": false
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_order": [],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+            "byte_length": 28,
+            "media_type": "image/png"
+          },
+          {
+            "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+            "byte_length": 30,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    }
+  ],
+  "expected_merged_state": {
+    "books": {
+      "book-shared-1": {
+        "id": "book-shared-1",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+          "byte_length": 30,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+          "byte_length": 28,
+          "media_type": "image/png"
+        },
+        "created_at": 1700001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": {
+                "kind": "alive"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Cross Device Book",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Grace Hopper",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 3
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": {
+          "candidates": []
+        },
+        "genre": {
+          "candidates": []
+        }
+      }
+    },
+    "reading_states": {
+      "book-shared-1": {
+        "book_id": "book-shared-1",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 60,
+                "locator": "epubcfi(/6/8!/4/6)"
+              },
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 1
+              },
+              "supersedes": {
+                "10000000-0000-4000-8000-000000000001": 4
+              }
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {
+      "hl-ios-1": {
+        "id": "hl-ios-1",
+        "book_id": "book-shared-1",
+        "cfi_range": "epubcfi(/6/8!/4/6/1:0,/4/6/1:18)",
+        "text_content": "Mobile highlight",
+        "created_at": 1700002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": {
+                "kind": "alive"
+              },
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "blue",
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 3
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Read on iPhone",
+              "author": {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 4
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "expected_merged_projection": {
+    "books": {
+      "book-shared-1": {
+        "id": "book-shared-1",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+          "byte_length": 30,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+          "byte_length": 28,
+          "media_type": "image/png"
+        },
+        "created_at": 1700001000,
+        "title": "Cross Device Book",
+        "author": "Grace Hopper",
+        "description": null,
+        "genre": null
+      }
+    },
+    "reading_states": {
+      "book-shared-1": {
+        "projected": {
+          "status": "reading",
+          "progress": 60,
+          "locator": "epubcfi(/6/8!/4/6)"
+        },
+        "projected_authors": [
+          {
+            "writer": "7fffffff-0000-4000-8000-000000000002",
+            "counter": 1
+          }
+        ],
+        "alternates": [],
+        "has_conflict": false
+      }
+    },
+    "highlights": {
+      "hl-ios-1": {
+        "color": "blue",
+        "note": "Read on iPhone",
+        "note_variants": [
+          {
+            "value": "Read on iPhone",
+            "authors": [
+              {
+                "writer": "7fffffff-0000-4000-8000-000000000002",
+                "counter": 4
+              }
+            ]
+          }
+        ],
+        "has_note_conflict": false
+      }
+    },
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_order": [],
+    "collection_memberships": [],
+    "chats": {},
+    "chat_messages": {},
+    "content_refs": [
+      {
+        "digest": "sha256:1d0734d43e120f4b4461fc66ff9b042fb5bfbde93e9df6b29f202fb7d956becb",
+        "byte_length": 28,
+        "media_type": "image/png"
+      },
+      {
+        "digest": "sha256:c1497d3a4efb4366b7cd4bdde98d338522eb352c9a6d31cca6674314820263ee",
+        "byte_length": 30,
+        "media_type": "application/epub+zip"
+      }
+    ],
+    "suppressed_entities": [],
+    "unresolved_children": []
+  }
+}

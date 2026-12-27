@@ -1,0 +1,3 @@
+*.bin binary
+cases/*/objects/* -text
+negative/files/* -text

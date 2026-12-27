@@ -1270,18 +1270,25 @@ async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
     let local_dir = dir.path().join("data");
     std::fs::create_dir_all(&local_dir).unwrap();
     let db = Db::init(&local_dir).unwrap();
-    let secrets = Secrets::init(&local_dir).unwrap();
+    let secrets = Arc::new(Secrets::init(&local_dir).unwrap());
     let device = DeviceIdentity::load_or_create(&local_dir).unwrap();
 
     let (codex, state) = codex_with(|_, _, _| None);
     let host = Arc::new(Recorder::default());
     let codex = Arc::new(codex);
     codex.set_host(Arc::clone(&host) as Arc<dyn ShellHost>);
+    let sync_worker = crate::sync::worker::SyncWorker::new_dormant(
+        db.clone(),
+        Arc::clone(&secrets),
+        Arc::clone(&host) as Arc<dyn ShellHost>,
+        true,
+    );
 
     let core = Arc::new(Core {
         local_dir: local_dir.clone(),
         log_dir: dir.path().join("logs"),
         mcp_binary_path: dir.path().join("quill-mcp"),
+        is_dev: true,
         db,
         secrets,
         device,
@@ -1289,7 +1296,9 @@ async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
         api_streams: Default::default(),
         dictionary: DictionaryManager::new(None, local_dir.join("dictionaries")),
         host: Arc::clone(&host) as Arc<dyn ShellHost>,
+        sync_worker,
         write_queue: OrderedWriteQueue::new(),
+        mcp_notify_watcher: std::sync::Mutex::new(None),
     });
 
     // Seed a live book and chat in SQLite, then run a turn so Codex caches its thread.

@@ -25,7 +25,7 @@ use thiserror::Error;
 use crate::db::Db;
 use crate::error::AppError;
 use crate::sync::capture::{list_dirty_revisions_on, load_replica_state_on};
-use crate::sync::format::{FormatError, ObjectKey, Sha256Digest};
+use crate::sync::format::{FormatError, LibraryId, ObjectKey, Sha256Digest};
 use crate::sync::identity::{ensure_or_rotate_identity, CaptureState};
 use crate::sync::merge::{MergeError, WriterId};
 use crate::sync::publish::{
@@ -188,7 +188,7 @@ pub struct RepairOutcome {
     pub enqueued_repairs: usize,
 }
 
-/// Complete outcome of one end-to-end offline reconciliation pass.
+/// Complete outcome of one end-to-end reconciliation pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub trigger: ReconcileTrigger,
@@ -199,6 +199,13 @@ pub struct ReconcileReport {
     pub publish: PublishCycleOutcome,
     pub prune: PruneOutcome,
     pub affected: AffectedIds,
+    /// Unexpected sibling libraries discovered under `v2/libraries/` other than
+    /// the bound destination library. Non-empty reports ambiguity and prevents
+    /// `verified_complete` / `last_verified_sync_at` from advancing.
+    pub sibling_libraries: Vec<LibraryId>,
+    /// True when the provider observed unresolved remote placeholders or
+    /// delayed items under the bound library prefix during this pass.
+    pub has_unresolved_placeholders: bool,
     pub verified_complete: bool,
     pub last_verified_sync_at: Option<i64>,
 }
@@ -646,9 +653,20 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
     //    3 confirmed generations + staged work; skipping under any uncertainty).
     let prune = prune_local_writer_history(db, token, runtime_mode, provider, now)?;
 
+    // 6b. Discover sibling libraries across the container on EVERY reconciliation
+    //     pass (including after simultaneous creations) and check for unresolved
+    //     remote placeholders. Never auto-join or claim success across siblings.
+    let mut sibling_libraries = provider.discover_sibling_libraries()?;
+    sibling_libraries.retain(|id| *id != token.destination.library_id);
+    sibling_libraries.sort();
+    sibling_libraries.dedup();
+    let library_prefix = ObjectKey::library_prefix(&token.destination.library_id);
+    let has_unresolved_placeholders = provider.has_unresolved_placeholders(&library_prefix);
+
     // 7. Advance `last_verified_sync_at` ONLY when ALL known required work is
     //    verified complete (zero incomplete writers, zero remaining download
-    //    queue entries, zero staged generations, zero dirty revisions, and
+    //    queue entries, zero staged generations, zero dirty revisions, zero
+    //    unresolved remote placeholders, zero unexpected sibling libraries, and
     //    confirmed or up-to-date publication).
     let (verified_complete, last_verified_sync_at) = finalize_reconcile_state_in_tx(
         db,
@@ -657,6 +675,8 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         trigger,
         &publish,
         mcp_snapshot.as_ref(),
+        &sibling_libraries,
+        has_unresolved_placeholders,
         now,
     )?;
 
@@ -669,6 +689,8 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         publish,
         prune,
         affected: total_affected,
+        sibling_libraries,
+        has_unresolved_placeholders,
         verified_complete,
         last_verified_sync_at,
     })
@@ -735,6 +757,7 @@ pub fn deliver_remote_notification<P: SyncObjectProvider>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_reconcile_state_in_tx(
     db: &Db,
     token: &BindingToken,
@@ -742,6 +765,8 @@ fn finalize_reconcile_state_in_tx(
     trigger: ReconcileTrigger,
     publish: &PublishCycleOutcome,
     mcp_snapshot: Option<&McpNotifySnapshot>,
+    sibling_libraries: &[LibraryId],
+    has_unresolved_placeholders: bool,
     now: i64,
 ) -> ReconcileResult<(bool, Option<i64>)> {
     let mut conn = db
@@ -786,7 +811,9 @@ fn finalize_reconcile_state_in_tx(
         && remaining_downloads == 0
         && !has_staged
         && !has_dirty
-        && publish_settled;
+        && publish_settled
+        && sibling_libraries.is_empty()
+        && !has_unresolved_placeholders;
 
     let prev_verified: Option<i64> = tx
         .query_row(
@@ -810,6 +837,13 @@ fn finalize_reconcile_state_in_tx(
 
     let last_error: Option<String> = if verified_complete {
         None
+    } else if !sibling_libraries.is_empty() {
+        Some(format!(
+            "unexpected sibling library count ({}) detected under v2/libraries; explicit join required",
+            sibling_libraries.len()
+        ))
+    } else if has_unresolved_placeholders {
+        Some("remote placeholder or delayed objects remain unresolved".to_string())
     } else if incomplete_count > 0 {
         Some(format!("{incomplete_count} writer(s) have incomplete newer generations"))
     } else if remaining_downloads > 0 {

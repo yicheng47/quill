@@ -35,6 +35,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// Both connections live behind `Arc<Mutex<…>>` so `Db` is cheaply
 /// `Clone`-able (for example, between the main command dispatcher and
 /// background tasks like cover backfill).
+type LocalSyncEditHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Db {
     /// Write connection — used by import, delete, and mutating commands.
     pub conn: Arc<Mutex<Connection>>,
@@ -42,6 +44,10 @@ pub struct Db {
     pub read_conn: Arc<Mutex<Connection>>,
     /// Local app-data directory containing `quill.db`, `books/`, and `covers/`.
     pub data_dir: PathBuf,
+    /// Optional post-commit hook fired strictly after `sync::capture::with_synced_tx`
+    /// records a dirty revision, waking the background sync worker without
+    /// holding any SQLite lock and without firing on remote projections.
+    local_sync_edit_hook: Arc<Mutex<Option<LocalSyncEditHook>>>,
 }
 
 impl Clone for Db {
@@ -50,11 +56,31 @@ impl Clone for Db {
             conn: Arc::clone(&self.conn),
             read_conn: Arc::clone(&self.read_conn),
             data_dir: self.data_dir.clone(),
+            local_sync_edit_hook: Arc::clone(&self.local_sync_edit_hook),
         }
     }
 }
 
 impl Db {
+    /// Register or clear the post-commit local sync edit notifier.
+    pub(crate) fn set_local_sync_edit_hook(&self, hook: Option<LocalSyncEditHook>) {
+        if let Ok(mut guard) = self.local_sync_edit_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Invoke the registered post-commit local sync edit hook (if any) outside
+    /// any SQLite lock.
+    pub(crate) fn notify_local_sync_edit(&self) {
+        let hook = self
+            .local_sync_edit_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(cb) = hook {
+            cb();
+        }
+    }
     /// Lock the read-only connection so query commands do not contend
     /// with write transactions.
     pub fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -110,6 +136,7 @@ impl Db {
             read_conn: conn.clone(),
             conn,
             data_dir,
+            local_sync_edit_hook: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -135,6 +162,7 @@ impl Db {
             read_conn: conn.clone(),
             conn,
             data_dir,
+            local_sync_edit_hook: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -180,6 +208,7 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(read_conn)),
             data_dir: app_data_dir.to_path_buf(),
+            local_sync_edit_hook: Arc::new(Mutex::new(None)),
         };
 
         // Ensure replica writer identity & backup-excluded local installation

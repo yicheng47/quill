@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "id": "01_provider_managed_manifest_with_draft_chunk",
+      "description": "provider_managed manifest referencing unencrypted_test_draft chunk fails closed without mode mixing.",
+      "kind": "reconstruct",
+      "library_id": "lib-pm-neg",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "01_pm_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-89e823386a2a272574953f783461dd743374a25a448f11ffa9d59e399ba45c9e.json": "01_draft_chunk.json"
+      },
+      "expected_error_tag": "protection_mode_mismatch"
+    },
+    {
+      "id": "02_draft_manifest_with_provider_managed_chunk",
+      "description": "unencrypted_test_draft manifest referencing provider_managed chunk fails closed without mode mixing.",
+      "kind": "reconstruct",
+      "library_id": "lib-pm-neg",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "02_draft_manifest.json",
+      "extra_objects": {
+        "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-5ca314cc02b29b280556b07bdf835f25dd4f2671e8ecaa777b28f566139cf472.json": "02_pm_chunk.json"
+      },
+      "expected_error_tag": "protection_mode_mismatch"
+    },
+    {
+      "id": "03_unsupported_e2ee_mode_no_fallback",
+      "description": "Manifest with future e2ee_v1 protection mode fails closed with no silent fallback to provider_managed.",
+      "kind": "reconstruct",
+      "library_id": "lib-pm-neg",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "03_e2ee_manifest.json",
+      "extra_objects": {},
+      "expected_error_tag": "unsupported_protection_mode"
+    },
+    {
+      "id": "04_missing_protection_mode_field",
+      "description": "Manifest omitting protection_mode fails closed without defaulting to provider_managed.",
+      "kind": "reconstruct",
+      "library_id": "lib-pm-neg",
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "manifest_key": "v2/libraries/lib-pm-neg/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_file": "04_missing_mode_manifest.json",
+      "extra_objects": {},
+      "expected_error_tag": "malformed_json"
+    }
+  ]
+}

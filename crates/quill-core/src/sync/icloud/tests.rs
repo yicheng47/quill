@@ -1,0 +1,2890 @@
+//! Comprehensive local validation suite for the macOS iCloud adapter,
+//! production `provider_managed` format path, single controlled sync worker,
+//! and 359-book benchmark (#370 M4b).
+//!
+//! All tests run over disposable temporary directories, real temporary SQLite
+//! libraries, real `Core::boot` instances, and `InjectedIcloudBackend` — zero
+//! real Apple ubiquity APIs, live accounts, production paths, or installed
+//! libraries are touched.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::params;
+use tempfile::TempDir;
+
+use crate::commands::{bookmarks, books};
+use crate::db::Db;
+use crate::error::AppResult;
+use crate::host::{boot, BootConfig, Core, ShellHost};
+use crate::secrets::Secrets;
+use crate::sync::blob::{book_media_type, content_ref_from_bytes, cover_ref_from_bytes};
+use crate::sync::capture::{capture_initial_library, with_synced_tx, BookCreateInput};
+use crate::sync::format::{
+    encode_writer_generation_with_mode, LibraryId, ObjectKey, ProtectionMode, Sha256Digest,
+    PROVIDER_MANAGED_DISCLOSURE_ID,
+};
+use crate::sync::merge::{BookFormat, ReadingPosition, ReadingStatus, Replica, ReplicaState, WriterId};
+use crate::sync::publish::{
+    load_destination, load_staged_generation_summary, BindingToken, ConfirmationStatus,
+    DestinationStatus, ObjectMeta, ObjectSummary, ProviderError, ProviderResult,
+    PublishCycleOutcome, PublicationRuntimeMode, PutOutcome, SyncObjectProvider,
+};
+use crate::sync::reconcile::{
+    load_reconcile_state, reconcile, PruneOutcome, ReconcileOptions, ReconcileTrigger,
+};
+use crate::sync::worker::{
+    validate_production_icloud_activation, FlushOutcome, ShutdownOutcome, SyncWorkerConfig,
+    SyncWorkerProvider, WorkerState, SYNC_LIBRARY_UPDATED_EVENT, SYNC_STATUS_CHANGED_EVENT,
+};
+
+use super::simulated_backend::{
+    InjectedIcloudBackend, SharedSimulatedIcloudContainer, SimulatedAccountToken,
+};
+use super::{
+    bind_icloud_destination, confirm_icloud_account_switch, icloud_placeholder_path,
+    resume_icloud_if_same_account, verify_or_pause_bound_account, AccountSwitchConfirmation,
+    AccountVerification, DownloadScheduleDecision, IcloudConsent, IcloudError, IcloudObserverHandle,
+    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, IcloudTransferErrorKind,
+    OpaqueAccountToken,
+};
+
+// -----------------------------------------------------------------------------
+// Test Helpers
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RecordingHost {
+    events: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+impl RecordingHost {
+    fn events(&self) -> Vec<(String, serde_json::Value)> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn clear(&self) {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn count_event(&self, name: &str) -> usize {
+        self.events()
+            .iter()
+            .filter(|(ev, _)| ev == name)
+            .count()
+    }
+}
+
+impl ShellHost for RecordingHost {
+    fn emit(&self, event: &str, payload: serde_json::Value) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((event.to_string(), payload));
+    }
+
+    fn emit_to(&self, _window: &str, event: &str, payload: serde_json::Value) {
+        self.emit(event, payload);
+    }
+
+    fn open_url(&self, _url: &str) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn reveal_path(&self, _path: &Path) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+fn consent_ok() -> IcloudConsent {
+    IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap()
+}
+
+fn lib_id(raw: &str) -> LibraryId {
+    LibraryId::parse(raw).unwrap()
+}
+
+fn make_png_cover(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    bytes.extend_from_slice(&[r, g, b, r ^ g, g ^ b, 0x01, 0x02, 0x03, 0x04, 0x05]);
+    bytes
+}
+
+fn boot_test_core(root: &Path, is_dev: bool) -> (Arc<Core>, Arc<RecordingHost>) {
+    let host = Arc::new(RecordingHost::default());
+    let config = BootConfig {
+        app_data_base_dir: root.join("appdata"),
+        log_dir: root.join("logs"),
+        is_dev,
+        mcp_binary_path: root.join("quill-mcp"),
+        pdfium_path: None,
+        dict_path: None,
+    };
+    let core = boot(config, host.clone()).unwrap();
+    (core, host)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_book_with_files(
+    db: &Db,
+    book_id: &str,
+    format: BookFormat,
+    title: &str,
+    author: &str,
+    body: &[u8],
+    cover: Option<&[u8]>,
+    progress: u8,
+    locator: Option<&str>,
+) -> (Sha256Digest, Option<Sha256Digest>) {
+    let books_dir = db.data_dir.join("books");
+    fs::create_dir_all(&books_dir).unwrap();
+    let ext = match format {
+        BookFormat::Epub => "epub",
+        BookFormat::Pdf => "pdf",
+    };
+    let rel_path = format!("books/{book_id}.{ext}");
+    fs::write(db.resolve_path(&rel_path), body).unwrap();
+    let file_ref = content_ref_from_bytes(body, book_media_type(format)).unwrap();
+    let file_digest = Sha256Digest::from_bytes(body);
+    let cover_ref = cover_ref_from_bytes(cover).unwrap();
+    let cover_digest = cover.map(Sha256Digest::from_bytes);
+    let ts = 1_700_000_000_000i64;
+    let status = if progress > 0 {
+        ReadingStatus::Reading
+    } else {
+        ReadingStatus::Unread
+    };
+    let pos = ReadingPosition::new(status, progress, locator.map(str::to_string)).unwrap();
+
+    with_synced_tx(db, |tx, ctx| {
+        tx.execute(
+            "INSERT INTO books
+               (id, title, author, description, cover_path, file_path, format, genre,
+                pages, status, progress, current_cfi, created_at, updated_at, cover_data)
+             VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 'fiction', NULL, ?6, ?7, ?8, ?9, ?9, ?10)",
+            params![
+                book_id,
+                title,
+                author,
+                rel_path,
+                format.as_str(),
+                status.as_str(),
+                progress as i64,
+                locator,
+                ts,
+                cover,
+            ],
+        )?;
+        ctx.record_book_created(
+            tx,
+            BookCreateInput {
+                id: book_id,
+                format,
+                file_ref: file_ref.clone(),
+                cover_ref: cover_ref.clone(),
+                created_at: ts,
+                title,
+                author,
+                description: None,
+                genre: Some("fiction"),
+                initial_position: pos.clone(),
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    (file_digest, cover_digest)
+}
+
+fn wait_until<F: Fn() -> bool>(timeout: Duration, predicate: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    predicate()
+}
+
+fn assert_no_tmp_files_inside(dir: &Path) {
+    fn walk(d: &Path) {
+        let Ok(rd) = fs::read_dir(d) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.ends_with(".tmp") && !name.starts_with("stage-"),
+                "temporary staging file must NEVER appear inside iCloud container: {}",
+                p.display()
+            );
+            if p.is_dir() {
+                walk(&p);
+            }
+        }
+    }
+    walk(dir);
+}
+
+fn assert_string_redacted(label: &str, text: &str, forbidden_needles: &[&str]) {
+    for needle in forbidden_needles {
+        assert!(
+            !text.contains(needle),
+            "privacy leak in {label}: found forbidden substring {needle:?} in {text:?}"
+        );
+    }
+}
+
+fn build_provider(
+    backend: Arc<InjectedIcloudBackend>,
+    container_root: PathBuf,
+    library_id: LibraryId,
+    bound_token: Arc<dyn super::OpaqueAccountToken>,
+    staging_dir: PathBuf,
+) -> IcloudProvider<InjectedIcloudBackend> {
+    IcloudProvider::new(
+        backend,
+        container_root,
+        library_id,
+        bound_token,
+        staging_dir,
+        IcloudProviderConfig::default(),
+    )
+    .unwrap()
+}
+
+fn capture_and_bind(
+    db: &Db,
+    secrets: &Secrets,
+    backend: &InjectedIcloudBackend,
+    lib: LibraryId,
+) -> (BindingToken, Arc<dyn OpaqueAccountToken>, PathBuf) {
+    capture_initial_library(db).unwrap();
+    bind_icloud_destination(db, secrets, backend, false, &consent_ok(), lib).unwrap()
+}
+
+fn default_fast_worker_config() -> SyncWorkerConfig {
+    SyncWorkerConfig {
+        local_edit_debounce: Duration::from_millis(60),
+        local_edit_max_delay: Duration::from_millis(180),
+        periodic_interval: Duration::from_secs(60),
+        shutdown_timeout: Duration::from_secs(2),
+        run_launch_pass: false,
+    }
+}
+
+// =============================================================================
+// 1. Activation Guards, Consent, Dev Refusal, Dormant Startup & Platform Guards
+// =============================================================================
+
+#[test]
+fn activation_guards_consent_disclosure_dev_refusal_and_dormant_boot() {
+    // Disclosure ID validation.
+    assert_eq!(
+        IcloudConsent::for_provider_managed_sync(""),
+        Err(IcloudError::DisclosureNotAcknowledged)
+    );
+    assert_eq!(
+        IcloudConsent::for_provider_managed_sync("wrong.disclosure.v0"),
+        Err(IcloudError::DisclosureNotAcknowledged)
+    );
+    let ro = IcloudConsent::read_only_discovery();
+    assert!(ro.is_read_only());
+    assert!(!ro.has_provider_managed_disclosure());
+
+    let ok = consent_ok();
+    assert!(!ok.is_read_only());
+    assert!(ok.has_provider_managed_disclosure());
+
+    // Dev refusal always fires first.
+    let lib = lib_id("lib-guard-01");
+    assert_eq!(
+        validate_production_icloud_activation(true, &ok, &lib),
+        Err(IcloudError::RefusedInDev)
+    );
+    #[cfg(target_os = "macos")]
+    {
+        // Unbundled test binary cannot pass macOS production activation gate.
+        assert_eq!(
+            validate_production_icloud_activation(false, &ok, &lib),
+            Err(IcloudError::RefusedUnbundled)
+        );
+        // Real MacOsIcloudBackend refuses dev AND unbundled hosts before
+        // touching Apple ubiquity APIs or guessing HOME paths.
+        let native = super::native_macos::MacOsIcloudBackend::new();
+        assert_eq!(
+            native.resolve_container_root(true, &ok, Duration::from_millis(50)),
+            Err(IcloudError::RefusedInDev)
+        );
+        assert_eq!(
+            native.resolve_container_root(false, &ok, Duration::from_millis(50)),
+            Err(IcloudError::RefusedUnbundled)
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            validate_production_icloud_activation(false, &ok, &lib),
+            Err(IcloudError::UnsupportedPlatform)
+        );
+    }
+
+    // Injected backend also enforces dev refusal & disclosure requirement.
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let backend = shared.device_backend(Some(SimulatedAccountToken::new("acct-1", 1)));
+    assert_eq!(
+        backend.resolve_container_root(true, &ok, Duration::from_secs(1)),
+        Err(IcloudError::RefusedInDev)
+    );
+
+    let (core, _host) = boot_test_core(dir.path(), true);
+    // Disabled by default at startup: zero worker threads, zero transfers.
+    assert!(!core.sync_worker.is_active());
+    assert_eq!(core.sync_worker.status().state, WorkerState::Disabled);
+    assert_eq!(core.sync_worker.status().completed_passes, 0);
+    core.notify_host_resume();
+    assert_eq!(core.sync_worker.status().completed_passes, 0);
+    assert_eq!(
+        core.sync_worker.flush_now(Duration::from_millis(50), false),
+        FlushOutcome::NotRunning
+    );
+    assert_eq!(
+        core.sync_worker.shutdown(Duration::from_millis(50)),
+        ShutdownOutcome::NotRunning
+    );
+
+    // Read-only consent cannot bind a destination for production sync.
+    assert_eq!(
+        bind_icloud_destination(
+            &core.db,
+            &core.secrets,
+            backend.as_ref(),
+            false,
+            &ro,
+            lib.clone()
+        )
+        .unwrap_err(),
+        IcloudError::DisclosureNotAcknowledged
+    );
+    core.shutdown();
+}
+
+// =============================================================================
+// 2. Namespace Isolation, Symlinks, Aliasing, Conflict Copies & Immutable Create
+// =============================================================================
+
+#[test]
+fn namespace_isolation_symlinks_aliasing_conflict_copies_and_immutable_create() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let tok = SimulatedAccountToken::new("acct-ns", 1);
+    let backend = shared.device_backend(Some(tok.clone()));
+    let lib_a = lib_id("lib-ns-a");
+    let lib_b = lib_id("lib-ns-b");
+    let writer = WriterId::parse("10000000-0000-4000-8000-000000000001").unwrap();
+
+    // Place legacy iCloud Documents/ data alongside container root; must be ignored.
+    let legacy_dir = shared.container_root().join("Documents");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("legacy-library.db"), b"legacy-data").unwrap();
+
+    let staging_dir = dir.path().join("local-staging");
+    let mut prov = build_provider(
+        Arc::clone(&backend),
+        shared.container_root().to_path_buf(),
+        lib_a.clone(),
+        Arc::new(tok),
+        staging_dir.clone(),
+    );
+
+    // 1. Cross-library keys and out-of-scope / traversal prefixes are rejected.
+    let other_blob_key = ObjectKey::blob(lib_b.clone(), Sha256Digest::from_bytes(b"cross"));
+    assert!(matches!(
+        prov.put_immutable(&other_blob_key, b"cross"),
+        Err(ProviderError::LocalSource { .. })
+    ));
+    assert!(matches!(
+        prov.head(&other_blob_key),
+        Err(ProviderError::LocalSource { .. })
+    ));
+    assert!(matches!(
+        prov.get(&other_blob_key),
+        Err(ProviderError::LocalSource { .. })
+    ));
+    for bad_prefix in [
+        "Documents/",
+        "v2/libraries/lib-ns-b/",
+        "v2/libraries/lib-ns-a/../lib-ns-b/",
+        "/etc/passwd",
+        "",
+    ] {
+        assert!(
+            matches!(prov.list_prefix(bad_prefix), Err(ProviderError::InvalidPrefix { .. })),
+            "expected InvalidPrefix for {bad_prefix:?}"
+        );
+    }
+
+    // Legacy Documents/ is never reported as a sibling library.
+    assert!(prov.discover_sibling_libraries().unwrap().is_empty());
+
+    // 2. Immutable create: stages locally, never creates `.tmp` inside container,
+    //    never infers upload confirmation from local presence, never overwrites different bytes.
+    let manifest_key = ObjectKey::manifest(lib_a.clone(), writer, 1).unwrap();
+    let payload_v1 = br#"{"v":1}"#;
+    let payload_v2 = br#"{"v":2}"#;
+
+    let first = prov.put_immutable(&manifest_key, payload_v1).unwrap();
+    assert!(matches!(first, PutOutcome::Staged { .. }));
+    assert_no_tmp_files_inside(shared.container_root());
+
+    // Staged but NOT uploaded -> hidden from head/get/list_prefix!
+    assert_eq!(prov.head(&manifest_key).unwrap(), None);
+    assert!(matches!(prov.get(&manifest_key), Err(ProviderError::NotFound { .. })));
+    assert!(prov.list_prefix(&ObjectKey::library_prefix(&lib_a)).unwrap().is_empty());
+    assert!(matches!(
+        prov.confirmation_status(&manifest_key).unwrap(),
+        ConfirmationStatus::Staged { .. }
+    ));
+
+    // Idempotent retry with IDENTICAL bytes while staged returns AlreadyStaged.
+    assert!(matches!(
+        prov.put_immutable(&manifest_key, payload_v1).unwrap(),
+        PutOutcome::AlreadyStaged { .. }
+    ));
+
+    // Attempting to write DIFFERENT bytes to the same immutable key fails closed
+    // with OccupiedKeyConflict and leaves original bytes untouched!
+    assert!(matches!(
+        prov.put_immutable(&manifest_key, payload_v2),
+        Err(ProviderError::OccupiedKeyConflict { .. })
+    ));
+    assert_eq!(
+        fs::read(shared.container_root().join(manifest_key.as_str())).unwrap(),
+        payload_v1
+    );
+
+    // After cloud upload confirmation, retry returns AlreadyConfirmed and head/get succeed.
+    shared.confirm_upload(&manifest_key);
+    assert!(matches!(
+        prov.put_immutable(&manifest_key, payload_v1).unwrap(),
+        PutOutcome::AlreadyConfirmed { .. }
+    ));
+    assert_eq!(prov.get(&manifest_key).unwrap(), payload_v1);
+
+    // 3. Conflict copy filename (`...0001 2.json`) is ignored by list_prefix, and
+    //    `has_unresolved_conflicts = true` fails head/get and ConfirmationStatus::Failed.
+    let conflict_copy = shared
+        .container_root()
+        .join(manifest_key.as_str().replace(".json", " 2.json"));
+    fs::write(&conflict_copy, b"conflict-copy").unwrap();
+    let listed = prov.list_prefix(&ObjectKey::library_prefix(&lib_a)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, manifest_key);
+    let _ = fs::remove_file(&conflict_copy);
+
+    shared.set_unresolved_conflict(&manifest_key, true);
+    assert!(matches!(
+        prov.confirmation_status(&manifest_key).unwrap(),
+        ConfirmationStatus::Failed { ref reason, .. } if reason.contains("unresolved_conflict")
+    ));
+    assert!(prov.head(&manifest_key).is_err());
+    assert!(prov.get(&manifest_key).is_err());
+    shared.set_unresolved_conflict(&manifest_key, false);
+
+    // 4. Streamed multi-chunk (>256 KiB) file put + shared blob delete refusal + SQLite rejection.
+    let large_payload = vec![0x42u8; 300 * 1024];
+    let large_meta = ObjectMeta::from_bytes(&large_payload);
+    let large_blob_key = ObjectKey::blob(lib_a.clone(), large_meta.digest.clone());
+    let large_src = dir.path().join("large-book.epub");
+    fs::write(&large_src, &large_payload).unwrap();
+    let put_large = prov
+        .put_immutable_file(&large_blob_key, &large_src, &large_meta)
+        .unwrap();
+    assert!(matches!(put_large, PutOutcome::Staged { .. }));
+    assert_no_tmp_files_inside(shared.container_root());
+    // Shared blobs cannot be deleted via pruning.
+    assert!(matches!(
+        prov.delete(&large_blob_key),
+        Err(ProviderError::LocalSource { .. })
+    ));
+
+    // SQLite header blob rejected before staging.
+    let sqlite_bytes = b"SQLite format 3\0not-allowed-in-icloud";
+    let sqlite_key = ObjectKey::blob(lib_a.clone(), Sha256Digest::from_bytes(sqlite_bytes));
+    assert!(matches!(
+        prov.put_immutable(&sqlite_key, sqlite_bytes),
+        Err(ProviderError::LocalSource { .. })
+    ));
+
+    // 5. Symlink rejection (container root, intermediate dir, leaf file, and local source file).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_root = dir.path().join("symlink-container");
+        symlink(shared.container_root(), &link_root).unwrap();
+        assert_eq!(
+            IcloudProvider::new(
+                Arc::clone(&backend),
+                link_root,
+                lib_a.clone(),
+                Arc::new(SimulatedAccountToken::new("acct-ns", 1)),
+                staging_dir.clone(),
+                IcloudProviderConfig::default(),
+            )
+            .err(),
+            Some(IcloudError::SymlinkRejected)
+        );
+
+        let sym_blob_key = ObjectKey::blob(lib_a.clone(), Sha256Digest::from_bytes(b"sym-target"));
+        let sym_path = shared.container_root().join(sym_blob_key.as_str());
+        fs::create_dir_all(sym_path.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside-secret.txt");
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, &sym_path).unwrap();
+        assert!(matches!(
+            prov.head(&sym_blob_key),
+            Err(ProviderError::LocalSource { ref detail, .. }) if detail == "symlink_rejected"
+        ));
+        assert!(matches!(
+            prov.get(&sym_blob_key),
+            Err(ProviderError::LocalSource { ref detail, .. }) if detail == "symlink_rejected"
+        ));
+        let _ = fs::remove_file(&sym_path);
+
+        let src_link = dir.path().join("src-link.epub");
+        symlink(&large_src, &src_link).unwrap();
+        assert!(matches!(
+            prov.put_immutable_file(&sym_blob_key, &src_link, &large_meta),
+            Err(ProviderError::LocalSource { ref detail, .. }) if detail == "symlink_rejected"
+        ));
+    }
+}
+
+// =============================================================================
+// 3. Staging vs Upload Confirmation, Quota, Offline, Low Space & Restart Recovery
+// =============================================================================
+
+#[test]
+fn staging_vs_upload_confirmation_quota_offline_low_space_and_restart_recovery() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let tok = SimulatedAccountToken::new("acct-stage", 10);
+    let backend_a = shared.device_backend(Some(tok.clone()));
+    let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-stage", 20)));
+    let lib = lib_id("lib-stage-01");
+
+    let db_a_dir = dir.path().join("dev-a");
+    let db_a = Db::init(&db_a_dir).unwrap();
+    let secrets_a = Secrets::init(&db_a_dir).unwrap();
+    let (token_a, bound_tok_a, root_a) = capture_and_bind(&db_a, &secrets_a, backend_a.as_ref(), lib.clone());
+
+    seed_book_with_files(
+        &db_a,
+        "book-stage-1",
+        BookFormat::Epub,
+        "Staged Book",
+        "Author S",
+        b"PK\x03\x04staged-book-bytes",
+        None,
+        33,
+        Some("epubcfi(/6/4!/4/2)"),
+    );
+
+    let mut prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a.clone(),
+        lib.clone(),
+        bound_tok_a,
+        dir.path().join("staging-a"),
+    );
+    let prov_b = build_provider(
+        Arc::clone(&backend_b),
+        shared.container_root().to_path_buf(),
+        lib.clone(),
+        Arc::new(SimulatedAccountToken::new("acct-stage", 20)),
+        dir.path().join("staging-b"),
+    );
+
+    // Pass 1: stages locally inside container, NOT yet confirmed uploaded.
+    let rep1 = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rep1.publish,
+        PublishCycleOutcome::StagedPendingConfirmation { .. }
+    ));
+    assert!(!rep1.verified_complete);
+    assert!(rep1.last_verified_sync_at.is_none());
+    // Peer B sees ZERO uploaded objects while A is only locally staged!
+    assert!(prov_b.list_prefix(&ObjectKey::library_prefix(&lib)).unwrap().is_empty());
+
+    // Inject quota exceeded on staged manifest key -> preserved in SQLite as failed stage.
+    let staged = load_staged_generation_summary(&db_a, &token_a.destination)
+        .unwrap()
+        .expect("staged generation must exist");
+    shared.set_upload_error(
+        &staged.manifest_key,
+        IcloudTransferErrorKind::QuotaExceeded,
+        "icloud storage full",
+    );
+    let rep_quota = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(!rep_quota.verified_complete);
+    assert!(
+        load_staged_generation_summary(&db_a, &token_a.destination)
+            .unwrap()
+            .is_some(),
+        "staged work must survive quota exceeded"
+    );
+
+    // Simulate app restart (fresh Db, Secrets, and IcloudProvider) while offline & low disk space.
+    drop(prov_a);
+    drop(db_a);
+    drop(secrets_a);
+
+    let db_a_reopened = Db::init(&db_a_dir).unwrap();
+    let secrets_a_reopened = Secrets::init(&db_a_dir).unwrap();
+    assert_eq!(
+        verify_or_pause_bound_account(
+            &db_a_reopened,
+            &secrets_a_reopened,
+            backend_a.as_ref(),
+            &token_a.destination,
+        )
+        .unwrap(),
+        AccountVerification::Matched
+    );
+    let mut prov_a2 = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib.clone(),
+        Arc::new(SimulatedAccountToken::new("acct-stage", 99)),
+        dir.path().join("staging-a2"),
+    );
+
+    // Offline + low disk space still preserve staged work without corruption.
+    shared.set_upload_error(
+        &staged.manifest_key,
+        IcloudTransferErrorKind::Offline,
+        "network unreachable",
+    );
+    backend_a.set_available_disk_bytes(Some(1024));
+    let _ = reconcile(
+        &db_a_reopened,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a2,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        load_staged_generation_summary(&db_a_reopened, &token_a.destination)
+            .unwrap()
+            .is_some(),
+        "staged work must survive restart + offline + low disk space"
+    );
+
+    // Clear conditions, confirm uploads in simulated cloud, and retry -> Confirmed!
+    backend_a.set_available_disk_bytes(Some(10 * 1024 * 1024 * 1024));
+    shared.clear_upload_error(&staged.manifest_key);
+    shared.confirm_all_staged_uploads();
+
+    let rep_recovered = reconcile(
+        &db_a_reopened,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a2,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            rep_recovered.publish,
+            PublishCycleOutcome::Confirmed { generation: 1, .. }
+                | PublishCycleOutcome::UpToDate { .. }
+        ),
+        "expected Confirmed generation 1 or UpToDate (credited in remote check), got {:?}",
+        rep_recovered.publish
+    );
+    assert!(
+        load_staged_generation_summary(&db_a_reopened, &token_a.destination)
+            .unwrap()
+            .is_none(),
+        "staged generation must be cleared once confirmed"
+    );
+    let confirmed_gen: i64 = db_a_reopened
+        .reader()
+        .query_row(
+            "SELECT MAX(last_confirmed_generation) FROM sync_destination_writers
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+            params![
+                token_a.destination.provider,
+                token_a.destination.account_id,
+                token_a.destination.library_id.as_str(),
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(confirmed_gen, 1);
+    assert!(rep_recovered.verified_complete);
+    assert!(rep_recovered.last_verified_sync_at.is_some());
+    assert!(
+        !prov_b.list_prefix(&ObjectKey::library_prefix(&lib)).unwrap().is_empty(),
+        "peer must now observe confirmed objects"
+    );
+}
+
+// =============================================================================
+// 4. Placeholders, Bounded Download Concurrency, Backoff, Cancellation &
+//    Delayed Cover Never Blocking Reading
+// =============================================================================
+
+#[test]
+fn placeholders_bounded_concurrency_backoff_cancellation_and_delayed_cover() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-dl-01");
+    let tok_a = SimulatedAccountToken::new("acct-dl", 1);
+    let tok_b = SimulatedAccountToken::new("acct-dl", 2);
+    let backend_b = shared.device_backend(Some(tok_b.clone()));
+
+    // Part A: Bounded download scheduler (max_concurrent = 2), exponential backoff, low space, cancellation.
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let clock_clone = Arc::clone(&clock);
+    let prov_sched = IcloudProvider::new(
+        Arc::clone(&backend_b),
+        shared.container_root().to_path_buf(),
+        lib.clone(),
+        Arc::new(tok_b.clone()),
+        dir.path().join("staging-sched"),
+        IcloudProviderConfig {
+            max_concurrent_downloads: 2,
+            min_free_space_bytes: 1_000_000,
+            download_initial_backoff_ms: 2_000,
+            download_max_backoff_ms: 16_000,
+            clock_ms: Arc::new(move || clock_clone.load(Ordering::Acquire)),
+        },
+    )
+    .unwrap();
+
+    let keys: Vec<ObjectKey> = (0..5u8)
+        .map(|i| ObjectKey::blob(lib.clone(), Sha256Digest::from_bytes(&[i; 16])))
+        .collect();
+    for k in &keys {
+        let p = shared.container_root().join(k.as_str());
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"placeholder-content").unwrap();
+        shared.confirm_upload(k);
+        backend_b.mark_evicted(k);
+    }
+
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[0], false).unwrap(),
+        DownloadScheduleDecision::Requested
+    );
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[0], false).unwrap(),
+        DownloadScheduleDecision::AlreadyInFlight
+    );
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[1], false).unwrap(),
+        DownloadScheduleDecision::Requested
+    );
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[2], false).unwrap(),
+        DownloadScheduleDecision::DeferredConcurrencyLimit
+    );
+    let snap = prov_sched.download_scheduler_snapshot();
+    assert_eq!(snap.peak_concurrent, 2);
+    assert_eq!(snap.in_flight_count, 2);
+
+    // Materialize keys[0] -> frees a slot!
+    backend_b.materialize_download(&keys[0]);
+    // Inject offline error on keys[2] -> triggers backoff!
+    backend_b.set_download_error(&keys[2], IcloudTransferErrorKind::Offline, "offline");
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[2], false).unwrap(),
+        DownloadScheduleDecision::Failed(IcloudTransferErrorKind::Offline)
+    );
+    // Immediate retry is deferred by backoff until clock advances by 2000ms.
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[2], false).unwrap(),
+        DownloadScheduleDecision::DeferredBackoff
+    );
+    clock.fetch_add(2_500, Ordering::AcqRel);
+    backend_b.clear_download_error(&keys[2]);
+    // Low disk space defers download safely.
+    backend_b.set_available_disk_bytes(Some(100));
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[2], false).unwrap(),
+        DownloadScheduleDecision::DeferredLowDiskSpace
+    );
+    backend_b.set_available_disk_bytes(Some(10 * 1024 * 1024));
+    // Force retry bypasses backoff!
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[2], true).unwrap(),
+        DownloadScheduleDecision::Requested
+    );
+    // Cancel cancels all transfers immediately!
+    prov_sched.cancel();
+    assert!(prov_sched.is_cancelled());
+    assert_eq!(
+        prov_sched.request_placeholder_download(&keys[3], false),
+        Err(IcloudError::Cancelled)
+    );
+    prov_sched.reset_cancellation();
+
+    // Part B: Two SQLite libraries in a clean isolated container — delayed cover
+    // MUST NOT block reading EPUB or PDF!
+    let shared_b = SharedSimulatedIcloudContainer::new(dir.path().join("icloud-part-b")).unwrap();
+    let backend_a = shared_b.device_backend(Some(tok_a));
+    let backend_b = shared_b.device_backend(Some(tok_b));
+    let lib = lib_id("lib-dl-02");
+    let db_a = Db::init(&dir.path().join("lib-a")).unwrap();
+    let sec_a = Secrets::init(&dir.path().join("lib-a")).unwrap();
+    let db_b = Db::init(&dir.path().join("lib-b")).unwrap();
+    let sec_b = Secrets::init(&dir.path().join("lib-b")).unwrap();
+
+    let (token_a, bound_a, root_a) = capture_and_bind(&db_a, &sec_a, backend_a.as_ref(), lib.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&db_b, &sec_b, backend_b.as_ref(), lib.clone());
+
+    let epub_bytes = b"PK\x03\x04readable-epub-despite-delayed-cover";
+    let cover_bytes = make_png_cover(10, 200, 150);
+    let pdf_bytes = b"%PDF-1.7\n%readable-pdf-despite-delayed-cover";
+    let (epub_digest, cover_digest_opt) = seed_book_with_files(
+        &db_a,
+        "book-epub-cov",
+        BookFormat::Epub,
+        "Delayed Cover Book",
+        "Author C",
+        epub_bytes,
+        Some(&cover_bytes),
+        20,
+        Some("epubcfi(/6/4!/4/2)"),
+    );
+    let (pdf_digest, _) = seed_book_with_files(
+        &db_a,
+        "book-pdf-ok",
+        BookFormat::Pdf,
+        "Immediate PDF",
+        "Author P",
+        pdf_bytes,
+        None,
+        5,
+        Some("pdf:v1:p1:0,0,100,100"),
+    );
+
+    let mut prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib.clone(),
+        bound_a,
+        dir.path().join("stage-a"),
+    );
+    let mut prov_b = build_provider(
+        Arc::clone(&backend_b),
+        root_b,
+        lib.clone(),
+        bound_b,
+        dir.path().join("stage-b"),
+    );
+
+    // Mac A publishes and uploads everything.
+    let _ = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared_b.confirm_all_staged_uploads();
+    let rep_a_done = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_done.verified_complete);
+
+    // Evict ONLY the cover blob on Mac B (simulating a delayed cover placeholder!).
+    let cover_key = ObjectKey::blob(lib.clone(), cover_digest_opt.unwrap());
+    backend_b.mark_evicted(&cover_key);
+    backend_b.clear_download_requests();
+
+    // Mac B reconciles: BOTH books MUST download & be readable immediately even
+    // though the cover is still an unresolved placeholder!
+    let rep_b_partial = reconcile(
+        &db_b,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_b_partial.downloads.installed_books, 2);
+    assert_eq!(rep_b_partial.downloads.installed_covers, 0);
+    assert!(rep_b_partial.has_unresolved_placeholders);
+    assert!(!rep_b_partial.verified_complete);
+    assert!(rep_b_partial.last_verified_sync_at.is_none());
+    assert!(
+        backend_b.download_requests().contains(&cover_key.as_str()),
+        "adapter must request download of evicted cover"
+    );
+
+    // Verify both EPUB and PDF files exist on Mac B with exact SHA-256 digests.
+    let b_epub_bytes = fs::read(db_b.resolve_path("books/book-epub-cov.epub")).unwrap();
+    let b_pdf_bytes = fs::read(db_b.resolve_path("books/book-pdf-ok.pdf")).unwrap();
+    assert_eq!(Sha256Digest::from_bytes(&b_epub_bytes), epub_digest);
+    assert_eq!(Sha256Digest::from_bytes(&b_pdf_bytes), pdf_digest);
+
+    // Now materialize the cover placeholder on Mac B -> next pass completes cleanly!
+    backend_b.materialize_download(&cover_key);
+    let rep_b_full = reconcile(
+        &db_b,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_b_full.downloads.installed_covers, 1);
+    assert!(!rep_b_full.has_unresolved_placeholders);
+    assert!(rep_b_full.verified_complete);
+    assert!(rep_b_full.last_verified_sync_at.is_some());
+    let stored_cover: Option<Vec<u8>> = db_b
+        .reader()
+        .query_row(
+            "SELECT cover_data FROM books WHERE id = 'book-epub-cov'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_cover.as_deref(), Some(cover_bytes.as_slice()));
+}
+
+// =============================================================================
+// 5. Coordinator Failures, Corrupt Bytes & Incomplete-Listing Pruning Safety
+// =============================================================================
+
+#[test]
+fn coordinator_failures_corrupt_bytes_and_incomplete_listing_pruning_safety() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-prune-01");
+    let tok_a = SimulatedAccountToken::new("acct-prune", 1);
+    let tok_b = SimulatedAccountToken::new("acct-prune", 2);
+    let backend_a = shared.device_backend(Some(tok_a.clone()));
+    let backend_b = shared.device_backend(Some(tok_b.clone()));
+
+    let db_a = Db::init(&dir.path().join("a")).unwrap();
+    let sec_a = Secrets::init(&dir.path().join("a")).unwrap();
+    let db_b = Db::init(&dir.path().join("b")).unwrap();
+    let sec_b = Secrets::init(&dir.path().join("b")).unwrap();
+    let (token_a, bound_a, root_a) = capture_and_bind(&db_a, &sec_a, backend_a.as_ref(), lib.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&db_b, &sec_b, backend_b.as_ref(), lib.clone());
+
+    let original_epub = b"PK\x03\x04intact-local-epub-bytes";
+    let (epub_digest, _) = seed_book_with_files(
+        &db_a,
+        "book-p1",
+        BookFormat::Epub,
+        "Prune Safety Book",
+        "Author Q",
+        original_epub,
+        None,
+        10,
+        Some("epubcfi(/6/2!/4/2)"),
+    );
+
+    let mut prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib.clone(),
+        bound_a,
+        dir.path().join("stage-a"),
+    );
+    let mut prov_b = build_provider(
+        Arc::clone(&backend_b),
+        root_b,
+        lib.clone(),
+        bound_b,
+        dir.path().join("stage-b"),
+    );
+
+    // 1. Coordinator write failure surfaces transiently (NeedsRetry) without crashing
+    //    or corrupting staged work, and recovers on retry!
+    backend_a.fail_next_coordinator_write(IcloudError::CoordinatorFailed {
+        code: "busy_timeout".to_string(),
+    });
+    let rep_coord_fail = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            rep_coord_fail.publish,
+            PublishCycleOutcome::NeedsRetry { failed_objects, .. } if failed_objects >= 1
+        ),
+        "coordinator write failure should record NeedsRetry, got {:?}",
+        rep_coord_fail.publish
+    );
+    assert!(!rep_coord_fail.verified_complete);
+
+    // Keep listing incomplete while publishing 5 generations so none prune yet!
+    backend_a.set_listing_complete(false);
+    let mut manifest_keys = Vec::new();
+    for gen_idx in 1..=5i32 {
+        if gen_idx > 1 {
+            books::do_update_reading_progress(
+                "book-p1",
+                10 + gen_idx * 10,
+                Some(&format!("epubcfi(/6/2!/4/{gen_idx})")),
+                &db_a,
+            )
+            .unwrap();
+        }
+        let r1 = reconcile(
+            &db_a,
+            &token_a,
+            PublicationRuntimeMode::Production,
+            &mut prov_a,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions::default(),
+        )
+        .unwrap();
+        if let PublishCycleOutcome::StagedPendingConfirmation { manifest_key, .. } = r1.publish {
+            manifest_keys.push(manifest_key);
+        }
+        shared.confirm_all_staged_uploads();
+        let r2 = reconcile(
+            &db_a,
+            &token_a,
+            PublicationRuntimeMode::Production,
+            &mut prov_a,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions::default(),
+        )
+        .unwrap();
+        if gen_idx <= 3 {
+            assert_eq!(
+                r2.prune,
+                PruneOutcome::NotNeeded,
+                "gen {gen_idx} is within 3-generation retention window"
+            );
+        } else {
+            assert!(
+                matches!(r2.prune, PruneOutcome::SkippedUnsafe { .. }),
+                "MUST NEVER prune while listing_complete is false (gen {gen_idx}), got {:?}",
+                r2.prune
+            );
+        }
+    }
+    assert_eq!(manifest_keys.len(), 5);
+    assert!(shared.container_root().join(manifest_keys[0].as_str()).exists());
+    assert!(shared.container_root().join(manifest_keys[1].as_str()).exists());
+
+    // 2. Omitted manifest also blocks pruning.
+    backend_a.set_listing_complete(true);
+    backend_a.omit_from_listing(&manifest_keys[0]);
+    let r_omit = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(r_omit.prune, PruneOutcome::SkippedUnsafe { .. }));
+    backend_a.restore_to_listing(&manifest_keys[0]);
+
+    // 3. Evicted placeholder manifest also blocks pruning.
+    backend_a.mark_evicted(&manifest_keys[0]);
+    let r_evict = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(r_evict.prune, PruneOutcome::SkippedUnsafe { .. }));
+    backend_a.materialize_download(&manifest_keys[0]);
+
+    // 4. Stray conflict copy inside writer dir also blocks pruning.
+    let stray = shared
+        .container_root()
+        .join(manifest_keys[0].as_str().replace(".json", " 2.json"));
+    fs::write(&stray, b"conflict").unwrap();
+    let r_stray = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(r_stray.prune, PruneOutcome::SkippedUnsafe { .. }));
+    fs::remove_file(&stray).unwrap();
+
+    // 5. Provable complete listing safely prunes Gen 1 & Gen 2 while preserving Gen 3..5 and shared blob!
+    let r_pruned = reconcile(
+        &db_a,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(r_pruned.prune, PruneOutcome::Pruned { ref deleted_manifests, .. } if deleted_manifests.len() == 2),
+        "expected safe prune of 2 old manifests, got {:?}",
+        r_pruned.prune
+    );
+    assert!(!shared.container_root().join(manifest_keys[0].as_str()).exists());
+    assert!(!shared.container_root().join(manifest_keys[1].as_str()).exists());
+    assert!(shared.container_root().join(manifest_keys[2].as_str()).exists());
+    assert!(shared.container_root().join(manifest_keys[3].as_str()).exists());
+    assert!(shared.container_root().join(manifest_keys[4].as_str()).exists());
+    let epub_blob_key = ObjectKey::blob(lib.clone(), epub_digest.clone());
+    assert!(shared.container_root().join(epub_blob_key.as_str()).exists());
+
+    // 6. Mac B syncs cleanly, then coordinator read failure & corrupt remote blob never damage Mac B's readable copy!
+    let rep_b_ok = reconcile(
+        &db_b,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_ok.verified_complete);
+    assert_eq!(
+        fs::read(db_b.resolve_path("books/book-p1.epub")).unwrap(),
+        original_epub
+    );
+
+    // Coordinator read failure on Mac B fails transiently without damaging local DB or file.
+    backend_b.fail_next_coordinator_read(IcloudError::CoordinatorFailed {
+        code: "read_cancelled".to_string(),
+    });
+    let _ = reconcile(
+        &db_b,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions::default(),
+    );
+    assert_eq!(
+        fs::read(db_b.resolve_path("books/book-p1.epub")).unwrap(),
+        original_epub
+    );
+
+    // Tamper remote blob bytes on disk -> a fresh device C MUST reject the corrupt blob (never install corrupt bytes!).
+    let blob_path = shared.container_root().join(epub_blob_key.as_str());
+    fs::write(&blob_path, b"CORRUPT-BYTES-REPLACING-EPUB").unwrap();
+    let db_c = Db::init(&dir.path().join("c")).unwrap();
+    let sec_c = Secrets::init(&dir.path().join("c")).unwrap();
+    let backend_c = shared.device_backend(Some(SimulatedAccountToken::new("acct-prune", 3)));
+    let (token_c, bound_c, root_c) = capture_and_bind(&db_c, &sec_c, backend_c.as_ref(), lib.clone());
+    let mut prov_c = build_provider(
+        Arc::clone(&backend_c),
+        root_c,
+        lib.clone(),
+        bound_c,
+        dir.path().join("stage-c"),
+    );
+    let rep_c = reconcile(
+        &db_c,
+        &token_c,
+        PublicationRuntimeMode::Production,
+        &mut prov_c,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_c.downloads.installed_books, 0);
+    assert!(!rep_c.verified_complete);
+    assert!(
+        !db_c.resolve_path("books/book-p1.epub").exists(),
+        "corrupt blob must NEVER be installed as readable book"
+    );
+    // Mac B's already-installed readable book remains completely intact!
+    assert_eq!(
+        fs::read(db_b.resolve_path("books/book-p1.epub")).unwrap(),
+        original_epub
+    );
+}
+
+// =============================================================================
+// 6. Opaque Account Binding, Native Equality, Mid-Flight Switch, Stale Callbacks
+//    & Privacy/Redaction Audit
+// =============================================================================
+
+#[test]
+fn account_binding_native_equality_mid_flight_change_stale_callbacks_and_redaction() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-acct-01");
+    let tok_alpha_launch1 = SimulatedAccountToken::new("apple-acct-alpha-secret", 111);
+    let tok_alpha_launch2 = SimulatedAccountToken::new("apple-acct-alpha-secret", 999);
+    let tok_beta = SimulatedAccountToken::new("apple-acct-beta-secret", 222);
+
+    // Prove serialized archive bytes differ across launches while native equality matches!
+    assert_ne!(
+        tok_alpha_launch1.archive_bytes().unwrap(),
+        tok_alpha_launch2.archive_bytes().unwrap()
+    );
+    assert!(tok_alpha_launch1.token_equals(&tok_alpha_launch2));
+    assert!(!tok_alpha_launch1.token_equals(&tok_beta));
+    assert_eq!(
+        format!("{tok_alpha_launch1:?}"),
+        "SimulatedAccountToken(<redacted>)"
+    );
+
+    let backend = shared.device_backend(Some(tok_alpha_launch1.clone()));
+    let (core, host) = boot_test_core(dir.path(), false);
+
+    let (token, bound_tok, root) = capture_and_bind(&core.db, &core.secrets, backend.as_ref(), lib.clone());
+
+    // Opaque ID in SQLite must NEVER contain raw token or Apple account identifier.
+    assert!(token.destination.account_id.starts_with("icloud-acct-"));
+    assert!(!token.destination.account_id.contains("apple-acct-alpha"));
+    assert!(!token.destination.account_id.contains("sim-token"));
+
+    // Relaunch with DIFFERENT archived bytes for the SAME logical account -> native equality matches!
+    backend.set_account(Some(tok_alpha_launch2.clone()));
+    assert_eq!(
+        verify_or_pause_bound_account(
+            &core.db,
+            &core.secrets,
+            backend.as_ref(),
+            &token.destination,
+        )
+        .unwrap(),
+        AccountVerification::Matched
+    );
+
+    // Attach SyncWorker on Core and verify active observer registration.
+    let prov = build_provider(
+        Arc::clone(&backend),
+        root,
+        lib.clone(),
+        bound_tok,
+        dir.path().join("staging"),
+    );
+    let session_gen = core
+        .sync_worker
+        .attach(
+            token.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+    assert_eq!(backend.active_observer_count(), 1);
+
+    // Mid-flight account sign-out via active observer notification!
+    backend.set_account(None);
+    backend.fire_account_change();
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            core.sync_worker.status().state == WorkerState::PausedAccountMismatch
+        }),
+        "worker must pause immediately on sign-out notification"
+    );
+
+    // Destination paused in SQLite and binding_epoch incremented!
+    let dest_row = load_destination(&core.db, &token.destination).unwrap().unwrap();
+    assert_eq!(dest_row.status, DestinationStatus::PausedAccountMismatch);
+    assert!(!dest_row.is_active);
+    assert!(dest_row.binding_epoch > token.binding_epoch);
+
+    // Stale remote callbacks for the old session are rejected before commit or host dispatch!
+    let events_before_stale = host.events().len();
+    assert!(!core.sync_worker.handle_remote_notification_for_session(session_gen));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(host.events().len(), events_before_stale);
+
+    // Signing into a DIFFERENT account cannot resume the old destination.
+    backend.set_account(Some(tok_beta.clone()));
+    assert_eq!(
+        resume_icloud_if_same_account(&core.db, &core.secrets, backend.as_ref(), &token.destination),
+        Err(IcloudError::AccountMismatch)
+    );
+
+    // Signing back into the ORIGINAL account (even with a 3rd archive nonce) resumes cleanly!
+    backend.set_account(Some(SimulatedAccountToken::new("apple-acct-alpha-secret", 777)));
+    let resumed_tok =
+        resume_icloud_if_same_account(&core.db, &core.secrets, backend.as_ref(), &token.destination)
+            .unwrap();
+    assert!(resumed_tok.binding_epoch > dest_row.binding_epoch);
+
+    // Now switch to DIFFERENT account -> must pause first and require explicit AccountSwitchConfirmation!
+    backend.set_account(Some(tok_beta.clone()));
+    assert_eq!(
+        verify_or_pause_bound_account(
+            &core.db,
+            &core.secrets,
+            backend.as_ref(),
+            &resumed_tok.destination,
+        )
+        .unwrap(),
+        AccountVerification::MismatchedAccount
+    );
+
+    // Wrong previous_account_id rejected.
+    let bad_confirm =
+        AccountSwitchConfirmation::new("wrong-prev-id", PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    assert_eq!(
+        confirm_icloud_account_switch(
+            &core.db,
+            &core.secrets,
+            backend.as_ref(),
+            false,
+            &consent_ok(),
+            &bad_confirm,
+            &resumed_tok.destination,
+            lib_id("lib-acct-beta"),
+        )
+        .unwrap_err(),
+        IcloudError::AccountSwitchConfirmationRequired
+    );
+
+    // Explicit valid confirmation binds fresh opaque account ID without touching old queue.
+    let good_confirm = AccountSwitchConfirmation::new(
+        resumed_tok.destination.account_id.clone(),
+        PROVIDER_MANAGED_DISCLOSURE_ID,
+    )
+    .unwrap();
+    let (new_tok, _, _) = confirm_icloud_account_switch(
+        &core.db,
+        &core.secrets,
+        backend.as_ref(),
+        false,
+        &consent_ok(),
+        &good_confirm,
+        &resumed_tok.destination,
+        lib_id("lib-acct-beta"),
+    )
+    .unwrap();
+    assert_ne!(new_tok.destination.account_id, resumed_tok.destination.account_id);
+
+    // Privacy & redaction audit across status, IPC events, SQLite columns, and errors.
+    let container_str = shared.container_root().to_string_lossy().to_string();
+    let forbidden = [
+        container_str.as_str(),
+        "/Users/",
+        "Mobile Documents",
+        "apple-acct-alpha-secret",
+        "apple-acct-beta-secret",
+        "sim-token:",
+    ];
+    let status_json = serde_json::to_string(&core.sync_worker.status()).unwrap();
+    assert_string_redacted("SyncWorkerStatus", &status_json, &forbidden);
+    for (ev_name, payload) in host.events() {
+        let s = serde_json::to_string(&payload).unwrap();
+        assert_string_redacted(&format!("IPC event {ev_name}"), &s, &forbidden);
+    }
+    if let Some(reason) = dest_row.pause_reason {
+        assert_string_redacted("pause_reason", &reason, &forbidden);
+    }
+    if let Ok(Some(rec_state)) = load_reconcile_state(&core.db, &token.destination) {
+        if let Some(err) = rec_state.last_error {
+            assert_string_redacted("last_error", &err, &forbidden);
+        }
+    }
+
+    core.shutdown();
+    assert_eq!(backend.active_observer_count(), 0);
+}
+
+// =============================================================================
+// 7. Sibling Library Discovery (Simultaneous Creation) & Mixed-Mode Fail-Closed
+// =============================================================================
+
+#[test]
+fn sibling_library_discovery_simultaneous_creation_and_mixed_mode_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let tok = SimulatedAccountToken::new("acct-sib", 1);
+    let backend_a = shared.device_backend(Some(tok.clone()));
+    let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-sib", 2)));
+
+    let lib_a = lib_id("lib-sim-a");
+    let lib_b = lib_id("lib-sim-b");
+
+    let (core_a, _) = boot_test_core(&dir.path().join("core-a"), false);
+    let (core_b, _) = boot_test_core(&dir.path().join("core-b"), false);
+
+    let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib_a.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib_b.clone());
+
+    // Both Macs simultaneously create books in their own independent libraries!
+    seed_book_with_files(
+        &core_a.db,
+        "book-from-a",
+        BookFormat::Epub,
+        "Mac A Book",
+        "Author A",
+        b"PK\x03\x04mac-a-only",
+        None,
+        10,
+        None,
+    );
+    seed_book_with_files(
+        &core_b.db,
+        "book-from-b",
+        BookFormat::Epub,
+        "Mac B Book",
+        "Author B",
+        b"PK\x03\x04mac-b-only",
+        None,
+        20,
+        None,
+    );
+
+    let prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib_a.clone(),
+        bound_a,
+        dir.path().join("stage-a"),
+    );
+    let prov_b = build_provider(
+        Arc::clone(&backend_b),
+        root_b,
+        lib_b.clone(),
+        bound_b,
+        dir.path().join("stage-b"),
+    );
+
+    core_a
+        .sync_worker
+        .attach(
+            token_a.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_a,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+    core_b
+        .sync_worker
+        .attach(
+            token_b.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_b,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+
+    // Both publish simultaneously; confirm uploads; flush again.
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
+    shared.confirm_all_staged_uploads();
+
+    let FlushOutcome::Completed(st_a) = core_a.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("flush A failed");
+    };
+    let FlushOutcome::Completed(st_b) = core_b.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("flush B failed");
+    };
+
+    // Both sides MUST discover the sibling, report ambiguity, NEVER auto-join,
+    // and NEVER claim verified_complete or advance last_verified_sync_at!
+    assert_eq!(st_a.state, WorkerState::AmbiguousSiblings);
+    assert_eq!(st_a.sibling_library_ids, vec!["lib-sim-b".to_string()]);
+    assert!(!st_a.verified_complete);
+    assert!(st_a.last_verified_sync_at.is_none());
+
+    assert_eq!(st_b.state, WorkerState::AmbiguousSiblings);
+    assert_eq!(st_b.sibling_library_ids, vec!["lib-sim-a".to_string()]);
+    assert!(!st_b.verified_complete);
+    assert!(st_b.last_verified_sync_at.is_none());
+
+    // Neither library merged the other's books!
+    assert_eq!(books::query_books(&core_a.db, None, None, None, None, 50).unwrap().total, 1);
+    assert_eq!(books::query_books(&core_b.db, None, None, None, None, 50).unwrap().total, 1);
+
+    // Mixed-mode fail-closed: inject an `unencrypted_test_draft` remote manifest
+    // into `lib-sim-a` -> worker pauses with PausedUnsupported and zero fallback!
+    let peer_writer = WriterId::parse("7fffffff-0000-4000-8000-000000000099").unwrap();
+    let draft_rep = Replica::new(peer_writer, 0, ReplicaState::new()).unwrap();
+    let draft_enc = encode_writer_generation_with_mode(
+        &lib_a,
+        peer_writer,
+        1,
+        draft_rep.state(),
+        ProtectionMode::UnencryptedTestDraft,
+    )
+    .unwrap();
+    let draft_path = shared.container_root().join(draft_enc.manifest_key.as_str());
+    fs::create_dir_all(draft_path.parent().unwrap()).unwrap();
+    fs::write(&draft_path, &draft_enc.manifest_bytes).unwrap();
+    shared.confirm_upload(&draft_enc.manifest_key);
+
+    let FlushOutcome::Completed(st_a_mixed) =
+        core_a.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("flush A mixed mode failed");
+    };
+    assert_eq!(st_a_mixed.state, WorkerState::PausedUnsupported);
+    assert_eq!(
+        load_destination(&core_a.db, &token_a.destination)
+            .unwrap()
+            .unwrap()
+            .status,
+        DestinationStatus::PausedUnsupported
+    );
+
+    core_a.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 8. Two Real SQLite Libraries: Bidirectional EPUB, PDF, Notes & Covers
+// =============================================================================
+
+#[test]
+fn two_real_sqlite_libraries_bidirectional_epub_pdf_notes_and_covers() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-bidir-01");
+    let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-bidir", 1)));
+    let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-bidir", 2)));
+
+    let (core_a, host_a) = boot_test_core(&dir.path().join("mac-a"), false);
+    let (core_b, host_b) = boot_test_core(&dir.path().join("mac-b"), false);
+    assert_ne!(core_a.device.device_uuid, core_b.device.device_uuid);
+
+    let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib.clone());
+
+    let prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib.clone(),
+        bound_a,
+        dir.path().join("stage-a"),
+    );
+    let prov_b = build_provider(
+        Arc::clone(&backend_b),
+        root_b,
+        lib.clone(),
+        bound_b,
+        dir.path().join("stage-b"),
+    );
+
+    core_a
+        .sync_worker
+        .attach(
+            token_a,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_a,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+    core_b
+        .sync_worker
+        .attach(
+            token_b,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_b,
+            default_fast_worker_config(),
+        )
+        .unwrap();
+
+    // Direction A -> B: EPUB (with cover + highlight note) + PDF.
+    let epub_a = b"PK\x03\x04mac-a-epub-content-12345";
+    let cover_a = make_png_cover(40, 80, 120);
+    let pdf_a = b"%PDF-1.7\n%mac-a-pdf-content-98765";
+    let (epub_a_digest, cover_a_digest) = seed_book_with_files(
+        &core_a.db,
+        "book-a-epub",
+        BookFormat::Epub,
+        "Mac A EPUB",
+        "Author A",
+        epub_a,
+        Some(&cover_a),
+        25,
+        Some("epubcfi(/6/4!/4/2)"),
+    );
+    let (pdf_a_digest, _) = seed_book_with_files(
+        &core_a.db,
+        "book-a-pdf",
+        BookFormat::Pdf,
+        "Mac A PDF",
+        "Author PDF",
+        pdf_a,
+        None,
+        12,
+        Some("pdf:v1:p2:10,20,300,40"),
+    );
+    let hl_a = bookmarks::do_add_highlight(
+        "book-a-epub",
+        "epubcfi(/6/4!/4/2/1:0,/4/2/1:15)",
+        Some("yellow"),
+        Some("Initial note from Mac A"),
+        Some("Quoted EPUB text"),
+        &core_a.db,
+    )
+    .unwrap();
+
+    // Publish on Mac A (stage -> confirm -> verify).
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    shared.confirm_all_staged_uploads();
+    let FlushOutcome::Completed(st_a1) = core_a.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("A flush failed");
+    };
+    assert!(st_a1.verified_complete);
+
+    // Notify Mac B via active observer -> verify exact records & digests!
+    host_b.clear();
+    backend_b.fire_remote_change();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            core_b.sync_worker.status().verified_complete
+                && books::query_books(&core_b.db, None, None, None, None, 50)
+                    .map(|q| q.total == 2)
+                    .unwrap_or(false)
+        }),
+        "Mac B should converge both books from remote notification"
+    );
+    assert!(
+        host_b.count_event(SYNC_LIBRARY_UPDATED_EVENT) >= 1,
+        "Mac B must emit sync:library-updated with AffectedIds"
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(&fs::read(core_b.db.resolve_path("books/book-a-epub.epub")).unwrap()),
+        epub_a_digest
+    );
+    assert_eq!(
+        Sha256Digest::from_bytes(&fs::read(core_b.db.resolve_path("books/book-a-pdf.pdf")).unwrap()),
+        pdf_a_digest
+    );
+    let b_cover: Vec<u8> = core_b
+        .db
+        .reader()
+        .query_row("SELECT cover_data FROM books WHERE id = 'book-a-epub'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(Sha256Digest::from_bytes(&b_cover), cover_a_digest.unwrap());
+    let b_hls = bookmarks::query_highlights(&core_b.db, "book-a-epub").unwrap();
+    assert_eq!(b_hls.len(), 1);
+    assert_eq!(b_hls[0].id, hl_a.id);
+    assert_eq!(b_hls[0].note.as_deref(), Some("Initial note from Mac A"));
+
+    // Direction B -> A: Mac B imports a new EPUB + cover, edits PDF progress, and updates the highlight note!
+    let epub_b = b"PK\x03\x04mac-b-second-epub-content";
+    let cover_b = make_png_cover(210, 60, 30);
+    let (epub_b_digest, cover_b_digest) = seed_book_with_files(
+        &core_b.db,
+        "book-b-epub",
+        BookFormat::Epub,
+        "Mac B EPUB",
+        "Author B",
+        epub_b,
+        Some(&cover_b),
+        5,
+        Some("epubcfi(/6/2!/4/2)"),
+    );
+    books::do_update_reading_progress(
+        "book-a-pdf",
+        68,
+        Some("pdf:v1:p19:50,60,400,80"),
+        &core_b.db,
+    )
+    .unwrap();
+    bookmarks::do_update_highlight_color(&hl_a.id, "blue", &core_b.db).unwrap();
+    bookmarks::do_update_highlight_note(&hl_a.id, "Updated note from Mac B", &core_b.db).unwrap();
+
+    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
+    shared.confirm_all_staged_uploads();
+    let FlushOutcome::Completed(st_b2) = core_b.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("B flush failed");
+    };
+    assert!(st_b2.verified_complete);
+
+    let passes_a_before = core_a.sync_worker.status().completed_passes;
+    host_a.clear();
+    backend_a.fire_remote_change();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            core_a.sync_worker.status().completed_passes > passes_a_before
+                && books::query_books(&core_a.db, None, None, None, None, 50)
+                    .map(|q| q.total == 3)
+                    .unwrap_or(false)
+                && core_a.sync_worker.status().verified_complete
+        }),
+        "Mac A should converge Mac B's EPUB, cover, PDF progress, and highlight note"
+    );
+    assert!(host_a.count_event(SYNC_LIBRARY_UPDATED_EVENT) >= 1);
+    assert_eq!(
+        Sha256Digest::from_bytes(&fs::read(core_a.db.resolve_path("books/book-b-epub.epub")).unwrap()),
+        epub_b_digest
+    );
+    let a_cover_b: Vec<u8> = core_a
+        .db
+        .reader()
+        .query_row("SELECT cover_data FROM books WHERE id = 'book-b-epub'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(Sha256Digest::from_bytes(&a_cover_b), cover_b_digest.unwrap());
+    let (pdf_prog, pdf_cfi): (i64, Option<String>) = core_a
+        .db
+        .reader()
+        .query_row(
+            "SELECT progress, current_cfi FROM books WHERE id = 'book-a-pdf'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pdf_prog, 68);
+    assert_eq!(pdf_cfi.as_deref(), Some("pdf:v1:p19:50,60,400,80"));
+    let a_hls = bookmarks::query_highlights(&core_a.db, "book-a-epub").unwrap();
+    assert_eq!(a_hls[0].color, "blue");
+    assert_eq!(a_hls[0].note.as_deref(), Some("Updated note from Mac B"));
+
+    core_a.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 9. Worker Lifecycle: Coalescing, Manual Flush, Resume, Periodic, MCP Notify +
+//    Lost MCP Recovery, No Echo Loops, No Concurrent Passes, No DB Lock Waits,
+//    Immediate Quit Durability, Bounded Shutdown & Disconnect
+// =============================================================================
+
+/// Wrapper provider that lets a test pause inside `list_prefix` on a barrier
+/// to prove (a) DB reads/writes on `Core` never block during provider I/O, and
+/// (b) `shutdown(timeout)` returns `ShutdownOutcome::TimedOut` within bound.
+struct BarrierWorkerProvider {
+    inner: IcloudProvider<InjectedIcloudBackend>,
+    block_list: Arc<AtomicBool>,
+    entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_barrier: Arc<Barrier>,
+    put_counter: Arc<AtomicUsize>,
+}
+
+impl SyncObjectProvider for BarrierWorkerProvider {
+    fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+        self.put_counter.fetch_add(1, Ordering::AcqRel);
+        self.inner.put_immutable(key, bytes)
+    }
+
+    fn put_immutable_file(
+        &mut self,
+        key: &ObjectKey,
+        path: &Path,
+        expected: &ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        self.put_counter.fetch_add(1, Ordering::AcqRel);
+        self.inner.put_immutable_file(key, path, expected)
+    }
+
+    fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+        self.inner.confirmation_status(key)
+    }
+
+    fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+        self.inner.head(key)
+    }
+
+    fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+        self.inner.get_to_file(key, dest)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
+        if self.block_list.swap(false, Ordering::AcqRel) {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            self.release_barrier.wait();
+        }
+        self.inner.list_prefix(prefix)
+    }
+
+    fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+        self.inner.delete(key)
+    }
+
+    fn verify_complete_writer_manifest_coverage(
+        &self,
+        writer_prefix: &str,
+        visible_confirmed_manifests: &std::collections::BTreeMap<ObjectKey, ObjectMeta>,
+        accounted_staged_manifests: &std::collections::BTreeMap<ObjectKey, ObjectMeta>,
+    ) -> ProviderResult<bool> {
+        self.inner.verify_complete_writer_manifest_coverage(
+            writer_prefix,
+            visible_confirmed_manifests,
+            accounted_staged_manifests,
+        )
+    }
+
+    fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
+        self.inner.has_unresolved_placeholders(library_prefix)
+    }
+
+    fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+        self.inner.discover_sibling_libraries()
+    }
+}
+
+impl SyncWorkerProvider for BarrierWorkerProvider {
+    fn provider_name(&self) -> &'static str {
+        self.inner.provider_name()
+    }
+
+    fn verify_account_live(&self) -> Result<(), IcloudError> {
+        self.inner.verify_account_live()
+    }
+
+    fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        self.inner.cancellation_flag()
+    }
+
+    fn cancel_transfers(&self) {
+        self.inner.cancel_transfers();
+    }
+
+    fn reset_cancellation(&self) {
+        self.inner.reset_cancellation();
+    }
+
+    fn start_system_observers(
+        &self,
+        on_account_change: Arc<dyn Fn() + Send + Sync>,
+        on_remote_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
+        self.inner
+            .start_system_observers(on_account_change, on_remote_change)
+    }
+
+    fn verify_or_pause_account_in_db(
+        &self,
+        db: &Db,
+        secrets: &Secrets,
+        token: &BindingToken,
+    ) -> Result<AccountVerification, IcloudError> {
+        self.inner.verify_or_pause_account_in_db(db, secrets, token)
+    }
+}
+
+#[test]
+fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-life-01");
+    let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-life", 1)));
+    let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-life", 2)));
+
+    let core_a_dir = dir.path().join("core-a");
+    let (core_a, host_a) = boot_test_core(&core_a_dir, false);
+    let (core_b, _host_b) = boot_test_core(&dir.path().join("core-b"), false);
+
+    let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib.clone());
+
+    seed_book_with_files(
+        &core_a.db,
+        "book-life-1",
+        BookFormat::Epub,
+        "Lifecycle Book",
+        "Author L",
+        b"PK\x03\x04lifecycle-book",
+        None,
+        5,
+        Some("epubcfi(/6/2!/4/0)"),
+    );
+
+    let put_counter_a = Arc::new(AtomicUsize::new(0));
+    let block_list_a = Arc::new(AtomicBool::new(false));
+    let (entered_tx_a, entered_rx_a) = std::sync::mpsc::channel();
+    let release_barrier_a = Arc::new(Barrier::new(2));
+    let prov_a = BarrierWorkerProvider {
+        inner: build_provider(
+            Arc::clone(&backend_a),
+            root_a.clone(),
+            lib.clone(),
+            bound_a,
+            dir.path().join("stage-a"),
+        ),
+        block_list: Arc::clone(&block_list_a),
+        entered_tx: Mutex::new(Some(entered_tx_a)),
+        release_barrier: Arc::clone(&release_barrier_a),
+        put_counter: Arc::clone(&put_counter_a),
+    };
+
+    let put_counter_b = Arc::new(AtomicUsize::new(0));
+    let prov_b = BarrierWorkerProvider {
+        inner: build_provider(
+            Arc::clone(&backend_b),
+            root_b,
+            lib.clone(),
+            bound_b,
+            dir.path().join("stage-b"),
+        ),
+        block_list: Arc::new(AtomicBool::new(false)),
+        entered_tx: Mutex::new(None),
+        release_barrier: Arc::new(Barrier::new(2)),
+        put_counter: Arc::clone(&put_counter_b),
+    };
+
+    // Attach A with launch pass + short debounce (120ms) & max_delay (300ms) & periodic (250ms).
+    core_a
+        .sync_worker
+        .attach(
+            token_a.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_a,
+            SyncWorkerConfig {
+                local_edit_debounce: Duration::from_millis(120),
+                local_edit_max_delay: Duration::from_millis(300),
+                periodic_interval: Duration::from_secs(60),
+                shutdown_timeout: Duration::from_secs(2),
+                run_launch_pass: true,
+            },
+        )
+        .unwrap();
+    // Wait for Launch pass to stage Gen 1.
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_a.sync_worker.status().completed_passes >= 1
+    }));
+    shared.confirm_all_staged_uploads();
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    assert!(core_a.sync_worker.status().verified_complete);
+
+    // 1. Rapid edit coalescing: 8 page turns in <30ms coalesce into ONE published generation!
+    let passes_before_burst = core_a.sync_worker.status().completed_passes;
+    let puts_before_burst = put_counter_a.load(Ordering::Acquire);
+    for p in 11..=18i32 {
+        books::do_update_reading_progress(
+            "book-life-1",
+            p,
+            Some(&format!("epubcfi(/6/2!/4/{p})")),
+            &core_a.db,
+        )
+        .unwrap();
+    }
+    assert!(wait_until(Duration::from_secs(2), || {
+        core_a.sync_worker.status().completed_passes > passes_before_burst
+    }));
+    // Exactly 2 PUTs (1 reading_state chunk + 1 manifest), NOT 8*2 = 16!
+    assert_eq!(
+        put_counter_a.load(Ordering::Acquire) - puts_before_burst,
+        2,
+        "8 rapid edits must coalesce into 1 published generation (2 PUTs)"
+    );
+    shared.confirm_all_staged_uploads();
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+
+    // 2. Host resume trigger runs a Resume pass.
+    let passes_before_resume = core_a.sync_worker.status().completed_passes;
+    core_a.notify_host_resume();
+    assert!(wait_until(Duration::from_secs(2), || {
+        core_a.sync_worker.status().completed_passes > passes_before_resume
+    }));
+    assert_eq!(
+        core_a.sync_worker.status().last_trigger.as_deref(),
+        Some("resume")
+    );
+
+    // 3. No echo loops on Mac B: B receives A's updates and triggers ZERO re-publish PUTs!
+    core_b
+        .sync_worker
+        .attach(
+            token_b.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_b,
+            SyncWorkerConfig {
+                local_edit_debounce: Duration::from_millis(60),
+                local_edit_max_delay: Duration::from_millis(150),
+                periodic_interval: Duration::from_secs(60),
+                shutdown_timeout: Duration::from_secs(2),
+                run_launch_pass: true,
+            },
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_b.sync_worker.status().verified_complete
+            && books::query_books(&core_b.db, None, None, None, None, 50)
+                .map(|q| q.total == 1)
+                .unwrap_or(false)
+    }));
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        put_counter_b.load(Ordering::Acquire),
+        0,
+        "receiving remote updates must NEVER trigger an echo re-publish loop"
+    );
+    let b_prog: i64 = core_b
+        .db
+        .reader()
+        .query_row("SELECT progress FROM books WHERE id = 'book-life-1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(b_prog, 18);
+
+    // 4. Standalone MCP `.mcp-notify` wake + lost `.mcp-notify` recovery via
+    //    independent SQLite connection (simulating standalone `quill-mcp` write
+    //    when its `.mcp-notify` file notification was lost)!
+    let mcp_bookmark_id = {
+        let ext_db = Db::open_readwrite(&core_a.db.data_dir.join("quill.db")).unwrap();
+        let bm = bookmarks::do_add_bookmark(
+            "book-life-1",
+            "epubcfi(/6/2!/4/99)",
+            Some("MCP Bookmark"),
+            &ext_db,
+        )
+        .unwrap();
+        bm.id
+    };
+    // Intentionally DO NOT touch `.mcp-notify` first -> manual/periodic sweep STILL discovers & publishes it!
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    shared.confirm_all_staged_uploads();
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    backend_b.fire_remote_change();
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_b
+            .db
+            .reader()
+            .query_row(
+                "SELECT COUNT(*) FROM bookmarks WHERE id = ?1",
+                params![mcp_bookmark_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            == 1
+    }));
+
+    // Live `.mcp-notify` JSON sentinel write triggers `McpNotify` pass!
+    let passes_before_mcp = core_a.sync_worker.status().completed_passes;
+    fs::write(
+        core_a.local_dir.join(".mcp-notify"),
+        br#"{"domain":"books","ts":1700010000000}"#,
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_a.sync_worker.status().completed_passes > passes_before_mcp
+    }));
+
+    // 5. No concurrent passes under a trigger storm.
+    for _ in 0..10 {
+        core_a.notify_host_resume();
+        core_a.sync_worker.notify_local_edit();
+        core_a.sync_worker.notify_mcp_change();
+        core_a.sync_worker.trigger_manual_sync();
+        backend_a.fire_remote_change();
+    }
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    assert_eq!(core_a.sync_worker.peak_concurrent_passes(), 1);
+
+    // 6. No UI or DB lock waits around provider I/O + bounded shutdown when provider hangs!
+    block_list_a.store(true, Ordering::Release);
+    core_a.sync_worker.trigger_manual_sync();
+    entered_rx_a
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker must enter blocked provider I/O");
+
+    // WHILE worker is blocked inside provider I/O, DB reads & writes complete immediately!
+    let db_op_start = Instant::now();
+    assert_eq!(
+        books::query_books(&core_a.db, None, None, None, None, 50)
+            .unwrap()
+            .total,
+        1
+    );
+    books::do_update_reading_progress(
+        "book-life-1",
+        77,
+        Some("epubcfi(/6/2!/4/77)"),
+        &core_a.db,
+    )
+    .unwrap();
+    assert!(
+        db_op_start.elapsed() < Duration::from_millis(400),
+        "DB reads/writes must NEVER wait on provider I/O"
+    );
+
+    // Bounded shutdown returns TimedOut promptly while provider I/O is stuck,
+    // and unblocking afterward emits ZERO post-shutdown host events!
+    let shutdown_start = Instant::now();
+    let outcome = core_a.sync_worker.shutdown(Duration::from_millis(120));
+    let shutdown_elapsed = shutdown_start.elapsed();
+    assert_eq!(outcome, ShutdownOutcome::TimedOut);
+    assert!(
+        shutdown_elapsed < Duration::from_millis(600),
+        "shutdown must stay strictly bounded, took {shutdown_elapsed:?}"
+    );
+    assert_eq!(backend_a.active_observer_count(), 0);
+
+    let events_at_shutdown = host_a.events().len();
+    release_barrier_a.wait();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        host_a.events().len(),
+        events_at_shutdown,
+        "stale worker finishing after shutdown timeout must emit ZERO host events"
+    );
+
+    // 7. Immediate quit durability: local progress 77 written before debounce/shutdown
+    //    survives restart and converges to Mac B once reopened!
+    core_a.shutdown();
+    let (core_a2, _) = boot_test_core(&core_a_dir, false);
+    let persisted_prog: i64 = core_a2
+        .db
+        .reader()
+        .query_row("SELECT progress FROM books WHERE id = 'book-life-1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(persisted_prog, 77, "final local reading position must survive immediate quit");
+
+    let prov_a2 = build_provider(
+        Arc::clone(&backend_a),
+        root_a,
+        lib.clone(),
+        Arc::new(SimulatedAccountToken::new("acct-life", 55)),
+        dir.path().join("stage-a2"),
+    );
+    core_a2
+        .sync_worker
+        .attach(
+            token_a,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_a2,
+            SyncWorkerConfig {
+                local_edit_debounce: Duration::from_secs(30),
+                local_edit_max_delay: Duration::from_secs(60),
+                periodic_interval: Duration::from_millis(80),
+                shutdown_timeout: Duration::from_secs(2),
+                run_launch_pass: false,
+            },
+        )
+        .unwrap();
+
+    // Also prove periodic timer fires within ~80ms and manual flush bypasses 30s debounce!
+    let flush_start = Instant::now();
+    let _ = core_a2.sync_worker.flush_now(Duration::from_secs(3), false);
+    assert!(
+        flush_start.elapsed() < Duration::from_secs(2),
+        "manual flush must bypass 30s debounce"
+    );
+    shared.confirm_all_staged_uploads();
+    let _ = core_a2.sync_worker.flush_now(Duration::from_secs(3), false);
+    backend_b.fire_remote_change();
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_b
+            .db
+            .reader()
+            .query_row("SELECT progress FROM books WHERE id = 'book-life-1'", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            == 77
+    }));
+
+    // Verify periodic trigger actually runs on schedule.
+    let passes_before_periodic = core_a2.sync_worker.status().completed_passes;
+    assert!(wait_until(Duration::from_secs(2), || {
+        core_a2.sync_worker.status().completed_passes > passes_before_periodic
+            && core_a2.sync_worker.status().last_trigger.as_deref() == Some("periodic")
+    }));
+
+    // 8. Disconnect cleanly tears down observers, marks disconnected, and preserves local library.
+    let disc = core_a2.sync_worker.disconnect(Duration::from_secs(2)).unwrap();
+    assert_eq!(disc, ShutdownOutcome::Clean);
+    assert_eq!(core_a2.sync_worker.status().state, WorkerState::Disconnected);
+    assert_eq!(backend_a.active_observer_count(), 0);
+    assert_eq!(
+        books::query_books(&core_a2.db, None, None, None, None, 50)
+            .unwrap()
+            .total,
+        1
+    );
+
+    core_a2.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 10. 359-Synthetic-Books Benchmark (`provider_managed` / `Production` over
+//     `IcloudProvider<InjectedIcloudBackend>` + `SyncWorker`)
+// =============================================================================
+
+fn seed_359_synthetic_books_m4b(db: &Db) -> (String, String) {
+    let books_dir = db.data_dir.join("books");
+    fs::create_dir_all(&books_dir).unwrap();
+
+    struct SyntheticBook {
+        id: String,
+        title: String,
+        author: String,
+        rel_path: String,
+        format: BookFormat,
+        file_ref: crate::sync::merge::ContentRef,
+        cover_bytes: Vec<u8>,
+        cover_ref: crate::sync::merge::ContentRef,
+    }
+
+    let mut prepared = Vec::with_capacity(359);
+    for i in 0..359u32 {
+        let id = format!("book-{i:03}");
+        let is_pdf = i % 5 == 0;
+        let (format, ext, body) = if is_pdf {
+            (
+                BookFormat::Pdf,
+                "pdf",
+                format!(
+                    "%PDF-1.4\n% synthetic book {i:03} padding {}\n%%EOF\n",
+                    "x".repeat(512)
+                )
+                .into_bytes(),
+            )
+        } else {
+            (
+                BookFormat::Epub,
+                "epub",
+                format!("PK\x03\x04synthetic-epub-book-{i:03}-payload-{}", "y".repeat(512))
+                    .into_bytes(),
+            )
+        };
+        let rel_path = format!("books/{id}.{ext}");
+        fs::write(db.resolve_path(&rel_path), &body).unwrap();
+        let file_ref = content_ref_from_bytes(&body, book_media_type(format)).unwrap();
+
+        let cover_bytes = make_png_cover(
+            (i % 256) as u8,
+            ((i / 256) as u8).saturating_mul(100).wrapping_add(30),
+            ((i * 37) % 256) as u8,
+        );
+        let cover_ref = cover_ref_from_bytes(Some(&cover_bytes))
+            .unwrap()
+            .expect("cover ref");
+
+        prepared.push(SyntheticBook {
+            id,
+            title: format!("Synthetic Book {i:03}"),
+            author: format!("Author {:02}", i % 30),
+            rel_path,
+            format,
+            file_ref,
+            cover_bytes,
+            cover_ref,
+        });
+    }
+
+    let base_ts = 1_700_000_000_000i64;
+    let first_book_id = prepared[0].id.clone();
+    let target_hl_id = "hl-bench-000".to_string();
+
+    with_synced_tx(db, |tx, ctx| {
+        let col_id = "col-bench-all";
+        tx.execute(
+            "INSERT INTO collections (id, name, sort_order, created_at, updated_at)
+             VALUES (?1, 'Benchmark Shelf', 0, ?2, ?2)",
+            params![col_id, base_ts],
+        )?;
+        ctx.record_collection_created(tx, col_id, "Benchmark Shelf", 0, base_ts)?;
+
+        for (idx, b) in prepared.iter().enumerate() {
+            let ts = base_ts + idx as i64;
+            tx.execute(
+                "INSERT INTO books
+                   (id, title, author, description, cover_path, file_path, format, genre,
+                    pages, status, progress, current_cfi, created_at, updated_at, cover_data)
+                 VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, 'fiction', NULL, 'reading', 10, ?6, ?7, ?7, ?8)",
+                params![
+                    b.id,
+                    b.title,
+                    b.author,
+                    b.rel_path,
+                    b.format.as_str(),
+                    format!("epubcfi(/6/2!/{idx})"),
+                    ts,
+                    b.cover_bytes.as_slice(),
+                ],
+            )?;
+            let pos = ReadingPosition::new(
+                ReadingStatus::Reading,
+                10,
+                Some(format!("epubcfi(/6/2!/{idx})")),
+            )
+            .unwrap();
+            ctx.record_book_created(
+                tx,
+                BookCreateInput {
+                    id: &b.id,
+                    format: b.format,
+                    file_ref: b.file_ref.clone(),
+                    cover_ref: Some(b.cover_ref.clone()),
+                    created_at: ts,
+                    title: &b.title,
+                    author: &b.author,
+                    description: None,
+                    genre: Some("fiction"),
+                    initial_position: pos,
+                },
+            )?;
+
+            if idx < 20 {
+                let chat_id = format!("chat-bench-{idx:03}");
+                let msg_id = format!("msg-bench-{idx:03}");
+                tx.execute(
+                    "INSERT INTO chats (id, book_id, title, model, pinned, metadata, created_at, updated_at)
+                     VALUES (?1, ?2, 'Bench Chat', 'gpt', 0, NULL, ?3, ?3)",
+                    params![chat_id, b.id, ts],
+                )?;
+                ctx.record_chat_created(
+                    tx,
+                    &chat_id,
+                    &b.id,
+                    "Bench Chat",
+                    Some("gpt"),
+                    false,
+                    None,
+                    ts,
+                )?;
+                tx.execute(
+                    "INSERT INTO chat_messages (id, chat_id, role, content, context, metadata, created_at, updated_at)
+                     VALUES (?1, ?2, 'user', 'Summarize chapter 1', NULL, NULL, ?3, ?3)",
+                    params![msg_id, chat_id, ts],
+                )?;
+                ctx.record_chat_message_created(
+                    tx,
+                    &msg_id,
+                    &chat_id,
+                    "user",
+                    "Summarize chapter 1",
+                    None,
+                    None,
+                    ts,
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO highlights (id, book_id, cfi_range, color, note, text_content, created_at, updated_at)
+             VALUES (?1, ?2, 'epubcfi(/6/2!/4)', 'yellow', 'Initial benchmark note', 'Quoted text', ?3, ?3)",
+            params![target_hl_id, first_book_id, base_ts],
+        )?;
+        ctx.record_highlight_created(
+            tx,
+            &target_hl_id,
+            &first_book_id,
+            "epubcfi(/6/2!/4)",
+            "yellow",
+            Some("Initial benchmark note"),
+            Some("Quoted text"),
+            base_ts,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    (first_book_id, target_hl_id)
+}
+
+#[test]
+fn benchmark_359_synthetic_books_production_provider_managed_workload() {
+    let dir = TempDir::new().unwrap();
+    let shared = SharedSimulatedIcloudContainer::new(dir.path().join("icloud")).unwrap();
+    let lib = lib_id("lib-bench-359");
+    let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 1)));
+    let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 2)));
+
+    let (core_a, _) = boot_test_core(&dir.path().join("mac-a"), false);
+    let (core_b, _) = boot_test_core(&dir.path().join("mac-b"), false);
+
+    let (token_a, bound_a, root_a) = capture_and_bind(&core_a.db, &core_a.secrets, backend_a.as_ref(), lib.clone());
+    let (token_b, bound_b, root_b) = capture_and_bind(&core_b.db, &core_b.secrets, backend_b.as_ref(), lib.clone());
+
+    let (target_book_id, target_hl_id) = seed_359_synthetic_books_m4b(&core_a.db);
+
+    let mut prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a.clone(),
+        lib.clone(),
+        Arc::clone(&bound_a),
+        dir.path().join("stage-a"),
+    );
+    let mut prov_b = build_provider(
+        Arc::clone(&backend_b),
+        root_b.clone(),
+        lib.clone(),
+        Arc::clone(&bound_b),
+        dir.path().join("stage-b"),
+    );
+
+    // 0. Initial 359-book seed sync (A publishes -> confirm -> B receives all 359 books + 359 covers).
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared.confirm_all_staged_uploads();
+    let rep_a_init = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_init.verified_complete);
+    let init_a = prov_a.metrics();
+
+    let rep_b_init = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_init.verified_complete);
+    assert_eq!(rep_b_init.downloads.installed_books, 359);
+    assert_eq!(rep_b_init.downloads.installed_covers, 359);
+    let init_b = prov_b.metrics();
+
+    // 1. Burst of 10 rapid page turns coalesced through SyncWorker!
+    // Attach A's worker with 120ms debounce / 400ms max_delay.
+    let burst_prov_a = build_provider(
+        Arc::clone(&backend_a),
+        root_a.clone(),
+        lib.clone(),
+        Arc::clone(&bound_a),
+        dir.path().join("stage-a-burst"),
+    );
+    let burst_metrics_a = Arc::new(Mutex::new(Vec::<(ObjectKey, u64)>::new()));
+    struct MetricsSpyProvider {
+        inner: IcloudProvider<InjectedIcloudBackend>,
+        puts: Arc<Mutex<Vec<(ObjectKey, u64)>>>,
+    }
+    impl SyncObjectProvider for MetricsSpyProvider {
+        fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+            let res = self.inner.put_immutable(key, bytes)?;
+            if matches!(res, PutOutcome::Staged { .. }) {
+                self.puts.lock().unwrap().push((key.clone(), bytes.len() as u64));
+            }
+            Ok(res)
+        }
+        fn put_immutable_file(
+            &mut self,
+            key: &ObjectKey,
+            path: &Path,
+            expected: &ObjectMeta,
+        ) -> ProviderResult<PutOutcome> {
+            let res = self.inner.put_immutable_file(key, path, expected)?;
+            if matches!(res, PutOutcome::Staged { .. }) {
+                self.puts
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), expected.byte_length));
+            }
+            Ok(res)
+        }
+        fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+            self.inner.confirmation_status(key)
+        }
+        fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+            self.inner.head(key)
+        }
+        fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+            self.inner.get_to_file(key, dest)
+        }
+        fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
+            self.inner.list_prefix(prefix)
+        }
+        fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+            self.inner.delete(key)
+        }
+        fn verify_complete_writer_manifest_coverage(
+            &self,
+            writer_prefix: &str,
+            visible_confirmed_manifests: &std::collections::BTreeMap<ObjectKey, ObjectMeta>,
+            accounted_staged_manifests: &std::collections::BTreeMap<ObjectKey, ObjectMeta>,
+        ) -> ProviderResult<bool> {
+            self.inner.verify_complete_writer_manifest_coverage(
+                writer_prefix,
+                visible_confirmed_manifests,
+                accounted_staged_manifests,
+            )
+        }
+        fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
+            self.inner.has_unresolved_placeholders(library_prefix)
+        }
+        fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+            self.inner.discover_sibling_libraries()
+        }
+    }
+    impl SyncWorkerProvider for MetricsSpyProvider {
+        fn provider_name(&self) -> &'static str {
+            self.inner.provider_name()
+        }
+        fn verify_account_live(&self) -> Result<(), IcloudError> {
+            self.inner.verify_account_live()
+        }
+        fn cancellation_flag(&self) -> Arc<AtomicBool> {
+            self.inner.cancellation_flag()
+        }
+        fn cancel_transfers(&self) {
+            self.inner.cancel_transfers();
+        }
+        fn reset_cancellation(&self) {
+            self.inner.reset_cancellation();
+        }
+        fn start_system_observers(
+            &self,
+            on_account_change: Arc<dyn Fn() + Send + Sync>,
+            on_remote_change: Arc<dyn Fn() + Send + Sync>,
+        ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
+            self.inner
+                .start_system_observers(on_account_change, on_remote_change)
+        }
+        fn verify_or_pause_account_in_db(
+            &self,
+            db: &Db,
+            secrets: &Secrets,
+            token: &BindingToken,
+        ) -> Result<AccountVerification, IcloudError> {
+            self.inner.verify_or_pause_account_in_db(db, secrets, token)
+        }
+    }
+
+    core_a
+        .sync_worker
+        .attach(
+            token_a.clone(),
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            MetricsSpyProvider {
+                inner: burst_prov_a,
+                puts: Arc::clone(&burst_metrics_a),
+            },
+            SyncWorkerConfig {
+                local_edit_debounce: Duration::from_millis(120),
+                local_edit_max_delay: Duration::from_millis(400),
+                periodic_interval: Duration::from_secs(60),
+                shutdown_timeout: Duration::from_secs(2),
+                run_launch_pass: false,
+            },
+        )
+        .unwrap();
+
+    for turn in 1..=10i32 {
+        books::do_update_reading_progress(
+            &target_book_id,
+            10 + turn * 4,
+            Some(&format!("epubcfi(/6/2!/burst/{turn})")),
+            &core_a.db,
+        )
+        .unwrap();
+    }
+    assert!(wait_until(Duration::from_secs(3), || {
+        core_a.sync_worker.status().completed_passes >= 1
+    }));
+    shared.confirm_all_staged_uploads();
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    assert!(core_a.sync_worker.status().verified_complete);
+    let burst_puts = burst_metrics_a.lock().unwrap().clone();
+    let burst_put_bytes: u64 = burst_puts.iter().map(|(_, b)| *b).sum();
+    assert_eq!(burst_puts.len(), 2, "10-turn burst must coalesce into 2 PUTs (reading_state + manifest)");
+    assert!(
+        burst_puts.iter().all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })),
+        "zero unchanged binary uploads on burst"
+    );
+
+    // Detach worker cleanly so subsequent isolated/note/idle passes measure direct provider metrics cleanly.
+    let _ = core_a.sync_worker.shutdown(Duration::from_secs(2));
+
+    prov_b.reset_metrics();
+    let rep_b_burst = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::RemoteNotification,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_burst.verified_complete);
+    assert!(rep_b_burst.receive.used_delta_chunk_fast_path);
+    let burst_b = prov_b.metrics();
+    let (b_burst_prog, b_burst_cfi): (i64, Option<String>) = core_b
+        .db
+        .reader()
+        .query_row(
+            "SELECT progress, current_cfi FROM books WHERE id = ?1",
+            params![target_book_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(b_burst_prog, 50);
+    assert_eq!(b_burst_cfi.as_deref(), Some("epubcfi(/6/2!/burst/10)"));
+
+    // 2. Isolated single page turn on 1 of 359 books.
+    prov_a.reset_metrics();
+    prov_b.reset_metrics();
+    books::do_update_reading_progress(
+        &target_book_id,
+        62,
+        Some("epubcfi(/6/2!/isolated/62)"),
+        &core_a.db,
+    )
+    .unwrap();
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared.confirm_all_staged_uploads();
+    let rep_a_turn = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_turn.verified_complete);
+    let turn_a = prov_a.metrics();
+    assert_eq!(turn_a.put_requests, 2);
+    assert!(turn_a.put_keys.iter().all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+
+    let rep_b_turn = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::RemoteNotification,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_turn.verified_complete);
+    assert!(rep_b_turn.receive.used_delta_chunk_fast_path);
+    let turn_b = prov_b.metrics();
+    assert_eq!(turn_b.get_requests, 2);
+    assert!(turn_b.read_keys.iter().all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+
+    // 3. One highlight note edit on 1 of 359 books.
+    prov_a.reset_metrics();
+    prov_b.reset_metrics();
+    bookmarks::do_update_highlight_note(
+        &target_hl_id,
+        "Updated M4b benchmark highlight note",
+        &core_a.db,
+    )
+    .unwrap();
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared.confirm_all_staged_uploads();
+    let rep_a_note = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_note.verified_complete);
+    let note_a = prov_a.metrics();
+    assert_eq!(note_a.put_requests, 2);
+    assert!(note_a.put_keys.iter().all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+
+    let rep_b_note = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::RemoteNotification,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_note.verified_complete);
+    assert!(rep_b_note.receive.used_delta_chunk_fast_path);
+    let note_b = prov_b.metrics();
+    assert_eq!(note_b.get_requests, 2);
+    assert!(note_b.read_keys.iter().all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+
+    // 4. Repeated idle passes (3 consecutive passes on both A and B) -> ZERO PUTs & ZERO GETs!
+    prov_a.reset_metrics();
+    prov_b.reset_metrics();
+    for _ in 0..3 {
+        let ra = reconcile(
+            &core_a.db,
+            &token_a,
+            PublicationRuntimeMode::Production,
+            &mut prov_a,
+            ReconcileTrigger::Periodic,
+            &ReconcileOptions::default(),
+        )
+        .unwrap();
+        let rb = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut prov_b,
+            ReconcileTrigger::Periodic,
+            &ReconcileOptions::default(),
+        )
+        .unwrap();
+        assert!(ra.verified_complete);
+        assert!(rb.verified_complete);
+    }
+    let idle_a = prov_a.metrics();
+    let idle_b = prov_b.metrics();
+    assert_eq!(idle_a.put_requests, 0);
+    assert_eq!(idle_a.put_bytes, 0);
+    assert_eq!(idle_a.get_requests, 0);
+    assert_eq!(idle_a.get_bytes, 0);
+    assert_eq!(idle_b.put_requests, 0);
+    assert_eq!(idle_b.put_bytes, 0);
+    assert_eq!(idle_b.get_requests, 0);
+    assert_eq!(idle_b.get_bytes, 0);
+
+    let turn_breakdown: Vec<String> = turn_a
+        .put_keys
+        .iter()
+        .map(|(k, sz)| format!("{}={sz}B", k.as_str().rsplit('/').next().unwrap_or("obj")))
+        .collect();
+    let note_breakdown: Vec<String> = note_a
+        .put_keys
+        .iter()
+        .map(|(k, sz)| format!("{}={sz}B", k.as_str().rsplit('/').next().unwrap_or("obj")))
+        .collect();
+
+    eprintln!("\n=== #370 M4b 359-Book IcloudProvider (provider_managed / Production) Benchmark ===");
+    eprintln!(
+        "Initial 359 books: A PUTs={} ({} B), B GETs={} ({} B)",
+        init_a.put_requests, init_a.put_bytes, init_b.get_requests, init_b.get_bytes
+    );
+    eprintln!(
+        "10-turn burst (coalesced): A PUTs={} ({} B), B GETs={} ({} B), final_progress={b_burst_prog}",
+        burst_puts.len(),
+        burst_put_bytes,
+        burst_b.get_requests,
+        burst_b.get_bytes
+    );
+    eprintln!(
+        "Isolated page turn: A PUTs={} ({} B) [{}], B GETs={} ({} B)",
+        turn_a.put_requests,
+        turn_a.put_bytes,
+        turn_breakdown.join(", "),
+        turn_b.get_requests,
+        turn_b.get_bytes
+    );
+    eprintln!(
+        "One highlight note: A PUTs={} ({} B) [{}], B GETs={} ({} B)",
+        note_a.put_requests,
+        note_a.put_bytes,
+        note_breakdown.join(", "),
+        note_b.get_requests,
+        note_b.get_bytes
+    );
+    eprintln!(
+        "3x Repeated idle: A PUTs={} ({} B) GETs={} ({} B), B PUTs={} ({} B) GETs={} ({} B)",
+        idle_a.put_requests,
+        idle_a.put_bytes,
+        idle_a.get_requests,
+        idle_a.get_bytes,
+        idle_b.put_requests,
+        idle_b.put_bytes,
+        idle_b.get_requests,
+        idle_b.get_bytes
+    );
+
+    // Confirm placeholder-path helper sanity check.
+    let sample_p = PathBuf::from("/tmp/v2/0001.json");
+    assert_eq!(
+        icloud_placeholder_path(&sample_p),
+        Some(PathBuf::from("/tmp/v2/.0001.json.icloud"))
+    );
+    let _ = (SYNC_STATUS_CHANGED_EVENT, BTreeSet::<String>::new());
+
+    core_a.shutdown();
+    core_b.shutdown();
+}

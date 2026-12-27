@@ -1,7 +1,8 @@
 import path from "node:path";
 import fs from "node:fs";
-import { app, nativeImage, protocol } from "electron";
+import { app, nativeImage, powerMonitor, protocol } from "electron";
 import {
+  bindHostResumeLifecycle,
   bootQuillCore,
   findRepoRoot,
   getLogDir,
@@ -84,6 +85,7 @@ if (icloudProbeMode) {
   const pendingOpenFiles: string[] = extractBookPaths(process.argv.slice(1));
   let mainWindowReady = false;
   let core: QuillCoreInstance | null = null;
+  let unbindHostResume: (() => void) | null = null;
 
   const dispatchFileOpen = (paths: string[]): void => {
     if (paths.length === 0) return;
@@ -117,6 +119,8 @@ if (icloudProbeMode) {
     });
 
     app.on("will-quit", () => {
+      unbindHostResume?.();
+      unbindHostResume = null;
       core?.shutdown();
     });
 
@@ -155,6 +159,7 @@ if (icloudProbeMode) {
           emitTo: (windowLabel, event, payload) =>
             sendEventToWindow(windowLabel, event, payload),
         });
+        unbindHostResume = bindHostResumeLifecycle(powerMonitor, () => core);
 
         const liveCore = core;
         void refreshMacBundleIconIfVersionChanged({

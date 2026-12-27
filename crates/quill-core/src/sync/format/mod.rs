@@ -1,14 +1,16 @@
-//! Versioned offline library wire format (`v2/libraries/<library-id>/`, #370 M3b).
+//! Versioned library wire format (`v2/libraries/<library-id>/`, #370 M3b/M4b).
 //!
-//! This module defines the draft unencrypted test wire format for immutable
-//! writer generations, writer-owned metadata chunks, shared content-addressed
-//! blobs, and fail-closed validation. It stays completely isolated from the
-//! desktop app, MCP, database migrations, and network providers.
+//! Defines the immutable writer generations, writer-owned metadata chunks,
+//! shared content-addressed blobs, and fail-closed validation shared across
+//! offline simulator tests (`ProtectionMode::UnencryptedTestDraft`) and
+//! provider-managed cloud storage (`ProtectionMode::ProviderManaged`).
 //!
-//! Production encryption and key recovery are intentionally unsettled; only
-//! `ProtectionMode::UnencryptedTestDraft` (`"unencrypted_test_draft"`) is
-//! accepted, and every other protection mode or format version fails closed
-//! without fallback.
+//! `UnencryptedTestDraft` stays strictly test-only and is rejected outside the
+//! offline simulator. `ProviderManaged` stores objects directly in the user's
+//! cloud storage provider with no Quill-managed encryption key and no
+//! end-to-end encryption claim, requiring explicit pre-upload disclosure before
+//! production transfers are enabled. Unsupported protection modes, version
+//! mismatches, and cross-mode mixing fail closed without fallback.
 
 mod json_strict;
 mod wire;
@@ -29,10 +31,11 @@ pub use json_strict::validate_strict_json_object;
 pub use wire::{
     check_blob_payload_allowed, decode_annotations_chunk, decode_catalog_chunk,
     decode_chat_history_chunk, decode_manifest, decode_orphan_chat_messages_chunk,
-    decode_reading_state_chunk, encode_writer_generation, reconstruct_writer_generation,
-    validate_merged_state_wire_invariants, verify_blob_bytes, AnnotationsChunk, BlobRef,
-    CatalogChunk, ChatHistoryChunk, ChunkRef, EncodedChunk, EncodedGeneration, LibraryManifest,
-    ManifestChunks, OrphanChatMessagesChunk, ReadingStateChunk, ReconstructedGeneration,
+    decode_reading_state_chunk, encode_writer_generation, encode_writer_generation_with_mode,
+    reconstruct_writer_generation, validate_merged_state_wire_invariants, verify_blob_bytes,
+    AnnotationsChunk, BlobRef, CatalogChunk, ChatHistoryChunk, ChunkRef, EncodedChunk,
+    EncodedGeneration, LibraryManifest, ManifestChunks, OrphanChatMessagesChunk, ReadingStateChunk,
+    ReconstructedGeneration,
 };
 
 pub(crate) fn verify_format_version(version: i64) -> FormatResult<u32> {
@@ -48,6 +51,19 @@ pub const FORMAT_VERSION: u32 = 2;
 /// Explicit wire protection mode for synthetic unencrypted offline test objects.
 /// Makes no encryption or cloud provider claim; unsupported modes fail closed.
 pub const PROTECTION_MODE_UNENCRYPTED_TEST_DRAFT: &str = "unencrypted_test_draft";
+
+/// Interoperable production wire protection mode for provider-managed storage
+/// (iCloud Drive first, later Google Drive). Uses no Quill-managed encryption
+/// key and makes no end-to-end encryption claim.
+pub const PROTECTION_MODE_PROVIDER_MANAGED: &str = "provider_managed";
+
+/// Stable identifier for the mandatory pre-upload disclosure required before
+/// enabling `provider_managed` transfers in desktop UI (M5b) and iOS (I2).
+pub const PROVIDER_MANAGED_DISCLOSURE_ID: &str = "quill.sync.provider_managed.no_quill_e2ee.v1";
+
+/// Required pre-upload disclosure text making clear that Quill itself does not
+/// encrypt synced books, covers, notes, or chats.
+pub const PROVIDER_MANAGED_DISCLOSURE_TEXT: &str = "Quill does not encrypt your books, covers, notes, or chats before uploading them. Synced library objects are stored directly in your cloud storage provider under provider-managed storage, with no Quill-managed encryption key or end-to-end encryption claim.";
 
 /// Maximum unsigned wire integer representable exactly across Rust (`u64`/`i64`),
 /// Swift (`UInt64`/`Int64`/`NSNumber`), and SQLite (`INTEGER`).
@@ -76,6 +92,12 @@ pub enum FormatError {
     UnsupportedFormatVersion { version: i64 },
     #[error("unsupported protection mode: {mode:?}")]
     UnsupportedProtectionMode { mode: String },
+    #[error("protection mode mismatch at {object_key}: expected {expected}, got {actual}")]
+    ProtectionModeMismatch {
+        object_key: String,
+        expected: ProtectionMode,
+        actual: ProtectionMode,
+    },
     #[error("metadata object is not valid UTF-8")]
     InvalidUtf8,
     #[error("metadata object size {actual} exceeds limit {max}")]
@@ -217,18 +239,23 @@ pub type FormatResult<T> = Result<T, FormatError>;
 pub enum ProtectionMode {
     /// Synthetic unencrypted offline interoperability draft only.
     UnencryptedTestDraft,
+    /// Interoperable provider-managed cloud storage mode with no Quill
+    /// encryption key and no end-to-end encryption claim.
+    ProviderManaged,
 }
 
 impl ProtectionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::UnencryptedTestDraft => PROTECTION_MODE_UNENCRYPTED_TEST_DRAFT,
+            Self::ProviderManaged => PROTECTION_MODE_PROVIDER_MANAGED,
         }
     }
 
     pub fn parse(raw: &str) -> FormatResult<Self> {
         match raw {
             PROTECTION_MODE_UNENCRYPTED_TEST_DRAFT => Ok(Self::UnencryptedTestDraft),
+            PROTECTION_MODE_PROVIDER_MANAGED => Ok(Self::ProviderManaged),
             other => Err(FormatError::UnsupportedProtectionMode {
                 mode: other.to_string(),
             }),

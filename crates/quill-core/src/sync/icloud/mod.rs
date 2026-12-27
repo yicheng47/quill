@@ -1,0 +1,2472 @@
+//! macOS iCloud Drive adapter behind `SyncObjectProvider` (#370 M4b).
+//!
+//! Architecture & safety invariants:
+//! - Reuses `sync/icloud_probe.rs` guards and constants (`ICLOUD_CONTAINER_ID`,
+//!   `EXPECTED_MAC_BUNDLE_ID`, `DEFAULT_PROBE_TIMEOUT`, off-main-thread check).
+//! - Production container resolution requires explicit user consent, explicit
+//!   pre-upload disclosure acknowledgement (`PROVIDER_MANAGED_DISCLOSURE_ID`),
+//!   non-dev (`!is_dev`), macOS (`cfg!(target_os = "macos")`), and the signed
+//!   `com.wycstudios.quill` bundle. Never guesses paths from `HOME`, never
+//!   touches development data, and never runs unrequested Apple queries on
+//!   startup.
+//! - Scopes all reads and writes strictly beneath `v2/libraries/<library-id>/`,
+//!   completely separate from legacy `Documents/` folders, rejecting symlinks,
+//!   path aliasing, conflict copies, and cross-library access.
+//! - Uses short coordinated reads/writes off the UI thread with 64 KiB
+//!   streamed file handling, immutable create with content verification, and
+//!   local non-ubiquitous temp staging so temporary files never enter iCloud.
+//! - Observes iCloud upload and download state asynchronously OUTSIDE file
+//!   coordination. Never infers upload confirmation from local file presence.
+//! - Treats unavailable, delayed, evicted, and `.icloud` placeholder objects
+//!   as unresolved, requesting downloads with bounded concurrency, exponential
+//!   backoff, low-space protection, and explicit cancellation so a delayed
+//!   cover never blocks other reading.
+//! - Binds opaque account identity via native object equality (`isEqual:` on
+//!   macOS), stores archived tokens exclusively in local `secrets.db`, pauses
+//!   on sign-out or mismatch, requires explicit confirmation to change account,
+//!   and discovers sibling libraries on every reconciliation pass without ever
+//!   auto-joining or claiming sync completion across siblings.
+
+#[cfg(target_os = "macos")]
+pub mod native_macos;
+pub mod simulated_backend;
+#[cfg(test)]
+mod tests;
+
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::db::Db;
+use crate::secrets::Secrets;
+use crate::sync::format::{
+    check_blob_payload_allowed, LibraryId, ObjectKey, ProtectionMode, Sha256Digest,
+    MAX_METADATA_OBJECT_BYTES, PROVIDER_MANAGED_DISCLOSURE_ID,
+};
+use crate::sync::icloud_probe::{
+    is_off_main_thread, DEFAULT_PROBE_TIMEOUT, EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
+};
+use crate::sync::publish::{
+    bind_destination, handle_account_change, load_destination, resume_destination_if_account_matches,
+    verify_blob_file_streaming, BindingToken, ConfirmationStatus, DestinationKey,
+    DestinationStatus, DurablePublishError, ObjectMeta, ObjectSummary, ProviderError,
+    ProviderMetrics, ProviderResult, PublicationRuntimeMode, PutOutcome, SyncObjectProvider,
+};
+
+pub const ICLOUD_PROVIDER_NAME: &str = "icloud";
+pub const V2_LIBRARIES_REL_DIR: &str = "v2/libraries";
+pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 4;
+pub const DEFAULT_MIN_FREE_SPACE_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_DOWNLOAD_INITIAL_BACKOFF_MS: i64 = 2_000;
+pub const DEFAULT_DOWNLOAD_MAX_BACKOFF_MS: i64 = 300_000;
+
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+const SECRET_ACCOUNT_TOKEN_PREFIX: &str = "sync:icloud:account_token:";
+const REDACTED_UNMATCHED_ACCOUNT_SENTINEL: &str = "icloud-unmatched-account";
+
+// -----------------------------------------------------------------------------
+// Consent, Activation Gate & Redacted Errors
+// -----------------------------------------------------------------------------
+
+/// Explicit user consent capability required before resolving or transferring
+/// through iCloud Drive. Cannot be synthesized from `Default`, environment
+/// variables, URLs, or renderer IPC in M4b.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcloudConsent {
+    read_only_only: bool,
+    acknowledged_disclosure_id: Option<String>,
+}
+
+impl IcloudConsent {
+    /// Explicit consent for read-only container inspection / preview only.
+    /// Cannot authorize cloud writes or enabling sync.
+    pub fn read_only_discovery() -> Self {
+        Self {
+            read_only_only: true,
+            acknowledged_disclosure_id: None,
+        }
+    }
+
+    /// Explicit consent authorizing `provider_managed` sync after presenting
+    /// the mandatory pre-upload disclosure (`PROVIDER_MANAGED_DISCLOSURE_ID`)
+    /// stating that Quill itself does not encrypt books, covers, notes, or chats.
+    pub fn for_provider_managed_sync(acknowledged_disclosure_id: &str) -> Result<Self, IcloudError> {
+        if acknowledged_disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID {
+            return Err(IcloudError::DisclosureNotAcknowledged);
+        }
+        Ok(Self {
+            read_only_only: false,
+            acknowledged_disclosure_id: Some(acknowledged_disclosure_id.to_string()),
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_only
+    }
+
+    pub fn has_provider_managed_disclosure(&self) -> bool {
+        !self.read_only_only
+            && self.acknowledged_disclosure_id.as_deref() == Some(PROVIDER_MANAGED_DISCLOSURE_ID)
+    }
+}
+
+/// Explicit user confirmation token required to switch an active or paused
+/// iCloud binding to a DIFFERENT Apple account. Never auto-created on account
+/// change events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSwitchConfirmation {
+    pub previous_account_id: String,
+    pub acknowledged_disclosure_id: String,
+}
+
+impl AccountSwitchConfirmation {
+    pub fn new(
+        previous_account_id: impl Into<String>,
+        acknowledged_disclosure_id: &str,
+    ) -> Result<Self, IcloudError> {
+        if acknowledged_disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID {
+            return Err(IcloudError::DisclosureNotAcknowledged);
+        }
+        Ok(Self {
+            previous_account_id: previous_account_id.into(),
+            acknowledged_disclosure_id: acknowledged_disclosure_id.to_string(),
+        })
+    }
+}
+
+/// Sanitized, bounded error categories for the macOS iCloud adapter.
+/// Never carries raw filesystem paths, container roots, Apple IDs, or private
+/// identity tokens.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum IcloudError {
+    #[error("icloud production container access refused in development build")]
+    RefusedInDev,
+    #[error("icloud production container access refused outside {EXPECTED_MAC_BUNDLE_ID} bundle")]
+    RefusedUnbundled,
+    #[error("icloud sync is unsupported on this platform")]
+    UnsupportedPlatform,
+    #[error("explicit user consent is required before accessing icloud")]
+    ConsentRequired,
+    #[error("pre-upload provider-managed storage disclosure must be acknowledged before enabling sync")]
+    DisclosureNotAcknowledged,
+    #[error("icloud native operations must run off the UI/main thread")]
+    MainThreadForbidden,
+    #[error("icloud ubiquity container is currently unavailable")]
+    ContainerUnavailable,
+    #[error("icloud ubiquity container lookup timed out")]
+    ContainerTimedOut,
+    #[error("icloud account is signed out")]
+    AccountSignedOut,
+    #[error("icloud account identity does not match bound account")]
+    AccountMismatch,
+    #[error("explicit confirmation is required to switch to a different icloud account")]
+    AccountSwitchConfirmationRequired,
+    #[error("icloud storage quota exceeded")]
+    QuotaExceeded,
+    #[error("icloud storage is offline or unreachable")]
+    Offline,
+    #[error("insufficient local disk space for icloud transfer")]
+    LowDiskSpace,
+    #[error("symlink rejected in icloud container namespace")]
+    SymlinkRejected,
+    #[error("path aliasing or out-of-scope container path rejected")]
+    PathAliasingRejected,
+    #[error("icloud item has unresolved conflicts")]
+    UnresolvedConflict,
+    #[error("icloud item is an unresolved placeholder awaiting download")]
+    PlaceholderPending,
+    #[error("icloud file coordination failed: {code}")]
+    CoordinatorFailed { code: String },
+    #[error("icloud permission denied")]
+    PermissionDenied,
+    #[error("icloud transfer cancelled")]
+    Cancelled,
+    #[error("icloud account token persistence error: {code}")]
+    TokenArchiveError { code: String },
+    #[error("icloud container I/O failed: {code}")]
+    Io { code: String },
+    #[error("invalid icloud object key or prefix: {code}")]
+    InvalidKey { code: String },
+    #[error("durable sync state error: {code}")]
+    DurableState { code: String },
+}
+
+impl IcloudError {
+    pub const fn category_code(&self) -> &'static str {
+        match self {
+            Self::RefusedInDev => "refused_in_dev",
+            Self::RefusedUnbundled => "refused_unbundled",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::ConsentRequired => "consent_required",
+            Self::DisclosureNotAcknowledged => "disclosure_not_acknowledged",
+            Self::MainThreadForbidden => "main_thread_forbidden",
+            Self::ContainerUnavailable => "container_unavailable",
+            Self::ContainerTimedOut => "container_timed_out",
+            Self::AccountSignedOut => "account_signed_out",
+            Self::AccountMismatch => "account_mismatch",
+            Self::AccountSwitchConfirmationRequired => "account_switch_confirmation_required",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Offline => "offline",
+            Self::LowDiskSpace => "low_disk_space",
+            Self::SymlinkRejected => "symlink_rejected",
+            Self::PathAliasingRejected => "path_aliasing_rejected",
+            Self::UnresolvedConflict => "unresolved_conflict",
+            Self::PlaceholderPending => "placeholder_pending",
+            Self::CoordinatorFailed { .. } => "coordinator_failed",
+            Self::PermissionDenied => "permission_denied",
+            Self::Cancelled => "cancelled",
+            Self::TokenArchiveError { .. } => "token_archive_error",
+            Self::Io { .. } => "io_error",
+            Self::InvalidKey { .. } => "invalid_key",
+            Self::DurableState { .. } => "durable_state",
+        }
+    }
+}
+
+/// Sanitize any free-form OS error detail so container paths, `/Users/...`,
+/// `Mobile Documents`, email addresses, or long raw tokens can never leak into
+/// logs, SQLite `last_error`, or IPC payloads.
+pub fn sanitize_detail(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('@')
+        || lower.contains("mobile documents")
+        || lower.contains("users")
+        || lower.contains("application support")
+        || raw.len() > 96
+    {
+        return "redacted_system_error".to_string();
+    }
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | ' ' | '(' | ')'))
+        .collect()
+}
+
+pub fn sanitize_io_error(err: &std::io::Error) -> IcloudError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::PermissionDenied => IcloudError::PermissionDenied,
+        ErrorKind::Interrupted => IcloudError::Cancelled,
+        _ => {
+            #[cfg(unix)]
+            if let Some(code) = err.raw_os_error() {
+                if code == libc::ENOSPC {
+                    return IcloudError::LowDiskSpace;
+                }
+                if code == libc::EDQUOT {
+                    return IcloudError::QuotaExceeded;
+                }
+                return IcloudError::Io {
+                    code: format!("os_errno_{code}"),
+                };
+            }
+            IcloudError::Io {
+                code: format!("{:?}", err.kind()),
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Opaque Account Identity & Backend Trait
+// -----------------------------------------------------------------------------
+
+/// Opaque handle representing an iCloud account identity token.
+///
+/// Equality MUST use native object equality (`[lhs isEqual:rhs]` on macOS),
+/// NEVER comparing archived bytes across launches.
+pub trait OpaqueAccountToken: Send + Sync + fmt::Debug {
+    /// Native object equality (`isEqual:` on macOS).
+    fn token_equals(&self, other: &dyn OpaqueAccountToken) -> bool;
+
+    /// Serialize token for local-only storage inside `secrets.db`.
+    /// Never written to logs, IPC, `quill.db`, or synced objects.
+    fn archive_bytes(&self) -> Result<Vec<u8>, IcloudError>;
+
+    /// Downcast hook for native object comparison.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Download availability reported asynchronously by iCloud Drive metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadAvailability {
+    /// Materialized locally and matches current remote version.
+    Current,
+    /// Materialized locally (downloaded).
+    Downloaded,
+    /// Placeholder (`.name.icloud`), dataless (`SF_DATALESS`), or evicted.
+    NotDownloaded,
+}
+
+/// Bounded transfer error classification mapped from macOS `NSError` or test
+/// fault injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IcloudTransferErrorKind {
+    QuotaExceeded,
+    Offline,
+    LowDiskSpace,
+    PermissionDenied,
+    CoordinatorFailed,
+    Cancelled,
+    Transient,
+}
+
+impl IcloudTransferErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Offline => "offline",
+            Self::LowDiskSpace => "low_disk_space",
+            Self::PermissionDenied => "permission_denied",
+            Self::CoordinatorFailed => "coordinator_failed",
+            Self::Cancelled => "cancelled",
+            Self::Transient => "transient",
+        }
+    }
+}
+
+/// Asynchronous ubiquitous item metadata observed OUTSIDE file coordination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UbiquitousItemState {
+    pub exists: bool,
+    pub is_regular_file: bool,
+    pub is_directory: bool,
+    pub is_symlink: bool,
+    /// Apple `NSURLUbiquitousItemIsUploadedKey`.
+    pub is_uploaded: bool,
+    /// Apple `NSURLUbiquitousItemIsUploadingKey`.
+    pub is_uploading: bool,
+    /// Apple `NSURLUbiquitousItemUploadingErrorKey` (sanitized).
+    pub uploading_error: Option<(IcloudTransferErrorKind, String)>,
+    /// Apple `NSURLUbiquitousItemDownloadingStatusKey` (+ dataless/placeholder check).
+    pub download_status: DownloadAvailability,
+    /// Apple `NSURLUbiquitousItemIsDownloadingKey`.
+    pub is_downloading: bool,
+    /// Apple `NSURLUbiquitousItemDownloadingErrorKey` (sanitized).
+    pub downloading_error: Option<(IcloudTransferErrorKind, String)>,
+    /// Apple `NSURLUbiquitousItemHasUnresolvedConflictsKey`.
+    pub has_unresolved_conflicts: bool,
+    /// Reported byte length when materialized.
+    pub file_size: Option<u64>,
+}
+
+impl UbiquitousItemState {
+    pub fn missing() -> Self {
+        Self {
+            exists: false,
+            is_regular_file: false,
+            is_directory: false,
+            is_symlink: false,
+            is_uploaded: false,
+            is_uploading: false,
+            uploading_error: None,
+            download_status: DownloadAvailability::NotDownloaded,
+            is_downloading: false,
+            downloading_error: None,
+            has_unresolved_conflicts: false,
+            file_size: None,
+        }
+    }
+}
+
+/// One entry returned by `IcloudSystemBackend::list_tree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedContainerEntry {
+    /// Forward-slash relative path from container root (e.g. `v2/libraries/...`).
+    pub relative_path: String,
+    pub is_directory: bool,
+    pub is_symlink: bool,
+    /// True if the file on disk is a `.name.icloud` placeholder or dataless.
+    pub is_placeholder: bool,
+}
+
+/// Container directory listing with explicit completeness proof flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingResult {
+    pub entries: Vec<ListedContainerEntry>,
+    /// True ONLY when the backend can affirmatively prove the listing covers
+    /// all live entries with no truncation, pending metadata gathering, or
+    /// unreadable directories.
+    pub listing_complete: bool,
+}
+
+/// Handle keeping macOS run-loop observers (account change + remote updates)
+/// alive until explicitly stopped or dropped.
+pub trait IcloudObserverHandle: Send + Sync {
+    fn stop(&self);
+}
+
+/// System boundary implemented by `MacOsIcloudBackend` (real Foundation APIs)
+/// on macOS and `InjectedIcloudBackend` in local tests.
+pub trait IcloudSystemBackend: Send + Sync + 'static {
+    /// Resolve the existing ubiquity container root off the UI thread.
+    /// Never guesses paths from `HOME` and enforces dev/platform/bundle/consent
+    /// guards before touching Apple APIs.
+    fn resolve_container_root(
+        &self,
+        is_dev: bool,
+        consent: &IcloudConsent,
+        timeout: Duration,
+    ) -> Result<PathBuf, IcloudError>;
+
+    /// Query the current opaque iCloud account identity token (`None` if signed out).
+    fn current_account_token(&self) -> Result<Option<Arc<dyn OpaqueAccountToken>>, IcloudError>;
+
+    /// Reconstruct a persisted opaque token from bytes stored in `secrets.db`.
+    fn unarchive_account_token(
+        &self,
+        archived_bytes: &[u8],
+    ) -> Result<Arc<dyn OpaqueAccountToken>, IcloudError>;
+
+    /// Inspect ubiquitous item upload/download/conflict state OUTSIDE file coordination.
+    fn item_state(&self, path: &Path) -> Result<UbiquitousItemState, IcloudError>;
+
+    /// Trigger asynchronous iCloud download of an evicted/placeholder item
+    /// (`NSFileManager::startDownloadingUbiquitousItemAtURL`) OUTSIDE file coordination.
+    fn start_downloading(&self, path: &Path) -> Result<(), IcloudError>;
+
+    /// Run a short coordinated read off the UI thread via `NSFileCoordinator`.
+    fn coordinate_read(
+        &self,
+        path: &Path,
+        without_changes: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError>;
+
+    /// Run a short coordinated write off the UI thread via `NSFileCoordinator`.
+    fn coordinate_write(
+        &self,
+        path: &Path,
+        for_deleting: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError>;
+
+    /// Enumerate entries under `dir_path` (inside `container_root`) without
+    /// following symlinks.
+    fn list_tree(
+        &self,
+        container_root: &Path,
+        dir_path: &Path,
+    ) -> Result<ListingResult, IcloudError>;
+
+    /// Query available disk bytes on the filesystem containing `path`.
+    fn available_disk_bytes(&self, path: &Path) -> Result<Option<u64>, IcloudError>;
+
+    /// Start active run-loop observation for account sign-out/switch and remote
+    /// container updates. Dropping or stopping the handle tears down observers
+    /// cleanly with bounded join.
+    fn start_observers(
+        &self,
+        container_root: &Path,
+        on_account_change: Arc<dyn Fn() + Send + Sync>,
+        on_remote_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError>;
+}
+
+// -----------------------------------------------------------------------------
+// Local Opaque Account Binding Helpers (`secrets.db` + `sync_destinations`)
+// -----------------------------------------------------------------------------
+
+fn account_token_secret_key(opaque_account_id: &str) -> String {
+    format!("{SECRET_ACCOUNT_TOKEN_PREFIX}{opaque_account_id}")
+}
+
+/// Store the archived opaque Apple token in local `secrets.db` (never synced,
+/// never written to `quill.db`, logs, or IPC).
+pub fn save_bound_account_token(
+    secrets: &Secrets,
+    opaque_account_id: &str,
+    token: &dyn OpaqueAccountToken,
+) -> Result<(), IcloudError> {
+    let archived = token.archive_bytes()?;
+    let encoded = BASE64_STANDARD.encode(&archived);
+    secrets
+        .set(&account_token_secret_key(opaque_account_id), &encoded)
+        .map_err(|_| IcloudError::TokenArchiveError {
+            code: "secrets_write_failed".to_string(),
+        })
+}
+
+/// Load and unarchive the bound opaque Apple token from local `secrets.db`.
+pub fn load_bound_account_token<B: IcloudSystemBackend>(
+    secrets: &Secrets,
+    backend: &B,
+    opaque_account_id: &str,
+) -> Result<Arc<dyn OpaqueAccountToken>, IcloudError> {
+    let encoded = secrets
+        .get(&account_token_secret_key(opaque_account_id))
+        .ok_or_else(|| IcloudError::TokenArchiveError {
+            code: "bound_token_missing".to_string(),
+        })?;
+    let archived = BASE64_STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| IcloudError::TokenArchiveError {
+            code: "bound_token_decode_failed".to_string(),
+        })?;
+    backend.unarchive_account_token(&archived)
+}
+
+/// Result of checking the live system account token against the bound token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountVerification {
+    Matched,
+    SignedOut,
+    MismatchedAccount,
+}
+
+/// Bind a local SQLite library to the current iCloud account using a random
+/// opaque local binding ID (never the raw token or personal identifier),
+/// storing the archived native token exclusively in `secrets.db`.
+pub fn bind_icloud_destination<B: IcloudSystemBackend>(
+    db: &Db,
+    secrets: &Secrets,
+    backend: &B,
+    is_dev: bool,
+    consent: &IcloudConsent,
+    library_id: LibraryId,
+) -> Result<(BindingToken, Arc<dyn OpaqueAccountToken>, PathBuf), IcloudError> {
+    if !consent.has_provider_managed_disclosure() {
+        return Err(IcloudError::DisclosureNotAcknowledged);
+    }
+    let container_root = backend.resolve_container_root(is_dev, consent, DEFAULT_PROBE_TIMEOUT)?;
+    let Some(live_token) = backend.current_account_token()? else {
+        return Err(IcloudError::AccountSignedOut);
+    };
+
+    let opaque_account_id = format!("icloud-acct-{}", Uuid::new_v4());
+    save_bound_account_token(secrets, &opaque_account_id, live_token.as_ref())?;
+
+    let dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, opaque_account_id, library_id).map_err(
+        |_| IcloudError::DurableState {
+            code: "invalid_destination_key".to_string(),
+        },
+    )?;
+    let binding_token = bind_destination(
+        db,
+        dest,
+        ProtectionMode::ProviderManaged,
+        PublicationRuntimeMode::Production,
+    )
+    .map_err(map_durable_err)?;
+
+    Ok((binding_token, live_token, container_root))
+}
+
+/// Rebind or resume an existing persisted iCloud destination ONLY when the
+/// live native account token equals (`isEqual:`) the token archived in
+/// `secrets.db`. On sign-out or mismatch, pauses the destination immediately
+/// and never redirects work to another account.
+pub fn verify_or_pause_bound_account<B: IcloudSystemBackend>(
+    db: &Db,
+    secrets: &Secrets,
+    backend: &B,
+    destination: &DestinationKey,
+) -> Result<AccountVerification, IcloudError> {
+    if destination.provider != ICLOUD_PROVIDER_NAME {
+        return Err(IcloudError::InvalidKey {
+            code: "non_icloud_destination".to_string(),
+        });
+    }
+    let bound_token = load_bound_account_token(secrets, backend, &destination.account_id)?;
+    let live_token = backend.current_account_token()?;
+    match live_token {
+        Some(live) if live.token_equals(bound_token.as_ref()) => Ok(AccountVerification::Matched),
+        Some(_) => {
+            let _ = handle_account_change(
+                db,
+                ICLOUD_PROVIDER_NAME,
+                Some(REDACTED_UNMATCHED_ACCOUNT_SENTINEL),
+            )
+            .map_err(map_durable_err)?;
+            Ok(AccountVerification::MismatchedAccount)
+        }
+        None => {
+            let _ = handle_account_change(db, ICLOUD_PROVIDER_NAME, None)
+                .map_err(map_durable_err)?;
+            Ok(AccountVerification::SignedOut)
+        }
+    }
+}
+
+/// Resume a destination previously paused for `PausedAccountMismatch` ONLY
+/// after verifying with native object equality (`isEqual:`) that the original
+/// Apple account is signed in again.
+pub fn resume_icloud_if_same_account<B: IcloudSystemBackend>(
+    db: &Db,
+    secrets: &Secrets,
+    backend: &B,
+    destination: &DestinationKey,
+) -> Result<BindingToken, IcloudError> {
+    let bound_token = load_bound_account_token(secrets, backend, &destination.account_id)?;
+    let Some(live_token) = backend.current_account_token()? else {
+        return Err(IcloudError::AccountSignedOut);
+    };
+    if !live_token.token_equals(bound_token.as_ref()) {
+        return Err(IcloudError::AccountMismatch);
+    }
+    resume_destination_if_account_matches(
+        db,
+        destination,
+        &destination.account_id,
+        PublicationRuntimeMode::Production,
+    )
+    .map_err(map_durable_err)
+}
+
+/// Explicitly switch to a DIFFERENT Apple account after user confirmation.
+/// Requires `AccountSwitchConfirmation` matching the paused previous account,
+/// verifies the previous destination is paused/disconnected with no blocking
+/// unresolved stage (enforced by M3b `bind_destination`), and binds a fresh
+/// opaque account ID without ever redirecting the old account's queue.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_icloud_account_switch<B: IcloudSystemBackend>(
+    db: &Db,
+    secrets: &Secrets,
+    backend: &B,
+    is_dev: bool,
+    consent: &IcloudConsent,
+    confirmation: &AccountSwitchConfirmation,
+    previous_destination: &DestinationKey,
+    new_library_id: LibraryId,
+) -> Result<(BindingToken, Arc<dyn OpaqueAccountToken>, PathBuf), IcloudError> {
+    if !consent.has_provider_managed_disclosure()
+        || confirmation.acknowledged_disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID
+    {
+        return Err(IcloudError::DisclosureNotAcknowledged);
+    }
+    if confirmation.previous_account_id != previous_destination.account_id {
+        return Err(IcloudError::AccountSwitchConfirmationRequired);
+    }
+
+    let prev_row = load_destination(db, previous_destination)
+        .map_err(map_durable_err)?
+        .ok_or(IcloudError::AccountSwitchConfirmationRequired)?;
+    if prev_row.is_active
+        || !matches!(
+            prev_row.status,
+            DestinationStatus::PausedAccountMismatch | DestinationStatus::Disconnected
+        )
+    {
+        return Err(IcloudError::AccountSwitchConfirmationRequired);
+    }
+
+    let container_root = backend.resolve_container_root(is_dev, consent, DEFAULT_PROBE_TIMEOUT)?;
+    let Some(live_token) = backend.current_account_token()? else {
+        return Err(IcloudError::AccountSignedOut);
+    };
+
+    if let Ok(prev_token) =
+        load_bound_account_token(secrets, backend, &previous_destination.account_id)
+    {
+        if live_token.token_equals(prev_token.as_ref()) {
+            // Same account signed back in — caller should resume instead of
+            // switching to a new account binding.
+            return Err(IcloudError::AccountSwitchConfirmationRequired);
+        }
+    }
+
+    let new_opaque_account_id = format!("icloud-acct-{}", Uuid::new_v4());
+    save_bound_account_token(secrets, &new_opaque_account_id, live_token.as_ref())?;
+
+    let new_dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, new_opaque_account_id, new_library_id)
+        .map_err(|_| IcloudError::DurableState {
+            code: "invalid_destination_key".to_string(),
+        })?;
+    let binding_token = bind_destination(
+        db,
+        new_dest,
+        ProtectionMode::ProviderManaged,
+        PublicationRuntimeMode::Production,
+    )
+    .map_err(map_durable_err)?;
+
+    Ok((binding_token, live_token, container_root))
+}
+
+fn map_durable_err(err: DurablePublishError) -> IcloudError {
+    match err {
+        DurablePublishError::AccountMismatch { .. } => IcloudError::AccountMismatch,
+        DurablePublishError::OtherDestinationHasUnresolvedStage { .. } => {
+            IcloudError::DurableState {
+                code: "other_destination_has_unresolved_stage".to_string(),
+            }
+        }
+        DurablePublishError::AnotherDestinationActive { .. } => IcloudError::DurableState {
+            code: "another_destination_active".to_string(),
+        },
+        DurablePublishError::DestinationPaused { status, .. } => IcloudError::DurableState {
+            code: format!("destination_paused_{}", status.as_str()),
+        },
+        DurablePublishError::ProtectionModeMismatch { .. } => IcloudError::DurableState {
+            code: "protection_mode_mismatch".to_string(),
+        },
+        DurablePublishError::StaleBinding { .. } | DurablePublishError::StaleCallback { .. } => {
+            IcloudError::DurableState {
+                code: "stale_binding".to_string(),
+            }
+        }
+        other => IcloudError::DurableState {
+            code: sanitize_detail(&other.to_string()),
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Bounded Download Request Scheduler (Concurrency + Backoff + Cancellation)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRetryState {
+    pub attempt_count: u64,
+    pub next_retry_at_ms: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadSchedulerSnapshot {
+    pub max_concurrent: usize,
+    pub in_flight_count: usize,
+    pub in_flight_keys: Vec<ObjectKey>,
+    pub backed_off_keys: usize,
+    pub total_requests_issued: u64,
+    pub peak_concurrent: usize,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadScheduleDecision {
+    Requested,
+    AlreadyInFlight,
+    DeferredConcurrencyLimit,
+    DeferredBackoff,
+    DeferredLowDiskSpace,
+    Cancelled,
+    Failed(IcloudTransferErrorKind),
+}
+
+struct DownloadRequestScheduler {
+    max_concurrent: usize,
+    initial_backoff_ms: i64,
+    max_backoff_ms: i64,
+    in_flight: BTreeMap<ObjectKey, PathBuf>,
+    retries: BTreeMap<ObjectKey, DownloadRetryState>,
+    total_requests_issued: u64,
+    peak_concurrent: usize,
+    cancelled: bool,
+}
+
+impl DownloadRequestScheduler {
+    fn new(max_concurrent: usize, initial_backoff_ms: i64, max_backoff_ms: i64) -> Self {
+        Self {
+            max_concurrent: max_concurrent.max(1),
+            initial_backoff_ms: initial_backoff_ms.max(1),
+            max_backoff_ms: max_backoff_ms.max(initial_backoff_ms.max(1)),
+            in_flight: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            total_requests_issued: 0,
+            peak_concurrent: 0,
+            cancelled: false,
+        }
+    }
+
+    fn compute_backoff_ms(initial_backoff_ms: i64, max_backoff_ms: i64, attempt_count: u64) -> i64 {
+        let shift = attempt_count.saturating_sub(1).min(8) as u32;
+        initial_backoff_ms
+            .saturating_mul(1i64 << shift)
+            .min(max_backoff_ms)
+    }
+
+    fn record_retry(&mut self, key: ObjectKey, now_ms: i64, reason: String) {
+        let init = self.initial_backoff_ms;
+        let max = self.max_backoff_ms;
+        let entry = self.retries.entry(key).or_insert(DownloadRetryState {
+            attempt_count: 0,
+            next_retry_at_ms: now_ms,
+            last_error: None,
+        });
+        entry.attempt_count = entry.attempt_count.saturating_add(1);
+        let backoff = Self::compute_backoff_ms(init, max, entry.attempt_count);
+        entry.next_retry_at_ms = now_ms.saturating_add(backoff);
+        entry.last_error = Some(reason);
+    }
+
+    fn cancel_all(&mut self) {
+        self.cancelled = true;
+        self.in_flight.clear();
+    }
+
+    fn reset_cancellation(&mut self) {
+        self.cancelled = false;
+    }
+
+    fn cancel_key(&mut self, key: &ObjectKey) {
+        self.in_flight.remove(key);
+        self.retries.remove(key);
+    }
+
+    fn mark_materialized(&mut self, key: &ObjectKey) {
+        self.in_flight.remove(key);
+        self.retries.remove(key);
+    }
+
+    /// Release slots for any previously requested items that finished
+    /// downloading, encountered a download error, or disappeared.
+    fn reap_completed<B: IcloudSystemBackend>(&mut self, backend: &B, now_ms: i64) {
+        let keys: Vec<(ObjectKey, PathBuf)> = self
+            .in_flight
+            .iter()
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
+        for (key, path) in keys {
+            match backend.item_state(&path) {
+                Ok(state) => {
+                    if state.exists && state.download_status != DownloadAvailability::NotDownloaded
+                    {
+                        self.in_flight.remove(&key);
+                        self.retries.remove(&key);
+                    } else if let Some((kind, detail)) = state.downloading_error {
+                        self.in_flight.remove(&key);
+                        self.record_retry(key, now_ms, format!("{}: {}", kind.as_str(), detail));
+                    } else if !state.exists || !state.is_downloading {
+                        // Download stopped without materializing; apply backoff before re-requesting.
+                        self.in_flight.remove(&key);
+                        self.record_retry(key, now_ms, "download_not_materialized".to_string());
+                    }
+                }
+                Err(_) => {
+                    self.in_flight.remove(&key);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_download<B: IcloudSystemBackend>(
+        &mut self,
+        backend: &B,
+        key: &ObjectKey,
+        path: &Path,
+        container_root: &Path,
+        min_free_bytes: u64,
+        force_retry: bool,
+        now_ms: i64,
+    ) -> DownloadScheduleDecision {
+        if self.cancelled {
+            return DownloadScheduleDecision::Cancelled;
+        }
+        self.reap_completed(backend, now_ms);
+
+        if self.in_flight.contains_key(key) {
+            return DownloadScheduleDecision::AlreadyInFlight;
+        }
+        if !force_retry {
+            if let Some(retry) = self.retries.get(key) {
+                if now_ms < retry.next_retry_at_ms {
+                    return DownloadScheduleDecision::DeferredBackoff;
+                }
+            }
+        }
+        if self.in_flight.len() >= self.max_concurrent {
+            return DownloadScheduleDecision::DeferredConcurrencyLimit;
+        }
+
+        if let Ok(Some(avail)) = backend.available_disk_bytes(container_root) {
+            if avail < min_free_bytes {
+                self.record_retry(key.clone(), now_ms, "low_disk_space".to_string());
+                return DownloadScheduleDecision::DeferredLowDiskSpace;
+            }
+        }
+
+        match backend.start_downloading(path) {
+            Ok(()) => {
+                self.in_flight.insert(key.clone(), path.to_path_buf());
+                self.total_requests_issued = self.total_requests_issued.saturating_add(1);
+                self.peak_concurrent = self.peak_concurrent.max(self.in_flight.len());
+                DownloadScheduleDecision::Requested
+            }
+            Err(err) => {
+                let kind = match err {
+                    IcloudError::QuotaExceeded => IcloudTransferErrorKind::QuotaExceeded,
+                    IcloudError::Offline => IcloudTransferErrorKind::Offline,
+                    IcloudError::LowDiskSpace => IcloudTransferErrorKind::LowDiskSpace,
+                    IcloudError::PermissionDenied => IcloudTransferErrorKind::PermissionDenied,
+                    IcloudError::Cancelled => IcloudTransferErrorKind::Cancelled,
+                    _ => IcloudTransferErrorKind::Transient,
+                };
+                self.record_retry(key.clone(), now_ms, err.category_code().to_string());
+                DownloadScheduleDecision::Failed(kind)
+            }
+        }
+    }
+
+    fn snapshot(&self) -> DownloadSchedulerSnapshot {
+        DownloadSchedulerSnapshot {
+            max_concurrent: self.max_concurrent,
+            in_flight_count: self.in_flight.len(),
+            in_flight_keys: self.in_flight.keys().cloned().collect(),
+            backed_off_keys: self.retries.len(),
+            total_requests_issued: self.total_requests_issued,
+            peak_concurrent: self.peak_concurrent,
+            cancelled: self.cancelled,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Sibling Library Discovery Snapshot
+// -----------------------------------------------------------------------------
+
+/// Metadata discovered for one library directory under `v2/libraries/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredLibrary {
+    pub library_id: LibraryId,
+    pub has_visible_objects: bool,
+    pub has_placeholders: bool,
+}
+
+/// Container-wide discovery report under `v2/libraries/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingDiscoveryReport {
+    pub bound_library_id: LibraryId,
+    pub siblings: Vec<DiscoveredLibrary>,
+    pub listing_complete: bool,
+}
+
+impl SiblingDiscoveryReport {
+    pub fn is_ambiguous(&self) -> bool {
+        !self.siblings.is_empty()
+    }
+}
+
+// -----------------------------------------------------------------------------
+// IcloudProvider<B>
+// -----------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct IcloudProviderConfig {
+    pub max_concurrent_downloads: usize,
+    pub min_free_space_bytes: u64,
+    pub download_initial_backoff_ms: i64,
+    pub download_max_backoff_ms: i64,
+    pub clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl fmt::Debug for IcloudProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IcloudProviderConfig")
+            .field("max_concurrent_downloads", &self.max_concurrent_downloads)
+            .field("min_free_space_bytes", &self.min_free_space_bytes)
+            .field(
+                "download_initial_backoff_ms",
+                &self.download_initial_backoff_ms,
+            )
+            .field("download_max_backoff_ms", &self.download_max_backoff_ms)
+            .finish()
+    }
+}
+
+impl Default for IcloudProviderConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_DOWNLOADS,
+            min_free_space_bytes: DEFAULT_MIN_FREE_SPACE_BYTES,
+            download_initial_backoff_ms: DEFAULT_DOWNLOAD_INITIAL_BACKOFF_MS,
+            download_max_backoff_ms: DEFAULT_DOWNLOAD_MAX_BACKOFF_MS,
+            clock_ms: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StagedTransferRecord {
+    transfer_id: u64,
+}
+
+/// Real `SyncObjectProvider` adapter backed by an `IcloudSystemBackend`
+/// (`MacOsIcloudBackend` in signed macOS production builds, or
+/// `InjectedIcloudBackend` in isolated local tests).
+pub struct IcloudProvider<B: IcloudSystemBackend> {
+    backend: Arc<B>,
+    container_root: PathBuf,
+    canonical_container_root: PathBuf,
+    library_id: LibraryId,
+    bound_token: Arc<dyn OpaqueAccountToken>,
+    local_staging_dir: PathBuf,
+    config: IcloudProviderConfig,
+    download_scheduler: Mutex<DownloadRequestScheduler>,
+    staged_transfers: Mutex<BTreeMap<ObjectKey, StagedTransferRecord>>,
+    unresolved_placeholders: Mutex<BTreeSet<ObjectKey>>,
+    metrics: Mutex<ProviderMetrics>,
+    cancelled: Arc<AtomicBool>,
+    account_mismatch_observed: Arc<AtomicBool>,
+    next_transfer_id: AtomicU64,
+}
+
+impl<B: IcloudSystemBackend> IcloudProvider<B> {
+    /// Construct a bound `IcloudProvider` for `library_id` after explicit
+    /// consent and container resolution. Verifies the container root exists,
+    /// is not a symlink, and matches the live bound account via `isEqual:`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        backend: Arc<B>,
+        container_root: PathBuf,
+        library_id: LibraryId,
+        bound_token: Arc<dyn OpaqueAccountToken>,
+        local_staging_dir: PathBuf,
+        config: IcloudProviderConfig,
+    ) -> Result<Self, IcloudError> {
+        let root_meta = fs::symlink_metadata(&container_root).map_err(|_| {
+            IcloudError::ContainerUnavailable
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(IcloudError::SymlinkRejected);
+        }
+        if !root_meta.is_dir() {
+            return Err(IcloudError::ContainerUnavailable);
+        }
+        let canonical_container_root =
+            fs::canonicalize(&container_root).map_err(|e| sanitize_io_error(&e))?;
+
+        let live = backend.current_account_token()?;
+        match live {
+            Some(ref tok) if tok.token_equals(bound_token.as_ref()) => {}
+            Some(_) => return Err(IcloudError::AccountMismatch),
+            None => return Err(IcloudError::AccountSignedOut),
+        }
+
+        let scheduler = DownloadRequestScheduler::new(
+            config.max_concurrent_downloads,
+            config.download_initial_backoff_ms,
+            config.download_max_backoff_ms,
+        );
+
+        Ok(Self {
+            backend,
+            container_root,
+            canonical_container_root,
+            library_id,
+            bound_token,
+            local_staging_dir,
+            config,
+            download_scheduler: Mutex::new(scheduler),
+            staged_transfers: Mutex::new(BTreeMap::new()),
+            unresolved_placeholders: Mutex::new(BTreeSet::new()),
+            metrics: Mutex::new(ProviderMetrics::default()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            account_mismatch_observed: Arc::new(AtomicBool::new(false)),
+            next_transfer_id: AtomicU64::new(1),
+        })
+    }
+
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    pub fn container_root(&self) -> &Path {
+        &self.container_root
+    }
+
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub fn library_id(&self) -> &LibraryId {
+        &self.library_id
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut sched) = self.download_scheduler.lock() {
+            sched.cancel_all();
+        }
+    }
+
+    pub fn reset_cancellation(&self) {
+        self.cancelled.store(false, Ordering::Release);
+        if let Ok(mut sched) = self.download_scheduler.lock() {
+            sched.reset_cancellation();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_download_key(&self, key: &ObjectKey) {
+        if let Ok(mut sched) = self.download_scheduler.lock() {
+            sched.cancel_key(key);
+        }
+    }
+
+    pub fn account_mismatch_observed(&self) -> bool {
+        self.account_mismatch_observed.load(Ordering::Acquire)
+    }
+
+    pub fn metrics(&self) -> ProviderMetrics {
+        self.metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn reset_metrics(&self) {
+        *self.metrics.lock().unwrap_or_else(|e| e.into_inner()) = ProviderMetrics::default();
+    }
+
+    pub fn download_scheduler_snapshot(&self) -> DownloadSchedulerSnapshot {
+        self.download_scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn unresolved_placeholder_keys(&self) -> Vec<ObjectKey> {
+        self.unresolved_placeholders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Explicitly request a download for `key` through the bounded download
+    /// scheduler (respecting concurrency cap, backoff, low-space, cancellation).
+    pub fn request_placeholder_download(
+        &self,
+        key: &ObjectKey,
+        force_retry: bool,
+    ) -> Result<DownloadScheduleDecision, IcloudError> {
+        self.check_operational()?;
+        let path = self.resolve_safe_object_path_icloud(key)?;
+        let now_ms = (self.config.clock_ms)();
+        let mut sched = self
+            .download_scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(sched.request_download(
+            self.backend.as_ref(),
+            key,
+            &path,
+            &self.container_root,
+            self.config.min_free_space_bytes,
+            force_retry,
+            now_ms,
+        ))
+    }
+
+    /// Inspect `<container_root>/v2/libraries/` for sibling libraries other
+    /// than `self.library_id`, ignoring legacy directories and symlinks.
+    pub fn discover_sibling_libraries_detailed(&self) -> Result<SiblingDiscoveryReport, IcloudError> {
+        self.check_operational()?;
+        let libs_dir = self.container_root.join("v2").join("libraries");
+        self.verify_no_symlinks_from_root(&libs_dir)?;
+        if !libs_dir.exists() {
+            return Ok(SiblingDiscoveryReport {
+                bound_library_id: self.library_id.clone(),
+                siblings: Vec::new(),
+                listing_complete: true,
+            });
+        }
+
+        let listing = self.backend.list_tree(&self.container_root, &libs_dir)?;
+        let mut discovered: BTreeMap<LibraryId, (bool, bool)> = BTreeMap::new();
+
+        for entry in &listing.entries {
+            if entry.is_symlink {
+                continue;
+            }
+            let Some(rest) = entry.relative_path.strip_prefix("v2/libraries/") else {
+                continue;
+            };
+            let first_seg = rest.split('/').next().unwrap_or("");
+            let Ok(lib_id) = LibraryId::parse(first_seg) else {
+                continue;
+            };
+            if lib_id == self.library_id {
+                continue;
+            }
+            let slot = discovered.entry(lib_id).or_insert((false, false));
+            if !entry.is_directory {
+                if entry.is_placeholder {
+                    slot.1 = true;
+                } else {
+                    slot.0 = true;
+                }
+            }
+        }
+
+        let siblings = discovered
+            .into_iter()
+            .map(|(library_id, (has_visible_objects, has_placeholders))| DiscoveredLibrary {
+                library_id,
+                has_visible_objects,
+                has_placeholders,
+            })
+            .collect();
+
+        Ok(SiblingDiscoveryReport {
+            bound_library_id: self.library_id.clone(),
+            siblings,
+            listing_complete: listing.listing_complete,
+        })
+    }
+
+    fn check_operational(&self) -> Result<(), IcloudError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(IcloudError::Cancelled);
+        }
+        if !is_off_main_thread() {
+            return Err(IcloudError::MainThreadForbidden);
+        }
+        self.verify_account_live()
+    }
+
+    /// Re-verify live account identity against `self.bound_token` using native
+    /// object equality (`isEqual:`). Sets `account_mismatch_observed` and
+    /// cancels downloads immediately on mismatch or sign-out.
+    pub fn verify_account_live(&self) -> Result<(), IcloudError> {
+        let live = self.backend.current_account_token()?;
+        match live {
+            Some(tok) if tok.token_equals(self.bound_token.as_ref()) => Ok(()),
+            Some(_) => {
+                self.account_mismatch_observed.store(true, Ordering::Release);
+                if let Ok(mut sched) = self.download_scheduler.lock() {
+                    sched.cancel_all();
+                }
+                Err(IcloudError::AccountMismatch)
+            }
+            None => {
+                self.account_mismatch_observed.store(true, Ordering::Release);
+                if let Ok(mut sched) = self.download_scheduler.lock() {
+                    sched.cancel_all();
+                }
+                Err(IcloudError::AccountSignedOut)
+            }
+        }
+    }
+
+    fn alloc_transfer_id(&self, key: &ObjectKey) -> u64 {
+        let mut map = self
+            .staged_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = map.get(key) {
+            return rec.transfer_id;
+        }
+        let id = self.next_transfer_id.fetch_add(1, Ordering::AcqRel);
+        map.insert(key.clone(), StagedTransferRecord { transfer_id: id });
+        id
+    }
+
+    fn lookup_or_alloc_transfer_id(&self, key: &ObjectKey) -> u64 {
+        self.alloc_transfer_id(key)
+    }
+
+    fn check_disk_headroom(&self, dir: &Path, required_bytes: u64) -> Result<(), IcloudError> {
+        if let Ok(Some(avail)) = self.backend.available_disk_bytes(dir) {
+            let needed = required_bytes.saturating_add(self.config.min_free_space_bytes);
+            if avail < needed {
+                return Err(IcloudError::LowDiskSpace);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_no_symlinks_from_root(&self, target: &Path) -> Result<(), IcloudError> {
+        let rel = target
+            .strip_prefix(&self.container_root)
+            .map_err(|_| IcloudError::PathAliasingRejected)?;
+        let mut cursor = self.container_root.clone();
+        let mut deepest_existing = self.container_root.clone();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cursor.push(seg);
+                    match fs::symlink_metadata(&cursor) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(IcloudError::SymlinkRejected);
+                            }
+                            deepest_existing = cursor.clone();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // Remaining tail does not exist yet; verify ancestor containment.
+                            break;
+                        }
+                        Err(e) => return Err(sanitize_io_error(&e)),
+                    }
+                }
+                _ => return Err(IcloudError::PathAliasingRejected),
+            }
+        }
+        let canon = fs::canonicalize(&deepest_existing).map_err(|e| sanitize_io_error(&e))?;
+        if !canon.starts_with(&self.canonical_container_root) {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        Ok(())
+    }
+
+    fn resolve_safe_object_path_icloud(&self, key: &ObjectKey) -> Result<PathBuf, IcloudError> {
+        if key.library_id() != &self.library_id {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        let rel = key.as_str();
+        let path = self.container_root.join(&rel);
+        self.verify_no_symlinks_from_root(&path)?;
+        Ok(path)
+    }
+
+    fn resolve_safe_object_path(&self, key: &ObjectKey) -> ProviderResult<PathBuf> {
+        self.resolve_safe_object_path_icloud(key)
+            .map_err(|e| map_icloud_to_provider_err(key, e))
+    }
+
+    fn ensure_parent_dirs_no_symlink(&self, file_path: &Path) -> Result<(), IcloudError> {
+        let Some(parent) = file_path.parent() else {
+            return Err(IcloudError::PathAliasingRejected);
+        };
+        let rel = parent
+            .strip_prefix(&self.container_root)
+            .map_err(|_| IcloudError::PathAliasingRejected)?;
+        let mut cursor = self.container_root.clone();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(IcloudError::PathAliasingRejected);
+            };
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(IcloudError::SymlinkRejected);
+                    }
+                    if !meta.is_dir() {
+                        return Err(IcloudError::PathAliasingRejected);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cursor).or_else(|create_err| {
+                        if create_err.kind() == std::io::ErrorKind::AlreadyExists {
+                            let meta = fs::symlink_metadata(&cursor)
+                                .map_err(|me| sanitize_io_error(&me))?;
+                            if meta.file_type().is_symlink() {
+                                return Err(IcloudError::SymlinkRejected);
+                            }
+                            if !meta.is_dir() {
+                                return Err(IcloudError::PathAliasingRejected);
+                            }
+                            Ok(())
+                        } else {
+                            Err(sanitize_io_error(&create_err))
+                        }
+                    })?;
+                }
+                Err(e) => return Err(sanitize_io_error(&e)),
+            }
+        }
+        let canon = fs::canonicalize(&cursor).map_err(|e| sanitize_io_error(&e))?;
+        let expected_lib_root = self
+            .canonical_container_root
+            .join("v2")
+            .join("libraries")
+            .join(self.library_id.as_str());
+        if !canon.starts_with(&expected_lib_root) {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        Ok(())
+    }
+
+    /// Stream-hash a materialized file inside a short coordinated read.
+    fn coordinated_hash_file(&self, path: &Path) -> Result<ObjectMeta, IcloudError> {
+        let mut computed: Option<ObjectMeta> = None;
+        self.backend.coordinate_read(path, true, &mut |coord_path| {
+            self.verify_no_symlinks_from_root(coord_path)?;
+            let meta = fs::symlink_metadata(coord_path).map_err(|e| sanitize_io_error(&e))?;
+            if meta.file_type().is_symlink() {
+                return Err(IcloudError::SymlinkRejected);
+            }
+            if !meta.is_file() {
+                return Err(IcloudError::PathAliasingRejected);
+            }
+            let obj_meta = stream_hash_file(coord_path)?;
+            computed = Some(obj_meta);
+            Ok(())
+        })?;
+        computed.ok_or_else(|| IcloudError::CoordinatorFailed {
+            code: "accessor_not_invoked".to_string(),
+        })
+    }
+
+    fn verify_existing_for_put(
+        &self,
+        key: &ObjectKey,
+        target_path: &Path,
+        attempted_meta: &ObjectMeta,
+        state: &UbiquitousItemState,
+    ) -> ProviderResult<PutOutcome> {
+        if state.is_symlink {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+        if state.has_unresolved_conflicts {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::UnresolvedConflict,
+            ));
+        }
+        if !state.is_regular_file && state.exists && state.download_status != DownloadAvailability::NotDownloaded {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::PathAliasingRejected,
+            ));
+        }
+        if state.download_status == DownloadAvailability::NotDownloaded {
+            // Occupied by an evicted/placeholder remote object: request download
+            // and fail transiently so we NEVER overwrite different bytes!
+            self.record_placeholder(key);
+            let _ = self.request_placeholder_download(key, false);
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason: "occupied key is currently an unresolved icloud placeholder".to_string(),
+            });
+        }
+
+        let existing_meta = self
+            .coordinated_hash_file(target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        if existing_meta != *attempted_meta {
+            return Err(ProviderError::OccupiedKeyConflict {
+                key: Box::new(key.clone()),
+                existing: Box::new(existing_meta),
+                attempted: Box::new(attempted_meta.clone()),
+            });
+        }
+
+        // Re-check asynchronous upload state OUTSIDE coordination.
+        let fresh_state = self
+            .backend
+            .item_state(target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if fresh_state.has_unresolved_conflicts {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::UnresolvedConflict,
+            ));
+        }
+        if fresh_state.is_uploaded && fresh_state.uploading_error.is_none() {
+            return Ok(PutOutcome::AlreadyConfirmed {
+                meta: existing_meta,
+            });
+        }
+
+        let transfer_id = self.lookup_or_alloc_transfer_id(key);
+        if fresh_state.uploading_error.is_some() {
+            Ok(PutOutcome::Staged {
+                transfer_id,
+                meta: existing_meta,
+            })
+        } else {
+            Ok(PutOutcome::AlreadyStaged {
+                transfer_id,
+                meta: existing_meta,
+            })
+        }
+    }
+
+    fn record_placeholder(&self, key: &ObjectKey) {
+        if let Ok(mut set) = self.unresolved_placeholders.lock() {
+            set.insert(key.clone());
+        }
+    }
+
+    fn clear_placeholder(&self, key: &ObjectKey) {
+        if let Ok(mut set) = self.unresolved_placeholders.lock() {
+            set.remove(key);
+        }
+        if let Ok(mut sched) = self.download_scheduler.lock() {
+            sched.mark_materialized(key);
+        }
+    }
+
+    /// Core shared immutable placement from a local verified staging file
+    /// outside the iCloud container.
+    fn place_immutable_from_verified_temp(
+        &self,
+        key: &ObjectKey,
+        temp_path: &Path,
+        attempted_meta: &ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        let target_path = self.resolve_safe_object_path(key)?;
+        self.check_disk_headroom(&self.container_root, attempted_meta.byte_length)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        // Check existing item state OUTSIDE file coordination first.
+        let pre_state = self
+            .backend
+            .item_state(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if pre_state.exists || icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
+            return self.verify_existing_for_put(key, &target_path, attempted_meta, &pre_state);
+        }
+
+        // Re-verify live account before taking coordinator write lock.
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        enum WriteRace {
+            Created,
+            AlreadyExists,
+            PlaceholderExists,
+        }
+
+        let mut outcome_flag = WriteRace::Created;
+        let write_res = self
+            .backend
+            .coordinate_write(&target_path, false, &mut |coord_path| {
+                self.verify_no_symlinks_from_root(coord_path)?;
+                self.ensure_parent_dirs_no_symlink(coord_path)?;
+
+                if icloud_placeholder_path(coord_path).is_some_and(|p| p.exists()) {
+                    outcome_flag = WriteRace::PlaceholderExists;
+                    return Ok(());
+                }
+
+                match fs::symlink_metadata(coord_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(IcloudError::SymlinkRejected);
+                        }
+                        outcome_flag = WriteRace::AlreadyExists;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(sanitize_io_error(&e)),
+                }
+
+                // Try atomic same-volume hard link first (never overwrites).
+                match fs::hard_link(temp_path, coord_path) {
+                    Ok(()) => {
+                        outcome_flag = WriteRace::Created;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        outcome_flag = WriteRace::AlreadyExists;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        // Cross-device (EXDEV) or FS without hard links: atomic
+                        // `O_CREAT | O_EXCL` streamed copy with on-the-fly hash
+                        // verification and immediate cleanup on any failure.
+                    }
+                }
+
+                let mut out = match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(coord_path)
+                {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        outcome_flag = WriteRace::AlreadyExists;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(sanitize_io_error(&e)),
+                };
+
+                let copy_res = (|| -> Result<(), IcloudError> {
+                    let mut input = File::open(temp_path).map_err(|e| sanitize_io_error(&e))?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+                    let mut written = 0u64;
+                    loop {
+                        let n = input.read(&mut buf).map_err(|e| sanitize_io_error(&e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n]).map_err(|e| sanitize_io_error(&e))?;
+                        hasher.update(&buf[..n]);
+                        written = written.saturating_add(n as u64);
+                    }
+                    out.sync_all().map_err(|e| sanitize_io_error(&e))?;
+                    let digest = finalize_sha256(hasher);
+                    if written != attempted_meta.byte_length || digest != attempted_meta.digest {
+                        return Err(IcloudError::Io {
+                            code: "stream_write_digest_mismatch".to_string(),
+                        });
+                    }
+                    Ok(())
+                })();
+
+                if let Err(err) = copy_res {
+                    drop(out);
+                    let _ = fs::remove_file(coord_path);
+                    return Err(err);
+                }
+
+                outcome_flag = WriteRace::Created;
+                Ok(())
+            });
+
+        write_res.map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        match outcome_flag {
+            WriteRace::PlaceholderExists => {
+                self.record_placeholder(key);
+                let _ = self.request_placeholder_download(key, false);
+                Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason: "occupied key became an unresolved icloud placeholder".to_string(),
+                })
+            }
+            WriteRace::AlreadyExists => {
+                let fresh_state = self
+                    .backend
+                    .item_state(&target_path)
+                    .map_err(|e| map_icloud_to_provider_err(key, e))?;
+                self.verify_existing_for_put(key, &target_path, attempted_meta, &fresh_state)
+            }
+            WriteRace::Created => {
+                let transfer_id = self.alloc_transfer_id(key);
+                if let Ok(mut m) = self.metrics.lock() {
+                    m.put_requests += 1;
+                    m.put_bytes += attempted_meta.byte_length;
+                    m.put_keys.push((key.clone(), attempted_meta.byte_length));
+                }
+                // NEVER infer upload confirmation from local file creation!
+                Ok(PutOutcome::Staged {
+                    transfer_id,
+                    meta: attempted_meta.clone(),
+                })
+            }
+        }
+    }
+}
+
+impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
+    fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if matches!(key, ObjectKey::Blob { .. }) {
+            check_blob_payload_allowed(key, bytes).map_err(|e| ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: e.to_string(),
+            })?;
+        }
+
+        let attempted_meta = ObjectMeta::from_bytes(bytes);
+        self.check_disk_headroom(&self.local_staging_dir, attempted_meta.byte_length)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        fs::create_dir_all(&self.local_staging_dir)
+            .map_err(|e| map_icloud_to_provider_err(key, sanitize_io_error(&e)))?;
+
+        let temp_path = self
+            .local_staging_dir
+            .join(format!("stage-{}.tmp", Uuid::new_v4()));
+        let write_temp = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_temp {
+            let _ = fs::remove_file(&temp_path);
+            return Err(map_icloud_to_provider_err(key, sanitize_io_error(&err)));
+        }
+
+        let res = self.place_immutable_from_verified_temp(key, &temp_path, &attempted_meta);
+        let _ = fs::remove_file(&temp_path);
+        res
+    }
+
+    fn put_immutable_file(
+        &mut self,
+        key: &ObjectKey,
+        path: &Path,
+        expected: &ObjectMeta,
+    ) -> ProviderResult<PutOutcome> {
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        // Stream-verify source file (length, SHA-256, non-SQLite header) into a
+        // private temp file outside the iCloud container using 64 KiB buffers.
+        let src_meta = fs::symlink_metadata(path)
+            .map_err(|e| map_icloud_to_provider_err(key, sanitize_io_error(&e)))?;
+        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+
+        verify_blob_file_streaming(key, path, &expected.digest, expected.byte_length).map_err(
+            |e| ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: sanitize_detail(&e.to_string()),
+            },
+        )?;
+
+        self.check_disk_headroom(&self.local_staging_dir, expected.byte_length)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        fs::create_dir_all(&self.local_staging_dir)
+            .map_err(|e| map_icloud_to_provider_err(key, sanitize_io_error(&e)))?;
+
+        let temp_path = self
+            .local_staging_dir
+            .join(format!("stage-{}.tmp", Uuid::new_v4()));
+        let copy_res = stream_copy_and_verify(path, &temp_path, expected);
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(map_icloud_to_provider_err(key, err));
+        }
+
+        let res = self.place_immutable_from_verified_temp(key, &temp_path, expected);
+        let _ = fs::remove_file(&temp_path);
+        res
+    }
+
+    fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.confirmation_status_requests += 1;
+        }
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        let target_path = self.resolve_safe_object_path(key)?;
+
+        // Observe upload status asynchronously OUTSIDE file coordination!
+        let state = self
+            .backend
+            .item_state(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        if state.is_symlink {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+        if !state.exists {
+            if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
+                self.record_placeholder(key);
+                let _ = self.request_placeholder_download(key, false);
+                return Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason: "placeholder_pending: item is an unresolved icloud placeholder"
+                        .to_string(),
+                });
+            }
+            return Ok(ConfirmationStatus::Missing);
+        }
+
+        let transfer_id = self.lookup_or_alloc_transfer_id(key);
+
+        if state.has_unresolved_conflicts {
+            return Ok(ConfirmationStatus::Failed {
+                transfer_id,
+                reason: "unresolved_conflict".to_string(),
+            });
+        }
+        if let Some((kind, detail)) = state.uploading_error {
+            return Ok(ConfirmationStatus::Failed {
+                transfer_id,
+                reason: format!("{}: {}", kind.as_str(), sanitize_detail(&detail)),
+            });
+        }
+        if state.download_status == DownloadAvailability::NotDownloaded {
+            // Item is currently evicted / placeholder; cannot verify actual
+            // bytes until materialized. Request download and fail transiently
+            // so callers never fabricate digests, never prune, and preserve
+            // staged work for retry once materialized.
+            self.record_placeholder(key);
+            let _ = self.request_placeholder_download(key, false);
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason: "placeholder_pending: item not downloaded locally".to_string(),
+            });
+        }
+
+        // Verify actual bytes via a short coordinated read before reporting
+        // `Confirmed` or `Staged`.
+        let actual_meta = self
+            .coordinated_hash_file(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        // Re-verify live account before acknowledging!
+        self.verify_account_live()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        if state.is_uploaded {
+            self.clear_placeholder(key);
+            Ok(ConfirmationStatus::Confirmed { meta: actual_meta })
+        } else {
+            Ok(ConfirmationStatus::Staged {
+                transfer_id,
+                meta: actual_meta,
+            })
+        }
+    }
+
+    fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.head_requests += 1;
+        }
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        let target_path = self.resolve_safe_object_path(key)?;
+
+        let state = self
+            .backend
+            .item_state(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if state.is_symlink {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+        if state.has_unresolved_conflicts {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::UnresolvedConflict,
+            ));
+        }
+        if !state.exists {
+            if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
+                self.record_placeholder(key);
+                let _ = self.request_placeholder_download(key, false);
+            }
+            return Ok(None);
+        }
+        // NEVER treat a locally staged-only file as remotely confirmed!
+        if !state.is_uploaded || state.uploading_error.is_some() {
+            return Ok(None);
+        }
+        if state.download_status == DownloadAvailability::NotDownloaded {
+            self.record_placeholder(key);
+            let _ = self.request_placeholder_download(key, false);
+            return Ok(None);
+        }
+
+        let meta = self
+            .coordinated_hash_file(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        self.verify_account_live()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        self.clear_placeholder(key);
+        Ok(Some(meta))
+    }
+
+    fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        let target_path = self.resolve_safe_object_path(key)?;
+
+        let state = self
+            .backend
+            .item_state(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if state.is_symlink {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+        if state.has_unresolved_conflicts {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::UnresolvedConflict,
+            ));
+        }
+        if !state.exists {
+            if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
+                self.record_placeholder(key);
+                let _ = self.request_placeholder_download(key, false);
+                return Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason: "placeholder_pending: download requested".to_string(),
+                });
+            }
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        }
+        if !state.is_uploaded || state.uploading_error.is_some() {
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        }
+        if state.download_status == DownloadAvailability::NotDownloaded {
+            self.record_placeholder(key);
+            let decision = self
+                .request_placeholder_download(key, false)
+                .map_err(|e| map_icloud_to_provider_err(key, e))?;
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason: format!("placeholder_pending: {decision:?}"),
+            });
+        }
+
+        let is_metadata = !matches!(key, ObjectKey::Blob { .. });
+        let mut out_bytes: Option<Vec<u8>> = None;
+        self.backend
+            .coordinate_read(&target_path, true, &mut |coord_path| {
+                self.verify_no_symlinks_from_root(coord_path)?;
+                let meta = fs::symlink_metadata(coord_path).map_err(|e| sanitize_io_error(&e))?;
+                if meta.file_type().is_symlink() {
+                    return Err(IcloudError::SymlinkRejected);
+                }
+                if !meta.is_file() {
+                    return Err(IcloudError::PathAliasingRejected);
+                }
+                if is_metadata && meta.len() > MAX_METADATA_OBJECT_BYTES as u64 {
+                    return Err(IcloudError::Io {
+                        code: "metadata_exceeds_limit".to_string(),
+                    });
+                }
+                let mut f = File::open(coord_path).map_err(|e| sanitize_io_error(&e))?;
+                let mut buf = Vec::with_capacity((meta.len() as usize).min(STREAM_BUFFER_BYTES));
+                let mut chunk = vec![0u8; STREAM_BUFFER_BYTES];
+                loop {
+                    let n = f.read(&mut chunk).map_err(|e| sanitize_io_error(&e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if is_metadata && buf.len() > MAX_METADATA_OBJECT_BYTES {
+                        return Err(IcloudError::Io {
+                            code: "metadata_exceeds_limit".to_string(),
+                        });
+                    }
+                }
+                out_bytes = Some(buf);
+                Ok(())
+            })
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        // Re-verify live account before returning bytes.
+        self.verify_account_live()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        let bytes = out_bytes.ok_or_else(|| ProviderError::Transient {
+            key: Box::new(key.clone()),
+            reason: "coordinator_accessor_not_invoked".to_string(),
+        })?;
+        self.clear_placeholder(key);
+        if let Ok(mut m) = self.metrics.lock() {
+            m.get_requests += 1;
+            m.get_bytes += bytes.len() as u64;
+            m.read_keys.push((key.clone(), bytes.len() as u64));
+        }
+        Ok(bytes)
+    }
+
+    fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        let target_path = self.resolve_safe_object_path(key)?;
+
+        let state = self
+            .backend
+            .item_state(&target_path)
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        if state.is_symlink {
+            return Err(map_icloud_to_provider_err(key, IcloudError::SymlinkRejected));
+        }
+        if state.has_unresolved_conflicts {
+            return Err(map_icloud_to_provider_err(
+                key,
+                IcloudError::UnresolvedConflict,
+            ));
+        }
+        if !state.exists {
+            if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
+                self.record_placeholder(key);
+                let _ = self.request_placeholder_download(key, false);
+                return Err(ProviderError::Transient {
+                    key: Box::new(key.clone()),
+                    reason: "placeholder_pending: download requested".to_string(),
+                });
+            }
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        }
+        if !state.is_uploaded || state.uploading_error.is_some() {
+            return Err(ProviderError::NotFound {
+                key: Box::new(key.clone()),
+            });
+        }
+        if state.download_status == DownloadAvailability::NotDownloaded {
+            self.record_placeholder(key);
+            let decision = self
+                .request_placeholder_download(key, false)
+                .map_err(|e| map_icloud_to_provider_err(key, e))?;
+            return Err(ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason: format!("placeholder_pending: {decision:?}"),
+            });
+        }
+
+        if let Some(dest_parent) = dest.parent() {
+            let expected_size = state.file_size.unwrap_or(0);
+            self.check_disk_headroom(dest_parent, expected_size)
+                .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        }
+
+        let mut total_written: Option<u64> = None;
+        let read_res = self
+            .backend
+            .coordinate_read(&target_path, true, &mut |coord_path| {
+                self.verify_no_symlinks_from_root(coord_path)?;
+                let meta = fs::symlink_metadata(coord_path).map_err(|e| sanitize_io_error(&e))?;
+                if meta.file_type().is_symlink() {
+                    return Err(IcloudError::SymlinkRejected);
+                }
+                if !meta.is_file() {
+                    return Err(IcloudError::PathAliasingRejected);
+                }
+                let mut input = File::open(coord_path).map_err(|e| sanitize_io_error(&e))?;
+                let mut output = File::create(dest).map_err(|e| sanitize_io_error(&e))?;
+                let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+                let mut total = 0u64;
+                loop {
+                    let n = input.read(&mut buf).map_err(|e| sanitize_io_error(&e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| sanitize_io_error(&e))?;
+                    total = total.saturating_add(n as u64);
+                }
+                output.flush().map_err(|e| sanitize_io_error(&e))?;
+                total_written = Some(total);
+                Ok(())
+            });
+        if let Err(err) = read_res {
+            let _ = fs::remove_file(dest);
+            return Err(map_icloud_to_provider_err(key, err));
+        }
+
+        if let Err(err) = self.verify_account_live() {
+            let _ = fs::remove_file(dest);
+            return Err(map_icloud_to_provider_err(key, err));
+        }
+
+        let written = total_written.ok_or_else(|| {
+            let _ = fs::remove_file(dest);
+            ProviderError::Transient {
+                key: Box::new(key.clone()),
+                reason: "coordinator_accessor_not_invoked".to_string(),
+            }
+        })?;
+        self.clear_placeholder(key);
+        if let Ok(mut m) = self.metrics.lock() {
+            m.get_requests += 1;
+            m.get_bytes += written;
+            m.read_keys.push((key.clone(), written));
+        }
+        Ok(written)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.list_requests += 1;
+        }
+        validate_scoped_prefix(&self.library_id, prefix)?;
+        self.check_operational().map_err(|e| ProviderError::Transient {
+            key: Box::new(ObjectKey::blob(
+                self.library_id.clone(),
+                Sha256Digest::from_bytes(&[]),
+            )),
+            reason: e.category_code().to_string(),
+        })?;
+
+        let trimmed = prefix.trim_end_matches('/');
+        let dir_path = self.container_root.join(trimmed);
+        self.verify_no_symlinks_from_root(&dir_path).map_err(|e| {
+            ProviderError::InvalidPrefix {
+                prefix: format!("rejected({}): {prefix}", e.category_code()),
+            }
+        })?;
+
+        if !dir_path.exists() {
+            return Ok(Vec::new());
+        }
+
+        let listing = self
+            .backend
+            .list_tree(&self.container_root, &dir_path)
+            .map_err(|e| ProviderError::Transient {
+                key: Box::new(ObjectKey::blob(
+                    self.library_id.clone(),
+                    Sha256Digest::from_bytes(&[]),
+                )),
+                reason: e.category_code().to_string(),
+            })?;
+
+        // Refresh placeholder tracking under `prefix`.
+        if let Ok(mut ph) = self.unresolved_placeholders.lock() {
+            ph.retain(|k| !k.as_str().starts_with(prefix));
+        }
+
+        let mut results: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
+        for entry in listing.entries {
+            if entry.is_directory || entry.is_symlink {
+                continue;
+            }
+            let logical_rel = normalize_placeholder_relative_path(&entry.relative_path);
+            if !logical_rel.starts_with(prefix) {
+                continue;
+            }
+            let Ok(key) = ObjectKey::parse(&logical_rel) else {
+                // Ignore conflict-copy names (e.g. `0001 2.json`) or unrelated
+                // stray files; never parse non-canonical names as valid objects.
+                continue;
+            };
+            if key.library_id() != &self.library_id {
+                continue;
+            }
+
+            if entry.is_placeholder {
+                self.record_placeholder(&key);
+                let _ = self.request_placeholder_download(&key, false);
+                continue;
+            }
+
+            let abs_path = self.container_root.join(&logical_rel);
+            let Ok(state) = self.backend.item_state(&abs_path) else {
+                continue;
+            };
+            if state.is_symlink || !state.is_regular_file || state.has_unresolved_conflicts {
+                continue;
+            }
+            if !state.is_uploaded || state.uploading_error.is_some() {
+                // Locally staged only — NOT remotely confirmed!
+                continue;
+            }
+            if state.download_status == DownloadAvailability::NotDownloaded {
+                self.record_placeholder(&key);
+                let _ = self.request_placeholder_download(&key, false);
+                continue;
+            }
+
+            match self.coordinated_hash_file(&abs_path) {
+                Ok(meta) => {
+                    results.insert(key, meta);
+                }
+                Err(_) => {
+                    self.record_placeholder(&key);
+                }
+            }
+        }
+
+        let out: Vec<ObjectSummary> = results
+            .into_iter()
+            .map(|(key, meta)| ObjectSummary { key, meta })
+            .collect();
+        if let Ok(mut m) = self.metrics.lock() {
+            m.list_entries_returned += out.len() as u64;
+        }
+        Ok(out)
+    }
+
+    fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.delete_requests += 1;
+        }
+        self.check_operational()
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+        // Never allow deleting shared blobs through pruning!
+        if matches!(key, ObjectKey::Blob { .. }) {
+            return Err(ProviderError::LocalSource {
+                key: Box::new(key.clone()),
+                detail: "shared blobs cannot be deleted via local-writer pruning".to_string(),
+            });
+        }
+
+        let target_path = self.resolve_safe_object_path(key)?;
+        let mut deleted = false;
+        self.backend
+            .coordinate_write(&target_path, true, &mut |coord_path| {
+                self.verify_no_symlinks_from_root(coord_path)?;
+                match fs::symlink_metadata(coord_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(IcloudError::SymlinkRejected);
+                        }
+                        if !meta.is_file() {
+                            return Err(IcloudError::PathAliasingRejected);
+                        }
+                        fs::remove_file(coord_path).map_err(|e| sanitize_io_error(&e))?;
+                        deleted = true;
+                        Ok(())
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        deleted = false;
+                        Ok(())
+                    }
+                    Err(e) => Err(sanitize_io_error(&e)),
+                }
+            })
+            .map_err(|e| map_icloud_to_provider_err(key, e))?;
+
+        if let Ok(mut staged) = self.staged_transfers.lock() {
+            staged.remove(key);
+        }
+        self.clear_placeholder(key);
+        Ok(deleted)
+    }
+
+    fn verify_complete_writer_manifest_coverage(
+        &self,
+        writer_prefix: &str,
+        visible_confirmed_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+        accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+    ) -> ProviderResult<bool> {
+        validate_scoped_prefix(&self.library_id, writer_prefix)?;
+        if self.check_operational().is_err() {
+            return Ok(false);
+        }
+        let dir_path = self.container_root.join(writer_prefix.trim_end_matches('/'));
+        if self.verify_no_symlinks_from_root(&dir_path).is_err() {
+            return Ok(false);
+        }
+        if !dir_path.exists() {
+            return Ok(visible_confirmed_manifests.is_empty()
+                && accounted_staged_manifests.is_empty());
+        }
+
+        let Ok(listing) = self.backend.list_tree(&self.container_root, &dir_path) else {
+            return Ok(false);
+        };
+        // NEVER prune on an incomplete or unprovable listing!
+        if !listing.listing_complete {
+            return Ok(false);
+        }
+
+        let mut actual_confirmed: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
+        let mut actual_staged: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
+
+        for entry in listing.entries {
+            if entry.is_directory {
+                continue;
+            }
+            if entry.is_symlink || entry.is_placeholder {
+                // Any symlink or unmaterialized placeholder under writer_prefix
+                // means manifest coverage cannot be proved complete.
+                return Ok(false);
+            }
+            let logical_rel = normalize_placeholder_relative_path(&entry.relative_path);
+            let Ok(key) = ObjectKey::parse(&logical_rel) else {
+                // Unrecognized or conflict-copy filename under writer prefix -> unsafe!
+                return Ok(false);
+            };
+            if !matches!(key, ObjectKey::Manifest { .. }) {
+                continue;
+            }
+            let abs_path = self.container_root.join(&logical_rel);
+            let Ok(state) = self.backend.item_state(&abs_path) else {
+                return Ok(false);
+            };
+            if state.is_symlink
+                || !state.is_regular_file
+                || state.has_unresolved_conflicts
+                || state.download_status == DownloadAvailability::NotDownloaded
+            {
+                return Ok(false);
+            }
+            let Ok(meta) = self.coordinated_hash_file(&abs_path) else {
+                return Ok(false);
+            };
+            if state.is_uploaded && state.uploading_error.is_none() {
+                actual_confirmed.insert(key, meta);
+            } else {
+                actual_staged.insert(key, meta);
+            }
+        }
+
+        Ok(actual_confirmed == *visible_confirmed_manifests
+            && actual_staged == *accounted_staged_manifests)
+    }
+
+    fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
+        self.unresolved_placeholders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|k| k.as_str().starts_with(library_prefix))
+    }
+
+    fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+        let report = self.discover_sibling_libraries_detailed().map_err(|e| {
+            ProviderError::Transient {
+                key: Box::new(ObjectKey::blob(
+                    self.library_id.clone(),
+                    Sha256Digest::from_bytes(&[]),
+                )),
+                reason: e.category_code().to_string(),
+            }
+        })?;
+        Ok(report
+            .siblings
+            .into_iter()
+            .map(|d| d.library_id)
+            .collect())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+/// Given `/path/to/foo.json`, return `/path/to/.foo.json.icloud`.
+pub(crate) fn icloud_placeholder_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with('.') && name.ends_with(".icloud") {
+        return Some(path.to_path_buf());
+    }
+    let parent = path.parent()?;
+    Some(parent.join(format!(".{name}.icloud")))
+}
+
+/// Convert `v2/libraries/lib/writers/.../.00000000000000000001.json.icloud` back
+/// into its canonical logical path `v2/libraries/lib/writers/.../00000000000000000001.json`.
+pub(crate) fn normalize_placeholder_relative_path(rel: &str) -> String {
+    let Some((dir, file)) = rel.rsplit_once('/') else {
+        return strip_icloud_placeholder_name(rel).to_string();
+    };
+    let clean = strip_icloud_placeholder_name(file);
+    format!("{dir}/{clean}")
+}
+
+pub(crate) fn strip_icloud_placeholder_name(name: &str) -> &str {
+    name.strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".icloud"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+pub(crate) fn is_icloud_placeholder_name(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".icloud") && name.len() > ".icloud".len() + 1
+}
+
+fn validate_scoped_prefix(bound_library: &LibraryId, prefix: &str) -> ProviderResult<()> {
+    if prefix.is_empty()
+        || !prefix.is_ascii()
+        || prefix.starts_with('/')
+        || prefix.contains('\\')
+        || prefix.contains("//")
+        || prefix.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(ProviderError::InvalidPrefix {
+            prefix: prefix.to_string(),
+        });
+    }
+    let expected_prefix = ObjectKey::library_prefix(bound_library);
+    if !prefix.starts_with(&expected_prefix) {
+        return Err(ProviderError::InvalidPrefix {
+            prefix: prefix.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn map_icloud_to_provider_err(key: &ObjectKey, err: IcloudError) -> ProviderError {
+    match err {
+        IcloudError::SymlinkRejected
+        | IcloudError::PathAliasingRejected
+        | IcloudError::InvalidKey { .. } => ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: err.category_code().to_string(),
+        },
+        other => ProviderError::Transient {
+            key: Box::new(key.clone()),
+            reason: other.category_code().to_string(),
+        },
+    }
+}
+
+fn finalize_sha256(hasher: Sha256) -> Sha256Digest {
+    let raw = hasher.finalize();
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Sha256Digest::parse_canonical(&hex).expect("valid sha256 output")
+}
+
+fn stream_hash_file(path: &Path) -> Result<ObjectMeta, IcloudError> {
+    let mut f = File::open(path).map_err(|e| sanitize_io_error(&e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| sanitize_io_error(&e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok(ObjectMeta {
+        byte_length: total,
+        digest: finalize_sha256(hasher),
+    })
+}
+
+fn stream_copy_and_verify(
+    src: &Path,
+    dst: &Path,
+    expected: &ObjectMeta,
+) -> Result<(), IcloudError> {
+    let mut input = File::open(src).map_err(|e| sanitize_io_error(&e))?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| sanitize_io_error(&e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf).map_err(|e| sanitize_io_error(&e))?;
+        if n == 0 {
+            break;
+        }
+        output
+            .write_all(&buf[..n])
+            .map_err(|e| sanitize_io_error(&e))?;
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    output.sync_all().map_err(|e| sanitize_io_error(&e))?;
+    let digest = finalize_sha256(hasher);
+    if total != expected.byte_length || digest != expected.digest {
+        return Err(IcloudError::Io {
+            code: "staged_source_digest_mismatch".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Platform-aware helper returning the macOS iCloud backend on macOS or
+/// `IcloudError::UnsupportedPlatform` on Windows / Linux (zero Apple deps!).
+#[cfg(target_os = "macos")]
+pub fn create_platform_icloud_backend() -> Result<Arc<native_macos::MacOsIcloudBackend>, IcloudError>
+{
+    Ok(Arc::new(native_macos::MacOsIcloudBackend::new()))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn create_platform_icloud_backend() -> Result<(), IcloudError> {
+    Err(IcloudError::UnsupportedPlatform)
+}
+
+pub fn icloud_container_id() -> &'static str {
+    ICLOUD_CONTAINER_ID
+}

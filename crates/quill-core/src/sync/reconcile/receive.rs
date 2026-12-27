@@ -379,7 +379,8 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 Ok(c) => c,
                 Err(
                     err @ (FormatError::UnsupportedFormatVersion { .. }
-                    | FormatError::UnsupportedProtectionMode { .. }),
+                    | FormatError::UnsupportedProtectionMode { .. }
+                    | FormatError::ProtectionModeMismatch { .. }),
                 ) => {
                     let detail = err.to_string();
                     pause_destination_unsupported(db, token, &detail)?;
@@ -390,6 +391,19 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 }
                 Err(other) => return Err(ReconcileError::Format(other)),
             };
+            if chunk.protection_mode != new_manifest.protection_mode {
+                let err = FormatError::ProtectionModeMismatch {
+                    object_key: rs_ref.object_key.as_str(),
+                    expected: new_manifest.protection_mode,
+                    actual: chunk.protection_mode,
+                };
+                let detail = err.to_string();
+                pause_destination_unsupported(db, token, &detail)?;
+                return Err(ReconcileError::RemoteFormatUnsupported {
+                    object_key: rs_ref.object_key.as_str(),
+                    detail,
+                });
+            }
             delta.reading_states = chunk.reading_states;
         }
     }
@@ -421,7 +435,8 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 Ok(c) => c,
                 Err(
                     err @ (FormatError::UnsupportedFormatVersion { .. }
-                    | FormatError::UnsupportedProtectionMode { .. }),
+                    | FormatError::UnsupportedProtectionMode { .. }
+                    | FormatError::ProtectionModeMismatch { .. }),
                 ) => {
                     let detail = err.to_string();
                     pause_destination_unsupported(db, token, &detail)?;
@@ -432,6 +447,19 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 }
                 Err(other) => return Err(ReconcileError::Format(other)),
             };
+            if chunk.protection_mode != new_manifest.protection_mode {
+                let err = FormatError::ProtectionModeMismatch {
+                    object_key: ann_ref.object_key.as_str(),
+                    expected: new_manifest.protection_mode,
+                    actual: chunk.protection_mode,
+                };
+                let detail = err.to_string();
+                pause_destination_unsupported(db, token, &detail)?;
+                return Err(ReconcileError::RemoteFormatUnsupported {
+                    object_key: ann_ref.object_key.as_str(),
+                    detail,
+                });
+            }
             delta.highlights = chunk.highlights;
             delta.bookmarks = chunk.bookmarks;
             delta.vocab_words = chunk.vocab_words;
@@ -591,7 +619,8 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             Ok(m) => m,
             Err(
                 err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
+                | FormatError::UnsupportedProtectionMode { .. }
+                | FormatError::ProtectionModeMismatch { .. }),
             ) => {
                 let detail = err.to_string();
                 pause_destination_unsupported(db, token, &detail)?;
@@ -602,8 +631,16 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             }
             Err(other) => return Err(ReconcileError::Format(other)),
         };
-        validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
-            .map_err(DurablePublishError::from)?;
+        if let Err(err) =
+            validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
+        {
+            let detail = err.to_string();
+            pause_destination_unsupported(db, token, &detail)?;
+            return Err(ReconcileError::RemoteFormatUnsupported {
+                object_key: manifest_key.as_str(),
+                detail,
+            });
+        }
 
         // Try delta-chunk fast path first when prior verified manifest matches
         // catalog/chats/blobs unchanged and no precarious books exist.
@@ -683,7 +720,8 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             }
             Err(
                 err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
+                | FormatError::UnsupportedProtectionMode { .. }
+                | FormatError::ProtectionModeMismatch { .. }),
             ) => {
                 let detail = err.to_string();
                 pause_destination_unsupported(db, token, &detail)?;

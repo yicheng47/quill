@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::sync::device::DeviceIdentity;
+use crate::sync::worker::{SyncWorker, DEFAULT_SHUTDOWN_TIMEOUT};
 use crate::{logging, mcp, panic_hook, paths, pdfium, secrets::Secrets};
 
 enum WriteJob {
@@ -173,14 +174,17 @@ pub struct Core {
     pub local_dir: PathBuf,
     pub log_dir: PathBuf,
     pub mcp_binary_path: PathBuf,
+    pub is_dev: bool,
     pub db: Db,
-    pub secrets: Secrets,
+    pub secrets: Arc<Secrets>,
     pub device: DeviceIdentity,
     pub codex: Arc<crate::ai::codex::Codex>,
     pub api_streams: crate::ai::dispatch::ApiStreams,
     pub dictionary: crate::dictionary::DictionaryManager,
     pub host: Arc<dyn ShellHost>,
+    pub sync_worker: Arc<SyncWorker>,
     pub(crate) write_queue: OrderedWriteQueue,
+    pub(crate) mcp_notify_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
 impl Core {
@@ -194,9 +198,22 @@ impl Core {
         self.write_queue.flush();
     }
 
-    /// Drain pending library writes and stop child processes before exit.
+    /// Forward host OS wake / resume signals to the background sync worker.
+    /// Fast no-op while sync is disabled (default).
+    pub fn notify_host_resume(&self) {
+        self.sync_worker.notify_host_resume();
+    }
+
+    /// Drain pending library writes (ensuring final reading position is durable
+    /// in SQLite), stop the background sync worker within a bounded timeout,
+    /// drop the `.mcp-notify` watcher, and stop child processes before exit.
     pub fn shutdown(&self) {
         self.flush_pending_writes();
+        self.db.set_local_sync_edit_hook(None);
+        let _ = self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT);
+        if let Ok(mut guard) = self.mcp_notify_watcher.lock() {
+            guard.take();
+        }
         self.codex.shutdown();
     }
 }
@@ -245,12 +262,36 @@ pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>
         schema = db.schema_version(),
     );
 
-    let secrets = Secrets::init(&local_dir)?;
+    let secrets = Arc::new(Secrets::init(&local_dir)?);
     secrets.migrate_from_settings(&db)?;
     crate::ai::migrate_startup(&db, &secrets)?;
 
+    // Single controlled sync worker — strictly dormant (disabled by default) at
+    // boot with zero threads spawned and zero Apple ubiquity queries.
+    let sync_worker = SyncWorker::new_dormant(
+        db.clone(),
+        Arc::clone(&secrets),
+        Arc::clone(&host),
+        config.is_dev,
+    );
+    let edit_worker = Arc::downgrade(&sync_worker);
+    db.set_local_sync_edit_hook(Some(Arc::new(move || {
+        if let Some(worker) = edit_worker.upgrade() {
+            worker.notify_local_edit();
+        }
+    })));
+
     let mcp_notify_path = local_dir.join(".mcp-notify");
-    mcp::notify::spawn_watcher(mcp_notify_path, Arc::clone(&host));
+    let mcp_worker = Arc::downgrade(&sync_worker);
+    let mcp_notify_watcher = mcp::notify::spawn_watcher(
+        mcp_notify_path,
+        Arc::clone(&host),
+        Some(Arc::new(move || {
+            if let Some(worker) = mcp_worker.upgrade() {
+                worker.notify_mcp_change();
+            }
+        })),
+    );
 
     crate::commands::mcp::repair_legacy_mcp_configs(config.is_dev, &config.mcp_binary_path);
 
@@ -264,6 +305,7 @@ pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>
         local_dir,
         log_dir: config.log_dir,
         mcp_binary_path: config.mcp_binary_path,
+        is_dev: config.is_dev,
         db,
         secrets,
         device,
@@ -271,6 +313,8 @@ pub fn boot(config: BootConfig, host: Arc<dyn ShellHost>) -> AppResult<Arc<Core>
         api_streams: Default::default(),
         dictionary,
         host,
+        sync_worker,
         write_queue: OrderedWriteQueue::new(),
+        mcp_notify_watcher: Mutex::new(mcp_notify_watcher),
     }))
 }

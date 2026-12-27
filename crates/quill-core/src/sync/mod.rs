@@ -10,6 +10,9 @@
 //! - `format`: draft versioned offline library wire format and fail-closed validator (M3b).
 //! - `publish`: minimal simulated object provider and resumable publication planner (M3b).
 //! - `icloud_probe`: isolated opt-in macOS ubiquity container resolution check (M4a).
+//! - `icloud`: macOS iCloud Drive adapter behind `SyncObjectProvider` (M4b).
+//! - `worker`: single controlled background sync worker integrated with `Core`
+//!   and host lifecycle (M4b).
 //! - `reconcile`: multi-writer receive, visible SQLite projection, verified
 //!   binary installation, local repair, and safe local-writer pruning (M3c).
 
@@ -17,11 +20,13 @@ pub mod blob;
 pub mod capture;
 pub mod device;
 pub mod format;
+pub mod icloud;
 pub mod icloud_probe;
 pub mod identity;
 pub mod merge;
 pub mod publish;
 pub mod reconcile;
+pub mod worker;
 
 #[cfg(test)]
 mod capture_tests;

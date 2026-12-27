@@ -970,6 +970,7 @@ fn format_error_tag(err: &FormatError) -> &'static str {
     match err {
         FormatError::UnsupportedFormatVersion { .. } => "unsupported_format_version",
         FormatError::UnsupportedProtectionMode { .. } => "unsupported_protection_mode",
+        FormatError::ProtectionModeMismatch { .. } => "protection_mode_mismatch",
         FormatError::InvalidUtf8 => "invalid_utf8",
         FormatError::MetadataObjectTooLarge { .. } => "metadata_object_too_large",
         FormatError::JsonDepthExceeded { .. } => "json_depth_exceeded",
@@ -1470,4 +1471,207 @@ fn verify_blob_bytes_rejects_sqlite_db_wal_and_journal_headers_even_when_digest_
             "expected ForbiddenDatabaseBlob for {label}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn provider_managed_runtime_mode_separation_and_disclosure_constants() {
+    use crate::sync::publish::{validate_protection_mode_for_runtime, PublishError, PublicationRuntimeMode};
+
+    assert_eq!(ProtectionMode::ProviderManaged.as_str(), "provider_managed");
+    assert_eq!(
+        ProtectionMode::UnencryptedTestDraft.as_str(),
+        "unencrypted_test_draft"
+    );
+    assert!(PROVIDER_MANAGED_DISCLOSURE_ID.contains("provider_managed"));
+    assert!(
+        PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("does not encrypt")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("books")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("covers")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("notes")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("chats")
+    );
+
+    // OfflineSimulator accepts ONLY UnencryptedTestDraft (rejects ProviderManaged).
+    assert!(validate_protection_mode_for_runtime(
+        ProtectionMode::UnencryptedTestDraft,
+        PublicationRuntimeMode::OfflineSimulator,
+    )
+    .is_ok());
+    assert!(matches!(
+        validate_protection_mode_for_runtime(
+            ProtectionMode::ProviderManaged,
+            PublicationRuntimeMode::OfflineSimulator,
+        ),
+        Err(PublishError::ProductionProtectionModeRejectedInSimulator)
+    ));
+
+    // Production accepts ONLY ProviderManaged (rejects UnencryptedTestDraft).
+    assert!(validate_protection_mode_for_runtime(
+        ProtectionMode::ProviderManaged,
+        PublicationRuntimeMode::Production,
+    )
+    .is_ok());
+    assert!(matches!(
+        validate_protection_mode_for_runtime(
+            ProtectionMode::UnencryptedTestDraft,
+            PublicationRuntimeMode::Production,
+        ),
+        Err(PublishError::DraftProtectionModeRejectedOutsideSimulator)
+    ));
+}
+
+#[test]
+fn checked_in_positive_v2_provider_managed_fixtures_verify_exact_bytes_and_states() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sync/format_fixtures/v2_provider_managed/cases");
+    let mut case_dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .expect("format_fixtures/v2_provider_managed/cases directory must exist")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    case_dirs.sort();
+    assert_eq!(
+        case_dirs.len(),
+        2,
+        "expected 2 checked-in positive provider_managed cases"
+    );
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    for case_dir in case_dirs {
+        let case_json = fs::read_to_string(case_dir.join("case.json")).unwrap();
+        let case: PositiveFixtureCase = serde_json::from_str(&case_json).unwrap();
+        let library = LibraryId::parse(&case.library_id).unwrap();
+
+        let objects_dir = case_dir.join("objects");
+        let mut actual_files = BTreeSet::new();
+        collect_files_recursive(&objects_dir, &objects_dir, &mut actual_files);
+        let expected_files: BTreeSet<String> =
+            case.objects.iter().map(|o| o.file.clone()).collect();
+        assert_eq!(actual_files, expected_files, "membership mismatch in {}", case.id);
+
+        let mut object_bytes: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+        for obj in &case.objects {
+            let key = ObjectKey::parse(&obj.object_key).unwrap();
+            let file_path = objects_dir.join(&obj.file);
+            let rel_repo_path = file_path.strip_prefix(repo_root).unwrap().to_str().unwrap();
+            assert!(
+                rel_repo_path.len() < 180,
+                "fixture path too long for Windows portability ({} chars): {rel_repo_path}",
+                rel_repo_path.len()
+            );
+            let bytes = fs::read(&file_path).unwrap();
+            assert_eq!(bytes.len() as u64, obj.byte_length);
+            assert_eq!(Sha256Digest::from_bytes(&bytes).as_prefixed_str(), obj.digest);
+            if !matches!(key, ObjectKey::Blob { .. }) {
+                assert_canonical_sorted_keys(&bytes);
+            }
+            assert!(object_bytes.insert(key, bytes).is_none());
+        }
+
+        let mut latest_by_writer: BTreeMap<WriterId, ReplicaState> = BTreeMap::new();
+        for gen_exp in &case.generations {
+            let writer = validate_writer_id_canonical(&gen_exp.writer_id).unwrap();
+            let manifest_key = ObjectKey::parse(&gen_exp.manifest_key).unwrap();
+            let manifest_bytes = object_bytes.get(&manifest_key).unwrap();
+            let reconstructed = reconstruct_writer_generation(
+                &library,
+                Some(writer),
+                &manifest_key,
+                manifest_bytes,
+                |k| object_bytes.get(k).cloned(),
+            )
+            .unwrap();
+            assert_eq!(
+                reconstructed.manifest.protection_mode,
+                ProtectionMode::ProviderManaged
+            );
+            assert_eq!(reconstructed.manifest.generation, gen_exp.generation);
+            assert_eq!(reconstructed.state, gen_exp.expected_state);
+            assert_eq!(reconstructed.state.project(), gen_exp.expected_projection);
+
+            for blob_ref in &reconstructed.manifest.blobs {
+                let raw = object_bytes.get(&blob_ref.object_key).unwrap();
+                verify_blob_bytes(&library, blob_ref, &blob_ref.object_key, raw).unwrap();
+            }
+
+            let reencoded = encode_writer_generation_with_mode(
+                &library,
+                writer,
+                gen_exp.generation,
+                &gen_exp.expected_state,
+                ProtectionMode::ProviderManaged,
+            )
+            .unwrap();
+            assert_eq!(reencoded.manifest_key, manifest_key);
+            assert_eq!(reencoded.manifest_bytes, *manifest_bytes);
+            for chunk in &reencoded.chunks {
+                let on_disk = object_bytes.get(&chunk.chunk_ref.object_key).unwrap();
+                assert_eq!(chunk.bytes, *on_disk);
+            }
+
+            latest_by_writer.insert(writer, reconstructed.state);
+        }
+
+        if let Some(expected_merged) = &case.expected_merged_state {
+            let mut merged = ReplicaState::new();
+            for state in latest_by_writer.values() {
+                merged.merge_into(state).unwrap();
+            }
+            assert_eq!(merged, *expected_merged);
+            if let Some(expected_proj) = &case.expected_merged_projection {
+                assert_eq!(merged.project(), *expected_proj);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_in_negative_v2_provider_managed_fixtures_fail_closed() {
+    let neg_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sync/format_fixtures/v2_provider_managed/negative");
+    let manifest_raw = fs::read_to_string(neg_dir.join("cases.json")).unwrap();
+    let manifest: NegativeFixturesManifest = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest.cases.len(), 4);
+
+    let files_dir = neg_dir.join("files");
+    let mut referenced_files: BTreeSet<String> = BTreeSet::new();
+    for case in &manifest.cases {
+        let library = LibraryId::parse(&case.library_id).unwrap();
+        let writer = validate_writer_id_canonical(&case.writer_id).unwrap();
+        referenced_files.insert(case.manifest_file.clone());
+        for rel in case.extra_objects.values() {
+            referenced_files.insert(rel.clone());
+        }
+        let manifest_key = ObjectKey::parse(&case.manifest_key).unwrap();
+        let manifest_bytes = fs::read(files_dir.join(&case.manifest_file)).unwrap();
+        let mut chunks = BTreeMap::new();
+        for (key_str, rel_file) in &case.extra_objects {
+            let key = ObjectKey::parse(key_str).unwrap();
+            let bytes = fs::read(files_dir.join(rel_file)).unwrap();
+            chunks.insert(key, bytes);
+        }
+        let err = reconstruct_writer_generation(
+            &library,
+            Some(writer),
+            &manifest_key,
+            &manifest_bytes,
+            |k| chunks.get(k).cloned(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format_error_tag(&err),
+            case.expected_error_tag,
+            "negative case {} returned unexpected error: {err:?}",
+            case.id
+        );
+    }
+
+    let mut actual_files = BTreeSet::new();
+    collect_files_recursive(&files_dir, &files_dir, &mut actual_files);
+    assert_eq!(actual_files, referenced_files);
 }
