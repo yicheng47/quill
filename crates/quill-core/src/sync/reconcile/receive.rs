@@ -3,6 +3,7 @@
 //! download-queue commit (#370 M3c).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -19,10 +20,11 @@ use crate::sync::format::{
 use crate::sync::identity::{load_local_state_opt_on, rotate_writer_identity_with};
 use crate::sync::merge::{ReplicaState, WriterId};
 use crate::sync::publish::{
-    compute_state_fingerprint, delete_staged_rows_in_tx, detect_relayed_writer_fork,
-    ensure_no_live_unsuperseded_abandoned_manifest, is_exact_staged_manifest_in_flight,
-    load_staged_generation_summary_on, load_writer_confirmed_ceiling_and_abandoned_on,
-    merge_remote_branch_in_tx, observe_and_confirm_staged, pause_destination_unsupported,
+    check_not_aborted, compute_state_fingerprint, delete_staged_rows_in_tx,
+    detect_relayed_writer_fork, ensure_no_live_unsuperseded_abandoned_manifest,
+    is_exact_staged_manifest_in_flight, load_staged_generation_summary_on,
+    load_writer_confirmed_ceiling_and_abandoned_on, merge_remote_branch_in_tx,
+    observe_and_confirm_staged_with_abort, pause_destination_unsupported,
     plan_remote_compatibility_and_forks, record_abandoned_receipt_in_tx, record_remote_blobs_in_tx,
     remove_owned_pinned_files, replica_state_is_empty, validate_protection_mode_for_runtime,
     verify_active_binding_on, BindingToken, ConfirmOutcome, DestinationKey, DurablePublishError,
@@ -379,7 +381,8 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 Ok(c) => c,
                 Err(
                     err @ (FormatError::UnsupportedFormatVersion { .. }
-                    | FormatError::UnsupportedProtectionMode { .. }),
+                    | FormatError::UnsupportedProtectionMode { .. }
+                    | FormatError::ProtectionModeMismatch { .. }),
                 ) => {
                     let detail = err.to_string();
                     pause_destination_unsupported(db, token, &detail)?;
@@ -390,6 +393,19 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 }
                 Err(other) => return Err(ReconcileError::Format(other)),
             };
+            if chunk.protection_mode != new_manifest.protection_mode {
+                let err = FormatError::ProtectionModeMismatch {
+                    object_key: rs_ref.object_key.as_str(),
+                    expected: new_manifest.protection_mode,
+                    actual: chunk.protection_mode,
+                };
+                let detail = err.to_string();
+                pause_destination_unsupported(db, token, &detail)?;
+                return Err(ReconcileError::RemoteFormatUnsupported {
+                    object_key: rs_ref.object_key.as_str(),
+                    detail,
+                });
+            }
             delta.reading_states = chunk.reading_states;
         }
     }
@@ -421,7 +437,8 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 Ok(c) => c,
                 Err(
                     err @ (FormatError::UnsupportedFormatVersion { .. }
-                    | FormatError::UnsupportedProtectionMode { .. }),
+                    | FormatError::UnsupportedProtectionMode { .. }
+                    | FormatError::ProtectionModeMismatch { .. }),
                 ) => {
                     let detail = err.to_string();
                     pause_destination_unsupported(db, token, &detail)?;
@@ -432,6 +449,19 @@ fn try_delta_chunk_reconstruct<P: SyncObjectProvider>(
                 }
                 Err(other) => return Err(ReconcileError::Format(other)),
             };
+            if chunk.protection_mode != new_manifest.protection_mode {
+                let err = FormatError::ProtectionModeMismatch {
+                    object_key: ann_ref.object_key.as_str(),
+                    expected: new_manifest.protection_mode,
+                    actual: chunk.protection_mode,
+                };
+                let detail = err.to_string();
+                pause_destination_unsupported(db, token, &detail)?;
+                return Err(ReconcileError::RemoteFormatUnsupported {
+                    object_key: ann_ref.object_key.as_str(),
+                    detail,
+                });
+            }
             delta.highlights = chunk.highlights;
             delta.bookmarks = chunk.bookmarks;
             delta.vocab_words = chunk.vocab_words;
@@ -591,7 +621,8 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             Ok(m) => m,
             Err(
                 err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
+                | FormatError::UnsupportedProtectionMode { .. }
+                | FormatError::ProtectionModeMismatch { .. }),
             ) => {
                 let detail = err.to_string();
                 pause_destination_unsupported(db, token, &detail)?;
@@ -602,8 +633,16 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             }
             Err(other) => return Err(ReconcileError::Format(other)),
         };
-        validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
-            .map_err(DurablePublishError::from)?;
+        if let Err(err) =
+            validate_protection_mode_for_runtime(manifest.protection_mode, runtime_mode)
+        {
+            let detail = err.to_string();
+            pause_destination_unsupported(db, token, &detail)?;
+            return Err(ReconcileError::RemoteFormatUnsupported {
+                object_key: manifest_key.as_str(),
+                detail,
+            });
+        }
 
         // Try delta-chunk fast path first when prior verified manifest matches
         // catalog/chats/blobs unchanged and no precarious books exist.
@@ -683,7 +722,8 @@ fn evaluate_peer_writer<P: SyncObjectProvider>(
             }
             Err(
                 err @ (FormatError::UnsupportedFormatVersion { .. }
-                | FormatError::UnsupportedProtectionMode { .. }),
+                | FormatError::UnsupportedProtectionMode { .. }
+                | FormatError::ProtectionModeMismatch { .. }),
             ) => {
                 let detail = err.to_string();
                 pause_destination_unsupported(db, token, &detail)?;
@@ -1336,6 +1376,7 @@ fn adjust_assets_for_racing_local_imports(
 /// branch (including prior writers), and atomically commit rotation (if
 /// needed) + history merges + visible SQLite projection + receipts + download
 /// queue in ONE `BEGIN IMMEDIATE` transaction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
     db: &Db,
     token: &BindingToken,
@@ -1343,8 +1384,10 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
     provider: &P,
     observed_account_id: Option<&str>,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
 ) -> ReconcileResult<ReceiveOutcome> {
+    check_not_aborted(abort_flag)?;
     if let Some(observed) = observed_account_id {
         if observed != token.destination.account_id {
             return Err(ReconcileError::Publish(
@@ -1361,8 +1404,14 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
         //    NEVER commits remote branch merges or rotations before projection!
         //    Isolates transient errors on unrelated peer manifests so healthy
         //    peers still receive while unsafe local publication stays blocked.
-        let mut planned =
-            plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, true)?;
+        let mut planned = plan_remote_compatibility_and_forks(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            true,
+            abort_flag,
+        )?;
 
         // 2. Credit our own already-confirmed active staged generation BEFORE
         //    inspecting remote peers for relayed forks.
@@ -1372,15 +1421,24 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
             load_staged_generation_summary_on(&conn, &token.destination)?.is_some()
         };
         if has_active_staged {
-            if let ConfirmOutcome::GenerationConflict { .. } = observe_and_confirm_staged(
-                db,
-                token,
-                runtime_mode,
-                provider,
-                observed_account_id,
-            )? {
-                planned =
-                    plan_remote_compatibility_and_forks(db, token, runtime_mode, provider, true)?;
+            if let ConfirmOutcome::GenerationConflict { .. } =
+                observe_and_confirm_staged_with_abort(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    observed_account_id,
+                    abort_flag,
+                )?
+            {
+                planned = plan_remote_compatibility_and_forks(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    true,
+                    abort_flag,
+                )?;
             }
         }
         let current_writer = planned.active_writer;
@@ -1706,6 +1764,8 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                     |tx, _rotated, _prev, tx_now| {
                         ensure_reconcile_schema_ready_on(tx)
                             .map_err(|e| AppError::Other(e.to_string()))?;
+                        check_not_aborted(abort_flag)
+                            .map_err(|e| AppError::Other(e.to_string()))?;
                         verify_active_binding_on(tx, token, runtime_mode)
                             .map_err(|e| AppError::Other(e.to_string()))?;
                         if let Some(existing_staged) =
@@ -1801,6 +1861,8 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                                 token.destination.library_id.as_str(),
                             ],
                         )?;
+                        check_not_aborted(abort_flag)
+                            .map_err(|e| AppError::Other(e.to_string()))?;
                         Ok((apply_res, queued, retired, retired_dl))
                     },
                 )?;
@@ -1888,6 +1950,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
             &local_assets,
             synced_fp_after.as_ref(),
             now,
+            abort_flag,
         );
 
         match tx_outcome {
@@ -1946,6 +2009,7 @@ fn commit_receive_in_tx(
     local_assets: &LocalAssetInspection,
     synced_fp_after: Option<&Sha256Digest>,
     now: i64,
+    abort_flag: Option<&AtomicBool>,
 ) -> ReconcileResult<(super::project::ProjectionApplyResult, usize, Vec<String>)> {
     let mut conn = db
         .conn
@@ -1953,6 +2017,7 @@ fn commit_receive_in_tx(
         .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_reconcile_schema_ready_on(&tx)?;
+    check_not_aborted(abort_flag)?;
     let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
 
     let current_local_meta = load_local_state_opt_on(&tx)?
@@ -2067,6 +2132,7 @@ fn commit_receive_in_tx(
         }
     }
 
+    check_not_aborted(abort_flag)?;
     tx.commit()?;
     Ok((apply_res, queued, retired_downloads))
 }

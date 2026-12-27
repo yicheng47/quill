@@ -223,11 +223,13 @@ class MockFoliateView extends HTMLElement {
   lastLocation = null;
   open = async (file?: unknown) => {
     await testState.viewOpen(file);
-    this.renderer = {
-      setAttribute: vi.fn(),
-      setStyles: vi.fn(),
-      getContents: () => [],
-    };
+    if (!this.renderer) {
+      this.renderer = {
+        setAttribute: vi.fn(),
+        setStyles: vi.fn(),
+        getContents: () => [],
+      };
+    }
   };
   init = testState.viewInit;
   goTo = testState.viewGoTo;
@@ -2005,6 +2007,131 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       5,
       "epubcfi(/6/4!/4/8)",
       false,
+    );
+
+    // 3. One-page chapter turn in foliate-js (paginator.js:995-1014):
+    // `view.load()` updates `#index` and fires `onExpand -> #scrollToAnchor`
+    // (`reason = "anchor"`) at chapter 2's CFI BEFORE `scrollToAnchor(0)`
+    // emits `reason = "navigation"` at that exact SAME chapter 2 CFI.
+    // The `"anchor"` stays initialLayout = true, the immediately following
+    // `"navigation"` MUST be initialLayout = false, and a later `"anchor"`
+    // reflow MUST stay initialLayout = true.
+    await act(async () => {
+      root.unmount();
+    });
+    testState.updateReadingProgress.mockClear();
+    testState.getBook.mockResolvedValue({
+      id: "epub-chapter-turn-1",
+      title: "One-Page Chapter EPUB",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/chapter-turn.epub",
+      pages: 8,
+      progress: 0,
+      status: "unread",
+      current_cfi: null,
+      available: true,
+    });
+
+    let paginatorEl: HTMLDivElement | null = null;
+    testState.viewOpen.mockImplementationOnce(async () => {
+      const viewEl2 = container.querySelector("foliate-view") as MockFoliateView;
+      const paginator = document.createElement("div");
+      Object.assign(paginator, {
+        setAttribute: vi.fn(),
+        setStyles: vi.fn(),
+        getContents: () => [],
+      });
+      paginatorEl = paginator;
+      viewEl2.renderer = paginator as unknown as MockFoliateView["renderer"];
+      // Mirrors public/foliate-js/view.js:268 + #onRelocate stripping `reason`.
+      paginator.addEventListener("relocate", (ev: Event) => {
+        const d = (ev as CustomEvent).detail;
+        viewEl2.dispatchEvent(
+          new CustomEvent("relocate", {
+            detail: { fraction: d.fraction, cfi: d.cfi },
+          }),
+        );
+      });
+    });
+    testState.viewInit.mockImplementationOnce(async () => {
+      paginatorEl!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0, cfi: "epubcfi(/6/2!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+
+    root = createRoot(container);
+    await renderReader("/reader/epub-chapter-turn-1");
+    await flushAsync();
+
+    // Init relocate at chapter 1 is tagged initialLayout = true.
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-chapter-turn-1",
+      0,
+      "epubcfi(/6/2!/4/2)",
+      true,
+    );
+
+    // Unreasoned duplicate relocate at initial chapter 1 CFI stays initialLayout = true.
+    await act(async () => {
+      paginatorEl!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0, cfi: "epubcfi(/6/2!/4/2)" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-chapter-turn-1",
+      0,
+      "epubcfi(/6/2!/4/2)",
+      true,
+    );
+
+    // Chapter 2 `onExpand` emits `"anchor"` at chapter 2 13% CFI BEFORE explicit navigation.
+    await act(async () => {
+      paginatorEl!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.13, cfi: "epubcfi(/6/4!/4/2)", reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-chapter-turn-1",
+      13,
+      "epubcfi(/6/4!/4/2)",
+      true,
+    );
+
+    // Immediately following `"navigation"` to that exact SAME chapter 2 13% CFI MUST persist (false)!
+    await act(async () => {
+      paginatorEl!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.13, cfi: "epubcfi(/6/4!/4/2)", reason: "navigation" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-chapter-turn-1",
+      13,
+      "epubcfi(/6/4!/4/2)",
+      false,
+    );
+
+    // Later reflow (`"anchor"`) on chapter 2 stays initialLayout = true.
+    await act(async () => {
+      paginatorEl!.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.13, cfi: "epubcfi(/6/4!/4/2)", reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenLastCalledWith(
+      "epub-chapter-turn-1",
+      13,
+      "epubcfi(/6/4!/4/2)",
+      true,
     );
   });
 });

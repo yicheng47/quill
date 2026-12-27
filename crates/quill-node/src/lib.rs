@@ -190,8 +190,16 @@ impl QuillCore {
         self.inner.log_dir.to_string_lossy().into_owned()
     }
 
-    /// Flush queued library writes and stop child processes such as the Codex
-    /// app server before the desktop app exits.
+    /// Notify the background sync worker that the host machine woke from sleep
+    /// or resumed. Fast no-op while library sync is disabled (the default).
+    #[napi]
+    pub fn notify_host_resume(&self) {
+        self.inner.notify_host_resume();
+    }
+
+    /// Flush queued library writes, stop the sync worker within a bounded
+    /// timeout, and stop child processes such as the Codex app server before
+    /// the desktop app exits.
     #[napi]
     pub fn shutdown(&self) {
         self.inner.shutdown();
@@ -293,6 +301,31 @@ mod tests {
             roots.iter().all(|r| !r.contains("Mobile Documents")),
             "media roots must not include iCloud Mobile Documents: {roots:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_by_default_boot_host_resume_and_bounded_shutdown_are_safe_noops() {
+        let dir = TempDir::new().unwrap();
+        let config = BootConfig {
+            app_data_base_dir: dir.path().join("appdata"),
+            log_dir: dir.path().join("logs"),
+            is_dev: true,
+            mcp_binary_path: dir.path().join("quill-mcp"),
+            pdfium_path: None,
+            dict_path: None,
+        };
+        let core = boot_blocking(config, Arc::new(NoopHost)).await.unwrap();
+        assert!(!core.sync_worker.is_active());
+        assert_eq!(
+            core.sync_worker.status().state,
+            quill_core::sync::worker::WorkerState::Disabled
+        );
+
+        // Resume wakeup and shutdown must be fast, safe no-ops while sync is disabled.
+        core.notify_host_resume();
+        assert!(!core.sync_worker.is_active());
+        assert_eq!(core.sync_worker.status().completed_passes, 0);
+        core.shutdown();
     }
 
     #[tokio::test]

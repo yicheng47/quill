@@ -2364,7 +2364,7 @@ where
         let now = chrono::Utc::now().timestamp_millis();
 
         enum Outcome<T> {
-            Done(T),
+            Done(T, bool),
             RetryIdentity,
         }
 
@@ -2378,12 +2378,18 @@ where
             }
             let mut ctx = SyncTxContext::new(state, now);
             let out = f(tx, &mut ctx)?;
+            let recorded_dirty = ctx.state_dirty;
             ctx.flush(tx)?;
-            Ok(Outcome::Done(out))
+            Ok(Outcome::Done(out, recorded_dirty))
         })?;
 
         match res {
-            Outcome::Done(val) => return Ok(val),
+            Outcome::Done(val, recorded_dirty) => {
+                if recorded_dirty {
+                    db.notify_local_sync_edit();
+                }
+                return Ok(val);
+            }
             Outcome::RetryIdentity => {
                 if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(10));

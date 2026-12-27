@@ -1,0 +1,2275 @@
+{
+  "description" : "Compact Swift-generated provider_managed v2 fixture covering EPUB/PDF books, cover, reading states, competing NFC/NFD notes, bookmarks, vocab, collections, chats, and edits from both writers for reciprocal Rust M4b comparison.",
+  "expected_merged_projection" : {
+    "bookmarks" : {
+      "bm-managed-01" : {
+        "book_id" : "book-pdf-managed-02",
+        "cfi" : "pdf:v1:p12",
+        "created_at" : 1700000004000,
+        "id" : "bm-managed-01",
+        "label" : "Key theorem"
+      }
+    },
+    "books" : {
+      "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+        "author" : "Ursula K. Le Guin",
+        "cover_ref" : {
+          "byte_length" : 40,
+          "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+          "media_type" : "image/png"
+        },
+        "created_at" : 1700000001000,
+        "description" : "Raw NFC café and NFD café",
+        "file_ref" : {
+          "byte_length" : 44,
+          "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+          "media_type" : "application/epub+zip"
+        },
+        "format" : "epub",
+        "genre" : "Fiction",
+        "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "title" : "Café — 日本語読書 📖"
+      },
+      "book-pdf-managed-02" : {
+        "author" : "Leslie Lamport",
+        "cover_ref" : null,
+        "created_at" : 1700000002000,
+        "description" : null,
+        "file_ref" : {
+          "byte_length" : 81,
+          "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+          "media_type" : "application/pdf"
+        },
+        "format" : "pdf",
+        "genre" : "Systems",
+        "id" : "book-pdf-managed-02",
+        "title" : "Distributed Sync Notes"
+      }
+    },
+    "chat_messages" : {
+      "msg-managed-01" : {
+        "chat_id" : "chat-managed-01",
+        "content" : "Summarize café theme",
+        "context" : null,
+        "created_at" : 1700000008000,
+        "id" : "msg-managed-01",
+        "metadata" : null,
+        "order" : 1,
+        "role" : "user"
+      },
+      "msg-managed-02" : {
+        "chat_id" : "chat-managed-01",
+        "content" : "Summary from Writer B 📖",
+        "context" : null,
+        "created_at" : 1700000009000,
+        "id" : "msg-managed-02",
+        "metadata" : null,
+        "order" : 2,
+        "role" : "assistant"
+      }
+    },
+    "chats" : {
+      "chat-managed-01" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "created_at" : 1700000007000,
+        "id" : "chat-managed-01",
+        "last_message" : "Summary from Writer B 📖",
+        "last_message_id" : "msg-managed-02",
+        "message_count" : 2,
+        "message_ids" : [
+          "msg-managed-01",
+          "msg-managed-02"
+        ],
+        "metadata" : null,
+        "model" : "gpt-4o",
+        "pinned" : true,
+        "title" : "Chapter 1 Discussion"
+      }
+    },
+    "collection_memberships" : [
+      {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "collection_id" : "col-managed-01"
+      }
+    ],
+    "collection_order" : [
+      "col-managed-01"
+    ],
+    "collections" : {
+      "col-managed-01" : {
+        "book_ids" : [
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F"
+        ],
+        "created_at" : 1700000006000,
+        "id" : "col-managed-01",
+        "name" : "Favorites — 收藏",
+        "sort_order" : 1
+      }
+    },
+    "content_refs" : [
+      {
+        "byte_length" : 40,
+        "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+        "media_type" : "image/png"
+      },
+      {
+        "byte_length" : 44,
+        "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+        "media_type" : "application/epub+zip"
+      },
+      {
+        "byte_length" : 81,
+        "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+        "media_type" : "application/pdf"
+      }
+    ],
+    "highlights" : {
+      "hl-managed-01" : {
+        "color" : "blue",
+        "has_note_conflict" : true,
+        "note" : "Writer B note: café",
+        "note_variants" : [
+          {
+            "authors" : [
+              {
+                "counter" : 1,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              }
+            ],
+            "value" : "Writer B note: café"
+          },
+          {
+            "authors" : [
+              {
+                "counter" : 27,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              }
+            ],
+            "value" : "Writer A note: café"
+          }
+        ]
+      }
+    },
+    "reading_states" : {
+      "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+        "alternates" : [
+
+        ],
+        "has_conflict" : false,
+        "projected" : {
+          "locator" : "epubcfi(/6/8!/4/2/café)",
+          "progress" : 68,
+          "status" : "reading"
+        },
+        "projected_authors" : [
+          {
+            "counter" : 3,
+            "writer" : "20000000-0000-4000-8000-0000000000b2"
+          }
+        ]
+      },
+      "book-pdf-managed-02" : {
+        "alternates" : [
+
+        ],
+        "has_conflict" : false,
+        "projected" : {
+          "locator" : "pdf:v1:p12",
+          "progress" : 100,
+          "status" : "finished"
+        },
+        "projected_authors" : [
+          {
+            "counter" : 4,
+            "writer" : "20000000-0000-4000-8000-0000000000b2"
+          }
+        ]
+      }
+    },
+    "suppressed_entities" : [
+
+    ],
+    "unresolved_children" : [
+
+    ],
+    "vocab_words" : {
+      "vw-managed-01" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "cfi" : "epubcfi(/6/4!/4/4)",
+        "context_explanation" : null,
+        "context_sentence" : "A matter of shifgrethor.",
+        "created_at" : 1700000005000,
+        "definition" : "prestige or shadow",
+        "id" : "vw-managed-01",
+        "mastery" : "mastered",
+        "next_review_at" : 1700172800000,
+        "review_count" : 2,
+        "word" : "shifgrethor"
+      }
+    }
+  },
+  "expected_merged_state" : {
+    "bookmarks" : {
+      "bm-managed-01" : {
+        "book_id" : "book-pdf-managed-02",
+        "cfi" : "pdf:v1:p12",
+        "created_at" : 1700000004000,
+        "id" : "bm-managed-01",
+        "label" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 15,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Key theorem"
+            }
+          ]
+        },
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 14,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "books" : {
+      "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 3,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Ursula K. Le Guin"
+            }
+          ]
+        },
+        "cover_ref" : {
+          "byte_length" : 40,
+          "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+          "media_type" : "image/png"
+        },
+        "created_at" : 1700000001000,
+        "description" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 4,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Raw NFC café and NFD café"
+            }
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 44,
+          "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+          "media_type" : "application/epub+zip"
+        },
+        "format" : "epub",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 5,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Fiction"
+            }
+          ]
+        },
+        "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 1,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 2,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Café — 日本語読書 📖"
+            }
+          ]
+        }
+      },
+      "book-pdf-managed-02" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 9,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Leslie Lamport"
+            }
+          ]
+        },
+        "cover_ref" : null,
+        "created_at" : 1700000002000,
+        "description" : {
+          "candidates" : [
+
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 81,
+          "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+          "media_type" : "application/pdf"
+        },
+        "format" : "pdf",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 10,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Systems"
+            }
+          ]
+        },
+        "id" : "book-pdf-managed-02",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 7,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 8,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Distributed Sync Notes"
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages" : {
+      "msg-managed-01" : {
+        "chat_id" : "chat-managed-01",
+        "content" : "Summarize café theme",
+        "context" : null,
+        "created_at" : 1700000008000,
+        "id" : "msg-managed-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 26,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "metadata" : null,
+        "order" : 1,
+        "role" : "user"
+      },
+      "msg-managed-02" : {
+        "chat_id" : "chat-managed-01",
+        "content" : "Summary from Writer B 📖",
+        "context" : null,
+        "created_at" : 1700000009000,
+        "id" : "msg-managed-02",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 6,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "metadata" : null,
+        "order" : 2,
+        "role" : "assistant"
+      }
+    },
+    "chats" : {
+      "chat-managed-01" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "created_at" : 1700000007000,
+        "id" : "chat-managed-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 23,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "metadata" : null,
+        "model" : "gpt-4o",
+        "pinned" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 25,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : true
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 24,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Chapter 1 Discussion"
+            }
+          ]
+        }
+      }
+    },
+    "collection_memberships" : {
+      "col-managed-01" : {
+        "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+          "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+          "collection_id" : "col-managed-01",
+          "state" : {
+            "candidates" : [
+              {
+                "author" : {
+                  "counter" : 22,
+                  "writer" : "10000000-0000-4000-8000-0000000000a1"
+                },
+                "supersedes" : {
+
+                },
+                "value" : "present"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "collections" : {
+      "col-managed-01" : {
+        "created_at" : 1700000006000,
+        "id" : "col-managed-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 19,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "name" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 20,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Favorites — 收藏"
+            }
+          ]
+        },
+        "sort_order" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 21,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : 1
+            }
+          ]
+        }
+      }
+    },
+    "highlights" : {
+      "hl-managed-01" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "cfi_range" : "epubcfi(/6/4!/4/2/1:0,/4/2/1:18)",
+        "color" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 2,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+                "10000000-0000-4000-8000-0000000000a1" : 13
+              },
+              "value" : "blue"
+            }
+          ]
+        },
+        "created_at" : 1700000003000,
+        "id" : "hl-managed-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 12,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "note" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 1,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Writer B note: café"
+            },
+            {
+              "author" : {
+                "counter" : 27,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Writer A note: café"
+            }
+          ]
+        },
+        "text_content" : "Selected text — 読書メモ"
+      }
+    },
+    "reading_states" : {
+      "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 3,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+                "10000000-0000-4000-8000-0000000000a1" : 6
+              },
+              "value" : {
+                "locator" : "epubcfi(/6/8!/4/2/café)",
+                "progress" : 68,
+                "status" : "reading"
+              }
+            }
+          ]
+        }
+      },
+      "book-pdf-managed-02" : {
+        "book_id" : "book-pdf-managed-02",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 4,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+                "10000000-0000-4000-8000-0000000000a1" : 11
+              },
+              "value" : {
+                "locator" : "pdf:v1:p12",
+                "progress" : 100,
+                "status" : "finished"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words" : {
+      "vw-managed-01" : {
+        "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+        "cfi" : "epubcfi(/6/4!/4/4)",
+        "context_explanation" : null,
+        "context_sentence" : "A matter of shifgrethor.",
+        "created_at" : 1700000005000,
+        "definition" : "prestige or shadow",
+        "id" : "vw-managed-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 16,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "reviews" : {
+          "base_count" : 0,
+          "writer_increments" : {
+            "10000000-0000-4000-8000-0000000000a1" : 1,
+            "20000000-0000-4000-8000-0000000000b2" : 1
+          }
+        },
+        "schedule" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 5,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              },
+              "supersedes" : {
+                "10000000-0000-4000-8000-0000000000a1" : 18
+              },
+              "value" : {
+                "mastery" : "mastered",
+                "next_review_at" : 1700172800000
+              }
+            }
+          ]
+        },
+        "word" : "shifgrethor"
+      }
+    }
+  },
+  "format_version" : 2,
+  "generated_by" : "quill-ios-swift",
+  "generations" : [
+    {
+      "expected_projection" : {
+        "bookmarks" : {
+          "bm-managed-01" : {
+            "book_id" : "book-pdf-managed-02",
+            "cfi" : "pdf:v1:p12",
+            "created_at" : 1700000004000,
+            "id" : "bm-managed-01",
+            "label" : "Key theorem"
+          }
+        },
+        "books" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "author" : "Ursula K. Le Guin",
+            "cover_ref" : {
+              "byte_length" : 40,
+              "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+              "media_type" : "image/png"
+            },
+            "created_at" : 1700000001000,
+            "description" : "Raw NFC café and NFD café",
+            "file_ref" : {
+              "byte_length" : 44,
+              "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+              "media_type" : "application/epub+zip"
+            },
+            "format" : "epub",
+            "genre" : "Fiction",
+            "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "title" : "Café — 日本語読書 📖"
+          },
+          "book-pdf-managed-02" : {
+            "author" : "Leslie Lamport",
+            "cover_ref" : null,
+            "created_at" : 1700000002000,
+            "description" : null,
+            "file_ref" : {
+              "byte_length" : 81,
+              "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+              "media_type" : "application/pdf"
+            },
+            "format" : "pdf",
+            "genre" : "Systems",
+            "id" : "book-pdf-managed-02",
+            "title" : "Distributed Sync Notes"
+          }
+        },
+        "chat_messages" : {
+          "msg-managed-01" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summarize café theme",
+            "context" : null,
+            "created_at" : 1700000008000,
+            "id" : "msg-managed-01",
+            "metadata" : null,
+            "order" : 1,
+            "role" : "user"
+          }
+        },
+        "chats" : {
+          "chat-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "created_at" : 1700000007000,
+            "id" : "chat-managed-01",
+            "last_message" : "Summarize café theme",
+            "last_message_id" : "msg-managed-01",
+            "message_count" : 1,
+            "message_ids" : [
+              "msg-managed-01"
+            ],
+            "metadata" : null,
+            "model" : "gpt-4o",
+            "pinned" : true,
+            "title" : "Chapter 1 Discussion"
+          }
+        },
+        "collection_memberships" : [
+          {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "collection_id" : "col-managed-01"
+          }
+        ],
+        "collection_order" : [
+          "col-managed-01"
+        ],
+        "collections" : {
+          "col-managed-01" : {
+            "book_ids" : [
+              "E621E1F8-C36C-495A-93FC-0C247A3E6E5F"
+            ],
+            "created_at" : 1700000006000,
+            "id" : "col-managed-01",
+            "name" : "Favorites — 收藏",
+            "sort_order" : 1
+          }
+        },
+        "content_refs" : [
+          {
+            "byte_length" : 40,
+            "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+            "media_type" : "image/png"
+          },
+          {
+            "byte_length" : 44,
+            "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+            "media_type" : "application/epub+zip"
+          },
+          {
+            "byte_length" : 81,
+            "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+            "media_type" : "application/pdf"
+          }
+        ],
+        "highlights" : {
+          "hl-managed-01" : {
+            "color" : "yellow",
+            "has_note_conflict" : false,
+            "note" : "Writer A note: café",
+            "note_variants" : [
+              {
+                "authors" : [
+                  {
+                    "counter" : 27,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  }
+                ],
+                "value" : "Writer A note: café"
+              }
+            ]
+          }
+        },
+        "reading_states" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "alternates" : [
+
+            ],
+            "has_conflict" : false,
+            "projected" : {
+              "locator" : "epubcfi(/6/4!/4/2/café)",
+              "progress" : 32,
+              "status" : "reading"
+            },
+            "projected_authors" : [
+              {
+                "counter" : 6,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              }
+            ]
+          },
+          "book-pdf-managed-02" : {
+            "alternates" : [
+
+            ],
+            "has_conflict" : false,
+            "projected" : {
+              "locator" : "pdf:v1:p12",
+              "progress" : 45,
+              "status" : "reading"
+            },
+            "projected_authors" : [
+              {
+                "counter" : 11,
+                "writer" : "10000000-0000-4000-8000-0000000000a1"
+              }
+            ]
+          }
+        },
+        "suppressed_entities" : [
+
+        ],
+        "unresolved_children" : [
+
+        ],
+        "vocab_words" : {
+          "vw-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi" : "epubcfi(/6/4!/4/4)",
+            "context_explanation" : null,
+            "context_sentence" : "A matter of shifgrethor.",
+            "created_at" : 1700000005000,
+            "definition" : "prestige or shadow",
+            "id" : "vw-managed-01",
+            "mastery" : "learning",
+            "next_review_at" : 1700086400000,
+            "review_count" : 1,
+            "word" : "shifgrethor"
+          }
+        }
+      },
+      "expected_state" : {
+        "bookmarks" : {
+          "bm-managed-01" : {
+            "book_id" : "book-pdf-managed-02",
+            "cfi" : "pdf:v1:p12",
+            "created_at" : 1700000004000,
+            "id" : "bm-managed-01",
+            "label" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 15,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Key theorem"
+                }
+              ]
+            },
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 14,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "books" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "author" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 3,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Ursula K. Le Guin"
+                }
+              ]
+            },
+            "cover_ref" : {
+              "byte_length" : 40,
+              "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+              "media_type" : "image/png"
+            },
+            "created_at" : 1700000001000,
+            "description" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 4,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Raw NFC café and NFD café"
+                }
+              ]
+            },
+            "file_ref" : {
+              "byte_length" : 44,
+              "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+              "media_type" : "application/epub+zip"
+            },
+            "format" : "epub",
+            "genre" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 5,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Fiction"
+                }
+              ]
+            },
+            "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 1,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 2,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Café — 日本語読書 📖"
+                }
+              ]
+            }
+          },
+          "book-pdf-managed-02" : {
+            "author" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 9,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Leslie Lamport"
+                }
+              ]
+            },
+            "cover_ref" : null,
+            "created_at" : 1700000002000,
+            "description" : {
+              "candidates" : [
+
+              ]
+            },
+            "file_ref" : {
+              "byte_length" : 81,
+              "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+              "media_type" : "application/pdf"
+            },
+            "format" : "pdf",
+            "genre" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 10,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Systems"
+                }
+              ]
+            },
+            "id" : "book-pdf-managed-02",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 7,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 8,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Distributed Sync Notes"
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages" : {
+          "msg-managed-01" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summarize café theme",
+            "context" : null,
+            "created_at" : 1700000008000,
+            "id" : "msg-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 26,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "metadata" : null,
+            "order" : 1,
+            "role" : "user"
+          }
+        },
+        "chats" : {
+          "chat-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "created_at" : 1700000007000,
+            "id" : "chat-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 23,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "metadata" : null,
+            "model" : "gpt-4o",
+            "pinned" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 25,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : true
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 24,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Chapter 1 Discussion"
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships" : {
+          "col-managed-01" : {
+            "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+              "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+              "collection_id" : "col-managed-01",
+              "state" : {
+                "candidates" : [
+                  {
+                    "author" : {
+                      "counter" : 22,
+                      "writer" : "10000000-0000-4000-8000-0000000000a1"
+                    },
+                    "supersedes" : {
+
+                    },
+                    "value" : "present"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "collections" : {
+          "col-managed-01" : {
+            "created_at" : 1700000006000,
+            "id" : "col-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 19,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "name" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 20,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Favorites — 收藏"
+                }
+              ]
+            },
+            "sort_order" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 21,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : 1
+                }
+              ]
+            }
+          }
+        },
+        "highlights" : {
+          "hl-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi_range" : "epubcfi(/6/4!/4/2/1:0,/4/2/1:18)",
+            "color" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 13,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "yellow"
+                }
+              ]
+            },
+            "created_at" : 1700000003000,
+            "id" : "hl-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 12,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "note" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 27,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Writer A note: café"
+                }
+              ]
+            },
+            "text_content" : "Selected text — 読書メモ"
+          }
+        },
+        "reading_states" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "position" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 6,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "locator" : "epubcfi(/6/4!/4/2/café)",
+                    "progress" : 32,
+                    "status" : "reading"
+                  }
+                }
+              ]
+            }
+          },
+          "book-pdf-managed-02" : {
+            "book_id" : "book-pdf-managed-02",
+            "position" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 11,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "locator" : "pdf:v1:p12",
+                    "progress" : 45,
+                    "status" : "reading"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words" : {
+          "vw-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi" : "epubcfi(/6/4!/4/4)",
+            "context_explanation" : null,
+            "context_sentence" : "A matter of shifgrethor.",
+            "created_at" : 1700000005000,
+            "definition" : "prestige or shadow",
+            "id" : "vw-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 16,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "reviews" : {
+              "base_count" : 0,
+              "writer_increments" : {
+                "10000000-0000-4000-8000-0000000000a1" : 1
+              }
+            },
+            "schedule" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 18,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+                    "10000000-0000-4000-8000-0000000000a1" : 17
+                  },
+                  "value" : {
+                    "mastery" : "learning",
+                    "next_review_at" : 1700086400000
+                  }
+                }
+              ]
+            },
+            "word" : "shifgrethor"
+          }
+        }
+      },
+      "generation" : 1,
+      "manifest_byte_length" : 2176,
+      "manifest_digest" : "sha256:355192ab6f92e008d307a3510b97d4aa5a400adf77c45a78becb8b0751ecb00c",
+      "manifest_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/manifests/00000000000000000001.json",
+      "writer_id" : "10000000-0000-4000-8000-0000000000a1"
+    },
+    {
+      "expected_projection" : {
+        "bookmarks" : {
+          "bm-managed-01" : {
+            "book_id" : "book-pdf-managed-02",
+            "cfi" : "pdf:v1:p12",
+            "created_at" : 1700000004000,
+            "id" : "bm-managed-01",
+            "label" : "Key theorem"
+          }
+        },
+        "books" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "author" : "Ursula K. Le Guin",
+            "cover_ref" : {
+              "byte_length" : 40,
+              "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+              "media_type" : "image/png"
+            },
+            "created_at" : 1700000001000,
+            "description" : "Raw NFC café and NFD café",
+            "file_ref" : {
+              "byte_length" : 44,
+              "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+              "media_type" : "application/epub+zip"
+            },
+            "format" : "epub",
+            "genre" : "Fiction",
+            "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "title" : "Café — 日本語読書 📖"
+          },
+          "book-pdf-managed-02" : {
+            "author" : "Leslie Lamport",
+            "cover_ref" : null,
+            "created_at" : 1700000002000,
+            "description" : null,
+            "file_ref" : {
+              "byte_length" : 81,
+              "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+              "media_type" : "application/pdf"
+            },
+            "format" : "pdf",
+            "genre" : "Systems",
+            "id" : "book-pdf-managed-02",
+            "title" : "Distributed Sync Notes"
+          }
+        },
+        "chat_messages" : {
+          "msg-managed-01" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summarize café theme",
+            "context" : null,
+            "created_at" : 1700000008000,
+            "id" : "msg-managed-01",
+            "metadata" : null,
+            "order" : 1,
+            "role" : "user"
+          },
+          "msg-managed-02" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summary from Writer B 📖",
+            "context" : null,
+            "created_at" : 1700000009000,
+            "id" : "msg-managed-02",
+            "metadata" : null,
+            "order" : 2,
+            "role" : "assistant"
+          }
+        },
+        "chats" : {
+          "chat-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "created_at" : 1700000007000,
+            "id" : "chat-managed-01",
+            "last_message" : "Summary from Writer B 📖",
+            "last_message_id" : "msg-managed-02",
+            "message_count" : 2,
+            "message_ids" : [
+              "msg-managed-01",
+              "msg-managed-02"
+            ],
+            "metadata" : null,
+            "model" : "gpt-4o",
+            "pinned" : true,
+            "title" : "Chapter 1 Discussion"
+          }
+        },
+        "collection_memberships" : [
+          {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "collection_id" : "col-managed-01"
+          }
+        ],
+        "collection_order" : [
+          "col-managed-01"
+        ],
+        "collections" : {
+          "col-managed-01" : {
+            "book_ids" : [
+              "E621E1F8-C36C-495A-93FC-0C247A3E6E5F"
+            ],
+            "created_at" : 1700000006000,
+            "id" : "col-managed-01",
+            "name" : "Favorites — 收藏",
+            "sort_order" : 1
+          }
+        },
+        "content_refs" : [
+          {
+            "byte_length" : 40,
+            "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+            "media_type" : "image/png"
+          },
+          {
+            "byte_length" : 44,
+            "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+            "media_type" : "application/epub+zip"
+          },
+          {
+            "byte_length" : 81,
+            "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+            "media_type" : "application/pdf"
+          }
+        ],
+        "highlights" : {
+          "hl-managed-01" : {
+            "color" : "blue",
+            "has_note_conflict" : false,
+            "note" : "Writer B note: café",
+            "note_variants" : [
+              {
+                "authors" : [
+                  {
+                    "counter" : 1,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  }
+                ],
+                "value" : "Writer B note: café"
+              }
+            ]
+          }
+        },
+        "reading_states" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "alternates" : [
+
+            ],
+            "has_conflict" : false,
+            "projected" : {
+              "locator" : "epubcfi(/6/8!/4/2/café)",
+              "progress" : 68,
+              "status" : "reading"
+            },
+            "projected_authors" : [
+              {
+                "counter" : 3,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              }
+            ]
+          },
+          "book-pdf-managed-02" : {
+            "alternates" : [
+
+            ],
+            "has_conflict" : false,
+            "projected" : {
+              "locator" : "pdf:v1:p12",
+              "progress" : 100,
+              "status" : "finished"
+            },
+            "projected_authors" : [
+              {
+                "counter" : 4,
+                "writer" : "20000000-0000-4000-8000-0000000000b2"
+              }
+            ]
+          }
+        },
+        "suppressed_entities" : [
+
+        ],
+        "unresolved_children" : [
+
+        ],
+        "vocab_words" : {
+          "vw-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi" : "epubcfi(/6/4!/4/4)",
+            "context_explanation" : null,
+            "context_sentence" : "A matter of shifgrethor.",
+            "created_at" : 1700000005000,
+            "definition" : "prestige or shadow",
+            "id" : "vw-managed-01",
+            "mastery" : "mastered",
+            "next_review_at" : 1700172800000,
+            "review_count" : 2,
+            "word" : "shifgrethor"
+          }
+        }
+      },
+      "expected_state" : {
+        "bookmarks" : {
+          "bm-managed-01" : {
+            "book_id" : "book-pdf-managed-02",
+            "cfi" : "pdf:v1:p12",
+            "created_at" : 1700000004000,
+            "id" : "bm-managed-01",
+            "label" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 15,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Key theorem"
+                }
+              ]
+            },
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 14,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "books" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "author" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 3,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Ursula K. Le Guin"
+                }
+              ]
+            },
+            "cover_ref" : {
+              "byte_length" : 40,
+              "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+              "media_type" : "image/png"
+            },
+            "created_at" : 1700000001000,
+            "description" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 4,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Raw NFC café and NFD café"
+                }
+              ]
+            },
+            "file_ref" : {
+              "byte_length" : 44,
+              "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+              "media_type" : "application/epub+zip"
+            },
+            "format" : "epub",
+            "genre" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 5,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Fiction"
+                }
+              ]
+            },
+            "id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 1,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 2,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Café — 日本語読書 📖"
+                }
+              ]
+            }
+          },
+          "book-pdf-managed-02" : {
+            "author" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 9,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Leslie Lamport"
+                }
+              ]
+            },
+            "cover_ref" : null,
+            "created_at" : 1700000002000,
+            "description" : {
+              "candidates" : [
+
+              ]
+            },
+            "file_ref" : {
+              "byte_length" : 81,
+              "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+              "media_type" : "application/pdf"
+            },
+            "format" : "pdf",
+            "genre" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 10,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Systems"
+                }
+              ]
+            },
+            "id" : "book-pdf-managed-02",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 7,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 8,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Distributed Sync Notes"
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages" : {
+          "msg-managed-01" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summarize café theme",
+            "context" : null,
+            "created_at" : 1700000008000,
+            "id" : "msg-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 26,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "metadata" : null,
+            "order" : 1,
+            "role" : "user"
+          },
+          "msg-managed-02" : {
+            "chat_id" : "chat-managed-01",
+            "content" : "Summary from Writer B 📖",
+            "context" : null,
+            "created_at" : 1700000009000,
+            "id" : "msg-managed-02",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 6,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "metadata" : null,
+            "order" : 2,
+            "role" : "assistant"
+          }
+        },
+        "chats" : {
+          "chat-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "created_at" : 1700000007000,
+            "id" : "chat-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 23,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "metadata" : null,
+            "model" : "gpt-4o",
+            "pinned" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 25,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : true
+                }
+              ]
+            },
+            "title" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 24,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Chapter 1 Discussion"
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships" : {
+          "col-managed-01" : {
+            "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+              "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+              "collection_id" : "col-managed-01",
+              "state" : {
+                "candidates" : [
+                  {
+                    "author" : {
+                      "counter" : 22,
+                      "writer" : "10000000-0000-4000-8000-0000000000a1"
+                    },
+                    "supersedes" : {
+
+                    },
+                    "value" : "present"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "collections" : {
+          "col-managed-01" : {
+            "created_at" : 1700000006000,
+            "id" : "col-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 19,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "name" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 20,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Favorites — 收藏"
+                }
+              ]
+            },
+            "sort_order" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 21,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : 1
+                }
+              ]
+            }
+          }
+        },
+        "highlights" : {
+          "hl-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi_range" : "epubcfi(/6/4!/4/2/1:0,/4/2/1:18)",
+            "color" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 2,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+                    "10000000-0000-4000-8000-0000000000a1" : 13
+                  },
+                  "value" : "blue"
+                }
+              ]
+            },
+            "created_at" : 1700000003000,
+            "id" : "hl-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 12,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "note" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 1,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : "Writer B note: café"
+                }
+              ]
+            },
+            "text_content" : "Selected text — 読書メモ"
+          }
+        },
+        "reading_states" : {
+          "E621E1F8-C36C-495A-93FC-0C247A3E6E5F" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "position" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 3,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+                    "10000000-0000-4000-8000-0000000000a1" : 6
+                  },
+                  "value" : {
+                    "locator" : "epubcfi(/6/8!/4/2/café)",
+                    "progress" : 68,
+                    "status" : "reading"
+                  }
+                }
+              ]
+            }
+          },
+          "book-pdf-managed-02" : {
+            "book_id" : "book-pdf-managed-02",
+            "position" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 4,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+                    "10000000-0000-4000-8000-0000000000a1" : 11
+                  },
+                  "value" : {
+                    "locator" : "pdf:v1:p12",
+                    "progress" : 100,
+                    "status" : "finished"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words" : {
+          "vw-managed-01" : {
+            "book_id" : "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+            "cfi" : "epubcfi(/6/4!/4/4)",
+            "context_explanation" : null,
+            "context_sentence" : "A matter of shifgrethor.",
+            "created_at" : 1700000005000,
+            "definition" : "prestige or shadow",
+            "id" : "vw-managed-01",
+            "lifecycle" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 16,
+                    "writer" : "10000000-0000-4000-8000-0000000000a1"
+                  },
+                  "supersedes" : {
+
+                  },
+                  "value" : {
+                    "kind" : "alive"
+                  }
+                }
+              ]
+            },
+            "reviews" : {
+              "base_count" : 0,
+              "writer_increments" : {
+                "10000000-0000-4000-8000-0000000000a1" : 1,
+                "20000000-0000-4000-8000-0000000000b2" : 1
+              }
+            },
+            "schedule" : {
+              "candidates" : [
+                {
+                  "author" : {
+                    "counter" : 5,
+                    "writer" : "20000000-0000-4000-8000-0000000000b2"
+                  },
+                  "supersedes" : {
+                    "10000000-0000-4000-8000-0000000000a1" : 18
+                  },
+                  "value" : {
+                    "mastery" : "mastered",
+                    "next_review_at" : 1700172800000
+                  }
+                }
+              ]
+            },
+            "word" : "shifgrethor"
+          }
+        }
+      },
+      "generation" : 1,
+      "manifest_byte_length" : 2176,
+      "manifest_digest" : "sha256:20a055cad2ba56cbe85e12ada0699b8ed4202fd795fcdfcd7832d0a16a7fdddd",
+      "manifest_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/manifests/00000000000000000001.json",
+      "writer_id" : "20000000-0000-4000-8000-0000000000b2"
+    }
+  ],
+  "id" : "swift_provider_managed_roundtrip_01",
+  "library_id" : "lib-managed-interop-01",
+  "objects" : [
+    {
+      "byte_length" : 40,
+      "digest" : "sha256:7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981",
+      "file" : "blob_cover.bin",
+      "object_key" : "v2/libraries/lib-managed-interop-01/blobs/sha256-7d0c8ed7272241b67377f311ef712e5439f97126a4d402370f5c8da178a4b981"
+    },
+    {
+      "byte_length" : 44,
+      "digest" : "sha256:b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d",
+      "file" : "blob_epub.bin",
+      "object_key" : "v2/libraries/lib-managed-interop-01/blobs/sha256-b84d2871496383ee8be5d412a7512156f971a57574d7aa9411bf608f1756437d"
+    },
+    {
+      "byte_length" : 81,
+      "digest" : "sha256:d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a",
+      "file" : "blob_pdf.bin",
+      "object_key" : "v2/libraries/lib-managed-interop-01/blobs/sha256-d525013488f57d50829f6a0101c2060898a9b5329ce7a96158ba0a5f7c9b3b3a"
+    },
+    {
+      "byte_length" : 2041,
+      "digest" : "sha256:747f307a8b04856c0ea08a5fd3aa831223357cb7111b0b2a7a8eb4afd3ce2181",
+      "file" : "w1_annotations.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/chunks/annotations/sha256-747f307a8b04856c0ea08a5fd3aa831223357cb7111b0b2a7a8eb4afd3ce2181.json"
+    },
+    {
+      "byte_length" : 3050,
+      "digest" : "sha256:5cbc11f587d89b6c9def7fefbc511e1bc3f1880a95a9fd92ab30086fe91418e0",
+      "file" : "w1_catalog.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/chunks/catalog/sha256-5cbc11f587d89b6c9def7fefbc511e1bc3f1880a95a9fd92ab30086fe91418e0.json"
+    },
+    {
+      "byte_length" : 1197,
+      "digest" : "sha256:cfea0abfc4efc8b485d254e7ecbaea44310d1152fcaf72da2d64cab573c99f0f",
+      "file" : "w1_chats.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/chunks/chats/sha256-cfea0abfc4efc8b485d254e7ecbaea44310d1152fcaf72da2d64cab573c99f0f.json"
+    },
+    {
+      "byte_length" : 2176,
+      "digest" : "sha256:355192ab6f92e008d307a3510b97d4aa5a400adf77c45a78becb8b0751ecb00c",
+      "file" : "w1_manifest_g1.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/manifests/00000000000000000001.json"
+    },
+    {
+      "byte_length" : 721,
+      "digest" : "sha256:5e50b917b9516e92ee4730b2f8ab7f7f3b2ca7d44086f478b2acd78fc26e8450",
+      "file" : "w1_reading_state.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/10000000-0000-4000-8000-0000000000a1/chunks/reading_state/sha256-5e50b917b9516e92ee4730b2f8ab7f7f3b2ca7d44086f478b2acd78fc26e8450.json"
+    },
+    {
+      "byte_length" : 2119,
+      "digest" : "sha256:75229e2039f49ad46cb92432c1f1eada16c2d642b26a537cf3d41555c1239142",
+      "file" : "w2_annotations.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/chunks/annotations/sha256-75229e2039f49ad46cb92432c1f1eada16c2d642b26a537cf3d41555c1239142.json"
+    },
+    {
+      "byte_length" : 3050,
+      "digest" : "sha256:0fc69e05645a5054cc292e613cbf0f86b12719ef1d3e7708235e67755ff77eec",
+      "file" : "w2_catalog.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/chunks/catalog/sha256-0fc69e05645a5054cc292e613cbf0f86b12719ef1d3e7708235e67755ff77eec.json"
+    },
+    {
+      "byte_length" : 1558,
+      "digest" : "sha256:2496c85d83ba050e905ab28e0a43ad3f9b54caaa8ac64bb5348f935680ceae57",
+      "file" : "w2_chats.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/chunks/chats/sha256-2496c85d83ba050e905ab28e0a43ad3f9b54caaa8ac64bb5348f935680ceae57.json"
+    },
+    {
+      "byte_length" : 2176,
+      "digest" : "sha256:20a055cad2ba56cbe85e12ada0699b8ed4202fd795fcdfcd7832d0a16a7fdddd",
+      "file" : "w2_manifest_g1.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/manifests/00000000000000000001.json"
+    },
+    {
+      "byte_length" : 804,
+      "digest" : "sha256:80eda541b7e434426012e68ae34ca8766bb8a53a40e72388592a766b824878a7",
+      "file" : "w2_reading_state.json",
+      "object_key" : "v2/libraries/lib-managed-interop-01/writers/20000000-0000-4000-8000-0000000000b2/chunks/reading_state/sha256-80eda541b7e434426012e68ae34ca8766bb8a53a40e72388592a766b824878a7.json"
+    }
+  ],
+  "protection_mode" : "provider_managed"
+}

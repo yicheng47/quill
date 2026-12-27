@@ -970,6 +970,7 @@ fn format_error_tag(err: &FormatError) -> &'static str {
     match err {
         FormatError::UnsupportedFormatVersion { .. } => "unsupported_format_version",
         FormatError::UnsupportedProtectionMode { .. } => "unsupported_protection_mode",
+        FormatError::ProtectionModeMismatch { .. } => "protection_mode_mismatch",
         FormatError::InvalidUtf8 => "invalid_utf8",
         FormatError::MetadataObjectTooLarge { .. } => "metadata_object_too_large",
         FormatError::JsonDepthExceeded { .. } => "json_depth_exceeded",
@@ -1470,4 +1471,458 @@ fn verify_blob_bytes_rejects_sqlite_db_wal_and_journal_headers_even_when_digest_
             "expected ForbiddenDatabaseBlob for {label}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn provider_managed_runtime_mode_separation_and_disclosure_constants() {
+    use crate::sync::publish::{validate_protection_mode_for_runtime, PublishError, PublicationRuntimeMode};
+
+    assert_eq!(ProtectionMode::ProviderManaged.as_str(), "provider_managed");
+    assert_eq!(
+        ProtectionMode::UnencryptedTestDraft.as_str(),
+        "unencrypted_test_draft"
+    );
+    assert!(PROVIDER_MANAGED_DISCLOSURE_ID.contains("provider_managed"));
+    assert!(
+        PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("does not encrypt")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("books")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("covers")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("notes")
+            && PROVIDER_MANAGED_DISCLOSURE_TEXT.contains("chats")
+    );
+
+    // OfflineSimulator accepts ONLY UnencryptedTestDraft (rejects ProviderManaged).
+    assert!(validate_protection_mode_for_runtime(
+        ProtectionMode::UnencryptedTestDraft,
+        PublicationRuntimeMode::OfflineSimulator,
+    )
+    .is_ok());
+    assert!(matches!(
+        validate_protection_mode_for_runtime(
+            ProtectionMode::ProviderManaged,
+            PublicationRuntimeMode::OfflineSimulator,
+        ),
+        Err(PublishError::ProductionProtectionModeRejectedInSimulator)
+    ));
+
+    // Production accepts ONLY ProviderManaged (rejects UnencryptedTestDraft).
+    assert!(validate_protection_mode_for_runtime(
+        ProtectionMode::ProviderManaged,
+        PublicationRuntimeMode::Production,
+    )
+    .is_ok());
+    assert!(matches!(
+        validate_protection_mode_for_runtime(
+            ProtectionMode::UnencryptedTestDraft,
+            PublicationRuntimeMode::Production,
+        ),
+        Err(PublishError::DraftProtectionModeRejectedOutsideSimulator)
+    ));
+}
+
+#[test]
+fn checked_in_positive_v2_provider_managed_fixtures_verify_exact_bytes_and_states() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sync/format_fixtures/v2_provider_managed/cases");
+    let mut case_dirs: Vec<PathBuf> = fs::read_dir(&root)
+        .expect("format_fixtures/v2_provider_managed/cases directory must exist")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    case_dirs.sort();
+    assert_eq!(
+        case_dirs.len(),
+        2,
+        "expected 2 checked-in positive provider_managed cases"
+    );
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    for case_dir in case_dirs {
+        let case_json = fs::read_to_string(case_dir.join("case.json")).unwrap();
+        let case: PositiveFixtureCase = serde_json::from_str(&case_json).unwrap();
+        let library = LibraryId::parse(&case.library_id).unwrap();
+
+        let objects_dir = case_dir.join("objects");
+        let mut actual_files = BTreeSet::new();
+        collect_files_recursive(&objects_dir, &objects_dir, &mut actual_files);
+        let expected_files: BTreeSet<String> =
+            case.objects.iter().map(|o| o.file.clone()).collect();
+        assert_eq!(actual_files, expected_files, "membership mismatch in {}", case.id);
+
+        let mut object_bytes: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+        for obj in &case.objects {
+            let key = ObjectKey::parse(&obj.object_key).unwrap();
+            let file_path = objects_dir.join(&obj.file);
+            let rel_repo_path = file_path.strip_prefix(repo_root).unwrap().to_str().unwrap();
+            assert!(
+                rel_repo_path.len() < 180,
+                "fixture path too long for Windows portability ({} chars): {rel_repo_path}",
+                rel_repo_path.len()
+            );
+            let bytes = fs::read(&file_path).unwrap();
+            assert_eq!(bytes.len() as u64, obj.byte_length);
+            assert_eq!(Sha256Digest::from_bytes(&bytes).as_prefixed_str(), obj.digest);
+            if !matches!(key, ObjectKey::Blob { .. }) {
+                assert_canonical_sorted_keys(&bytes);
+            }
+            assert!(object_bytes.insert(key, bytes).is_none());
+        }
+
+        let mut latest_by_writer: BTreeMap<WriterId, ReplicaState> = BTreeMap::new();
+        for gen_exp in &case.generations {
+            let writer = validate_writer_id_canonical(&gen_exp.writer_id).unwrap();
+            let manifest_key = ObjectKey::parse(&gen_exp.manifest_key).unwrap();
+            let manifest_bytes = object_bytes.get(&manifest_key).unwrap();
+            let reconstructed = reconstruct_writer_generation(
+                &library,
+                Some(writer),
+                &manifest_key,
+                manifest_bytes,
+                |k| object_bytes.get(k).cloned(),
+            )
+            .unwrap();
+            assert_eq!(
+                reconstructed.manifest.protection_mode,
+                ProtectionMode::ProviderManaged
+            );
+            assert_eq!(reconstructed.manifest.generation, gen_exp.generation);
+            assert_eq!(reconstructed.state, gen_exp.expected_state);
+            assert_eq!(reconstructed.state.project(), gen_exp.expected_projection);
+
+            for blob_ref in &reconstructed.manifest.blobs {
+                let raw = object_bytes.get(&blob_ref.object_key).unwrap();
+                verify_blob_bytes(&library, blob_ref, &blob_ref.object_key, raw).unwrap();
+            }
+
+            let reencoded = encode_writer_generation_with_mode(
+                &library,
+                writer,
+                gen_exp.generation,
+                &gen_exp.expected_state,
+                ProtectionMode::ProviderManaged,
+            )
+            .unwrap();
+            assert_eq!(reencoded.manifest_key, manifest_key);
+            assert_eq!(reencoded.manifest_bytes, *manifest_bytes);
+            for chunk in &reencoded.chunks {
+                let on_disk = object_bytes.get(&chunk.chunk_ref.object_key).unwrap();
+                assert_eq!(chunk.bytes, *on_disk);
+            }
+
+            latest_by_writer.insert(writer, reconstructed.state);
+        }
+
+        if let Some(expected_merged) = &case.expected_merged_state {
+            let mut merged = ReplicaState::new();
+            for state in latest_by_writer.values() {
+                merged.merge_into(state).unwrap();
+            }
+            assert_eq!(merged, *expected_merged);
+            if let Some(expected_proj) = &case.expected_merged_projection {
+                assert_eq!(merged.project(), *expected_proj);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_in_negative_v2_provider_managed_fixtures_fail_closed() {
+    let neg_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sync/format_fixtures/v2_provider_managed/negative");
+    let manifest_raw = fs::read_to_string(neg_dir.join("cases.json")).unwrap();
+    let manifest: NegativeFixturesManifest = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest.cases.len(), 4);
+
+    let files_dir = neg_dir.join("files");
+    let mut referenced_files: BTreeSet<String> = BTreeSet::new();
+    for case in &manifest.cases {
+        let library = LibraryId::parse(&case.library_id).unwrap();
+        let writer = validate_writer_id_canonical(&case.writer_id).unwrap();
+        referenced_files.insert(case.manifest_file.clone());
+        for rel in case.extra_objects.values() {
+            referenced_files.insert(rel.clone());
+        }
+        let manifest_key = ObjectKey::parse(&case.manifest_key).unwrap();
+        let manifest_bytes = fs::read(files_dir.join(&case.manifest_file)).unwrap();
+        let mut chunks = BTreeMap::new();
+        for (key_str, rel_file) in &case.extra_objects {
+            let key = ObjectKey::parse(key_str).unwrap();
+            let bytes = fs::read(files_dir.join(rel_file)).unwrap();
+            chunks.insert(key, bytes);
+        }
+        let err = reconstruct_writer_generation(
+            &library,
+            Some(writer),
+            &manifest_key,
+            &manifest_bytes,
+            |k| chunks.get(k).cloned(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format_error_tag(&err),
+            case.expected_error_tag,
+            "negative case {} returned unexpected error: {err:?}",
+            case.id
+        );
+    }
+
+    let mut actual_files = BTreeSet::new();
+    collect_files_recursive(&files_dir, &files_dir, &mut actual_files);
+    assert_eq!(actual_files, referenced_files);
+}
+
+#[test]
+fn swift_generated_v2_provider_managed_fixture_verifies_in_rust_reader() {
+    // Pinned read-only from yicheng47/quill-ios commit
+    // `84bdf1fd9dd4809b51d13854e3226673c4d9b346`, path
+    // `QuillTests/Fixtures/sync/v2_provider_managed` (tree
+    // `67544d1c882d1adbec7198d199437ebf8115384f`). Do NOT edit expected bytes.
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/sync/format_fixtures/v2_provider_managed_ios");
+    let case_json = fs::read_to_string(fixture_dir.join("case.json"))
+        .expect("v2_provider_managed_ios/case.json must exist");
+    let raw_case: serde_json::Value = serde_json::from_str(&case_json).unwrap();
+    assert_eq!(raw_case["format_version"], serde_json::json!(2));
+    assert_eq!(
+        raw_case["protection_mode"],
+        serde_json::json!("provider_managed")
+    );
+
+    let case: PositiveFixtureCase = serde_json::from_str(&case_json).unwrap();
+    let library = LibraryId::parse(&case.library_id).unwrap();
+
+    let objects_dir = fixture_dir.join("objects");
+    let mut actual_files = BTreeSet::new();
+    collect_files_recursive(&objects_dir, &objects_dir, &mut actual_files);
+    let expected_files: BTreeSet<String> = case.objects.iter().map(|o| o.file.clone()).collect();
+    assert_eq!(
+        actual_files, expected_files,
+        "object inventory mismatch in Swift fixture {}",
+        case.id
+    );
+
+    let mut object_bytes: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+    let mut blob_count = 0usize;
+    for obj in &case.objects {
+        let key = ObjectKey::parse(&obj.object_key).unwrap();
+        let bytes = fs::read(objects_dir.join(&obj.file)).unwrap();
+        assert_eq!(
+            bytes.len() as u64,
+            obj.byte_length,
+            "byte_length mismatch for Swift object {}",
+            obj.file
+        );
+        assert_eq!(
+            Sha256Digest::from_bytes(&bytes).as_prefixed_str(),
+            obj.digest,
+            "sha256 digest mismatch for Swift object {}",
+            obj.file
+        );
+        if matches!(key, ObjectKey::Blob { .. }) {
+            blob_count += 1;
+        } else {
+            // Verify strict valid UTF-8 and canonical sorted keys on every
+            // Swift-emitted JSON manifest and chunk.
+            assert!(
+                std::str::from_utf8(&bytes).is_ok(),
+                "Swift JSON object {} is not valid UTF-8",
+                obj.file
+            );
+            assert_canonical_sorted_keys(&bytes);
+        }
+        assert!(object_bytes.insert(key, bytes).is_none());
+    }
+    assert_eq!(blob_count, 3, "expected EPUB, PDF, and cover blobs");
+
+    // Reconstruct every Swift writer generation and verify exact state,
+    // projection, protection_mode, and actual blobs.
+    assert_eq!(case.generations.len(), 2, "expected 2 Swift writers");
+    let mut latest_by_writer: BTreeMap<WriterId, ReplicaState> = BTreeMap::new();
+    let mut verified_blob_keys = BTreeSet::new();
+    for gen_exp in &case.generations {
+        let writer = validate_writer_id_canonical(&gen_exp.writer_id).unwrap();
+        let manifest_key = ObjectKey::parse(&gen_exp.manifest_key).unwrap();
+        let manifest_bytes = object_bytes.get(&manifest_key).unwrap();
+        assert_eq!(manifest_bytes.len() as u64, gen_exp.manifest_byte_length);
+        assert_eq!(
+            Sha256Digest::from_bytes(manifest_bytes).as_prefixed_str(),
+            gen_exp.manifest_digest
+        );
+
+        let reconstructed = reconstruct_writer_generation(
+            &library,
+            Some(writer),
+            &manifest_key,
+            manifest_bytes,
+            |k| object_bytes.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(reconstructed.manifest.format_version, FORMAT_VERSION);
+        assert_eq!(
+            reconstructed.manifest.protection_mode,
+            ProtectionMode::ProviderManaged
+        );
+        assert_eq!(reconstructed.manifest.generation, gen_exp.generation);
+        assert_eq!(
+            reconstructed.state, gen_exp.expected_state,
+            "per-writer ReplicaState mismatch for Swift writer {}",
+            gen_exp.writer_id
+        );
+        assert_eq!(
+            reconstructed.state.project(),
+            gen_exp.expected_projection,
+            "per-writer ReplicaProjection mismatch for Swift writer {}",
+            gen_exp.writer_id
+        );
+
+        for blob_ref in &reconstructed.manifest.blobs {
+            let raw = object_bytes.get(&blob_ref.object_key).unwrap();
+            verify_blob_bytes(&library, blob_ref, &blob_ref.object_key, raw).unwrap();
+            verified_blob_keys.insert(blob_ref.object_key.clone());
+        }
+
+        // Confirm Rust re-encoding of the Swift writer state decodes back to
+        // identical normalized state and projection in `provider_managed` mode.
+        let reencoded = encode_writer_generation_with_mode(
+            &library,
+            writer,
+            gen_exp.generation,
+            &reconstructed.state,
+            ProtectionMode::ProviderManaged,
+        )
+        .unwrap();
+        assert_eq!(reencoded.manifest_key, manifest_key);
+        let mut rust_objects: BTreeMap<ObjectKey, Vec<u8>> = BTreeMap::new();
+        for chunk in &reencoded.chunks {
+            rust_objects.insert(chunk.chunk_ref.object_key.clone(), chunk.bytes.clone());
+        }
+        let round_trip = reconstruct_writer_generation(
+            &library,
+            Some(writer),
+            &reencoded.manifest_key,
+            &reencoded.manifest_bytes,
+            |k| rust_objects.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(round_trip.state, gen_exp.expected_state);
+        assert_eq!(round_trip.state.project(), gen_exp.expected_projection);
+
+        latest_by_writer.insert(writer, reconstructed.state);
+    }
+    assert_eq!(
+        verified_blob_keys.len(),
+        3,
+        "all 3 blobs (EPUB, PDF, PNG cover) must be referenced and verified"
+    );
+
+    // Two-writer merged state and projection verification in BOTH merge orders
+    // plus idempotent replay.
+    let expected_merged = case
+        .expected_merged_state
+        .as_ref()
+        .expect("Swift fixture must specify expected_merged_state");
+    let expected_merged_proj = case
+        .expected_merged_projection
+        .as_ref()
+        .expect("Swift fixture must specify expected_merged_projection");
+
+    let writer_states: Vec<&ReplicaState> = latest_by_writer.values().collect();
+    let mut merged = ReplicaState::new();
+    for state in &writer_states {
+        merged.merge_into(state).unwrap();
+    }
+    assert_eq!(
+        merged, *expected_merged,
+        "two-writer merged ReplicaState mismatch on Swift fixture (forward order)"
+    );
+    let mut merged_rev = ReplicaState::new();
+    for state in writer_states.iter().rev() {
+        merged_rev.merge_into(state).unwrap();
+    }
+    assert_eq!(
+        merged_rev, *expected_merged,
+        "two-writer merged ReplicaState mismatch on Swift fixture (reverse order)"
+    );
+    // Idempotent replay of both writers produces zero drift.
+    for state in &writer_states {
+        merged_rev.merge_into(state).unwrap();
+    }
+    assert_eq!(
+        merged_rev, *expected_merged,
+        "two-writer merged ReplicaState mismatch on Swift fixture (after replay)"
+    );
+    let merged_proj = merged.project();
+    assert_eq!(
+        merged_proj, *expected_merged_proj,
+        "two-writer merged ReplicaProjection mismatch on Swift fixture"
+    );
+
+    // Explicit raw UTF-8 byte assertions: mixed-case iOS UUID preserved
+    // verbatim, CJK + emoji + NFC/NFD preserved at exact byte granularity,
+    // and PDF locator `pdf:v1:p12` preserved intact.
+    let epub_book = merged_proj
+        .books
+        .get("E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
+        .expect("mixed-case iOS UUID book must be preserved verbatim");
+    assert_eq!(
+        epub_book.title.as_deref().map(str::as_bytes),
+        Some("Café — 日本語読書 📖".as_bytes())
+    );
+    let desc = epub_book
+        .description
+        .as_deref()
+        .expect("description present");
+    assert!(
+        desc.as_bytes()
+            .windows("caf\u{00E9}".len())
+            .any(|w| w == "caf\u{00E9}".as_bytes()),
+        "NFC bytes must be preserved verbatim"
+    );
+    assert!(
+        desc.as_bytes()
+            .windows("cafe\u{0301}".len())
+            .any(|w| w == "cafe\u{0301}".as_bytes()),
+        "NFD bytes must be preserved verbatim"
+    );
+
+    let pdf_rs = merged_proj
+        .reading_states
+        .get("book-pdf-managed-02")
+        .expect("PDF reading state present");
+    let pdf_pos = pdf_rs
+        .projected
+        .as_ref()
+        .expect("PDF projected reading position present");
+    assert_eq!(pdf_pos.progress, 100);
+    assert_eq!(pdf_pos.locator.as_deref(), Some("pdf:v1:p12"));
+
+    // Verify competing highlight notes preserve distinct raw NFC vs NFD UTF-8
+    // bytes across both Swift writers!
+    let hl_record = merged
+        .highlights
+        .values()
+        .find(|h| h.note.candidates.len() == 2)
+        .expect("expected competing NFC/NFD highlight notes from both Swift writers");
+    let raw_note_bytes: BTreeSet<&[u8]> = hl_record
+        .note
+        .candidates
+        .iter()
+        .filter_map(|c| c.value.as_deref().map(str::as_bytes))
+        .collect();
+    assert_eq!(
+        raw_note_bytes.len(),
+        2,
+        "NFC and NFD highlight note candidates must remain distinct raw UTF-8 byte sequences"
+    );
+    assert!(raw_note_bytes
+        .iter()
+        .any(|b| b.windows("caf\u{00E9}".len()).any(|w| w == "caf\u{00E9}".as_bytes())));
+    assert!(raw_note_bytes
+        .iter()
+        .any(|b| b.windows("cafe\u{0301}".len()).any(|w| w == "cafe\u{0301}".as_bytes())));
 }

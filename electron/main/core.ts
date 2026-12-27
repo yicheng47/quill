@@ -29,7 +29,35 @@ export interface QuillCoreInstance {
   allowedMediaRoots(): Promise<string[]>;
   localDir(): string;
   logDir(): string;
+  notifyHostResume(): void;
   shutdown(): void;
+}
+
+export interface HostResumeMonitor {
+  on(event: "resume", listener: () => void): unknown;
+  removeListener(event: "resume", listener: () => void): unknown;
+}
+
+/**
+ * Forward host wake/resume signals to QuillCore's sync worker lifecycle.
+ * While library sync is disabled (default), `notifyHostResume()` is an O(1)
+ * no-op with zero Apple or network API calls.
+ */
+export function bindHostResumeLifecycle(
+  monitor: HostResumeMonitor,
+  getCore: () => Pick<QuillCoreInstance, "notifyHostResume"> | null,
+): () => void {
+  const onResume = (): void => {
+    try {
+      getCore()?.notifyHostResume();
+    } catch {
+      // Best-effort host lifecycle notification must never throw in main loop.
+    }
+  };
+  monitor.on("resume", onResume);
+  return () => {
+    monitor.removeListener("resume", onResume);
+  };
 }
 
 export interface IcloudProbeOutcome {

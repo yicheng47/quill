@@ -1033,10 +1033,17 @@ export default function Reader() {
         const effectiveReason = lastRendererReason ?? reason;
         lastRendererReason = undefined;
 
+        const isExplicitNavigation =
+          effectiveReason === "navigation" ||
+          effectiveReason === "page" ||
+          effectiveReason === "scroll" ||
+          effectiveReason === "snap" ||
+          effectiveReason === "selection";
         const isInitialOrLayout =
           initializingView ||
           effectiveReason === "anchor" ||
-          (!hasDeliberatelyNavigated &&
+          (!isExplicitNavigation &&
+            !hasDeliberatelyNavigated &&
             initialLayoutCfi !== null &&
             cfi === initialLayoutCfi);
         if (isInitialOrLayout) {

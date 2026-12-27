@@ -1,0 +1,1325 @@
+{
+  "id": "01_provider_managed_round_trip",
+  "description": "Two immutable writer generations in provider_managed protection mode covering EPUB, PDF, cover, annotations, collections, chats, and single-page-turn chunk/blob reuse.",
+  "library_id": "lib-pm-01",
+  "objects": [
+    {
+      "file": "annotations_g1_2.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/chunks/annotations/sha256-3e1f71025e4763c678d308d31ae03a488ad0d59b6dba7dbb88812a1b06393042.json",
+      "byte_length": 1861,
+      "digest": "sha256:3e1f71025e4763c678d308d31ae03a488ad0d59b6dba7dbb88812a1b06393042"
+    },
+    {
+      "file": "blob_cover.bin",
+      "object_key": "v2/libraries/lib-pm-01/blobs/sha256-af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+      "byte_length": 29,
+      "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3"
+    },
+    {
+      "file": "blob_epub.bin",
+      "object_key": "v2/libraries/lib-pm-01/blobs/sha256-5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+      "byte_length": 38,
+      "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813"
+    },
+    {
+      "file": "blob_pdf.bin",
+      "object_key": "v2/libraries/lib-pm-01/blobs/sha256-1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+      "byte_length": 40,
+      "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01"
+    },
+    {
+      "file": "catalog_g1_0.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-754345fffcd07a249757001a5d1a192e187683a96207cdc9ff4dcc24070daa03.json",
+      "byte_length": 2739,
+      "digest": "sha256:754345fffcd07a249757001a5d1a192e187683a96207cdc9ff4dcc24070daa03"
+    },
+    {
+      "file": "chats_g1_3.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-5cb022c953f1d6e9c73e6a9ddd2e5400700ee5026948ccc82fd381be5a3d8d73.json",
+      "byte_length": 1456,
+      "digest": "sha256:5cb022c953f1d6e9c73e6a9ddd2e5400700ee5026948ccc82fd381be5a3d8d73"
+    },
+    {
+      "file": "manifest_g1.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 2047,
+      "digest": "sha256:1266ca36c93aef45dd5d4ead957a120f529eb98ec851a1d80b58ac0033817f44"
+    },
+    {
+      "file": "manifest_g2.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000002.json",
+      "byte_length": 2047,
+      "digest": "sha256:3426563f9b6fd95067c728214a4aa91ad2e5703d0faa172b57242b5cd1156d7b"
+    },
+    {
+      "file": "reading_state_g1_1.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-01784465c1f87fc554232c31b3b580c8263aa3d1647be807423b07637b0b6e34.json",
+      "byte_length": 416,
+      "digest": "sha256:01784465c1f87fc554232c31b3b580c8263aa3d1647be807423b07637b0b6e34"
+    },
+    {
+      "file": "reading_state_g2_1.json",
+      "object_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-79a9116305f8327222cf7e1273adc4106c0cd96f901d41cab1c93c348cdea6e2.json",
+      "byte_length": 458,
+      "digest": "sha256:79a9116305f8327222cf7e1273adc4106c0cd96f901d41cab1c93c348cdea6e2"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 2047,
+      "manifest_digest": "sha256:1266ca36c93aef45dd5d4ead957a120f529eb98ec851a1d80b58ac0033817f44",
+      "expected_state": {
+        "books": {
+          "book-epub-1": {
+            "id": "book-epub-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+              "byte_length": 38,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+              "byte_length": 29,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000100,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Provider Managed Reader",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Ada Lovelace",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": [
+                {
+                  "value": "Synthetic EPUB vector",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Science",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-pdf-1": {
+            "id": "book-pdf-1",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+              "byte_length": 40,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000200,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 7
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "PDF Notes Vector",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 8
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Alan Turing",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-epub-1": {
+            "book_id": "book-epub-1",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 25,
+                    "locator": "epubcfi(/6/4!/4/2/1:0)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 6
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-pm-1": {
+            "id": "hl-pm-1",
+            "book_id": "book-epub-1",
+            "cfi_range": "epubcfi(/6/4!/4/2/1:0,/4/2/1:24)",
+            "text_content": "Key passage for iOS/macOS parity",
+            "created_at": 1700000300,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 10
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "yellow",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 11
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Verified note in provider_managed mode",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {
+          "bm-pm-1": {
+            "id": "bm-pm-1",
+            "book_id": "book-pdf-1",
+            "cfi": "pdf:v1:p3:72,100,400,120",
+            "created_at": 1700000400,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 13
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "label": {
+              "candidates": [
+                {
+                  "value": "Theorem 1",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 14
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words": {
+          "vw-pm-1": {
+            "id": "vw-pm-1",
+            "book_id": "book-epub-1",
+            "word": "ubiquitous",
+            "definition": "present everywhere",
+            "context_sentence": "iCloud ubiquitous storage",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/2)",
+            "created_at": 1700000500,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "schedule": {
+              "candidates": [
+                {
+                  "value": {
+                    "mastery": "new",
+                    "next_review_at": null
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 16
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "reviews": {
+              "base_count": 0,
+              "writer_increments": {}
+            }
+          }
+        },
+        "collections": {
+          "col-pm-1": {
+            "id": "col-pm-1",
+            "created_at": 1700000600,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 17
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "name": {
+              "candidates": [
+                {
+                  "value": "Research",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 18
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "sort_order": {
+              "candidates": [
+                {
+                  "value": 1,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 19
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships": {
+          "col-pm-1": {
+            "book-epub-1": {
+              "collection_id": "col-pm-1",
+              "book_id": "book-epub-1",
+              "state": {
+                "candidates": [
+                  {
+                    "value": "present",
+                    "author": {
+                      "writer": "10000000-0000-4000-8000-000000000001",
+                      "counter": 20
+                    },
+                    "supersedes": {}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "chats": {
+          "chat-pm-1": {
+            "id": "chat-pm-1",
+            "book_id": "book-epub-1",
+            "model": "gpt-5",
+            "metadata": null,
+            "created_at": 1700000700,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 21
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Chapter 1 Q&A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 22
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": false,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 23
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages": {
+          "msg-pm-1": {
+            "id": "msg-pm-1",
+            "chat_id": "chat-pm-1",
+            "role": "user",
+            "content": "Summarize this section.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000701,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 24
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "msg-pm-2": {
+            "id": "msg-pm-2",
+            "chat_id": "chat-pm-1",
+            "role": "assistant",
+            "content": "It explains provider-managed storage boundaries.",
+            "context": null,
+            "metadata": null,
+            "order": 2,
+            "created_at": 1700000702,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 25
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected_projection": {
+        "books": {
+          "book-epub-1": {
+            "id": "book-epub-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+              "byte_length": 38,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+              "byte_length": 29,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000100,
+            "title": "Provider Managed Reader",
+            "author": "Ada Lovelace",
+            "description": "Synthetic EPUB vector",
+            "genre": "Science"
+          },
+          "book-pdf-1": {
+            "id": "book-pdf-1",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+              "byte_length": 40,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000200,
+            "title": "PDF Notes Vector",
+            "author": "Alan Turing",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-epub-1": {
+            "projected": {
+              "status": "reading",
+              "progress": 25,
+              "locator": "epubcfi(/6/4!/4/2/1:0)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 6
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {
+          "hl-pm-1": {
+            "color": "yellow",
+            "note": "Verified note in provider_managed mode",
+            "note_variants": [
+              {
+                "value": "Verified note in provider_managed mode",
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": false
+          }
+        },
+        "bookmarks": {
+          "bm-pm-1": {
+            "id": "bm-pm-1",
+            "book_id": "book-pdf-1",
+            "cfi": "pdf:v1:p3:72,100,400,120",
+            "label": "Theorem 1",
+            "created_at": 1700000400
+          }
+        },
+        "vocab_words": {
+          "vw-pm-1": {
+            "id": "vw-pm-1",
+            "book_id": "book-epub-1",
+            "word": "ubiquitous",
+            "definition": "present everywhere",
+            "context_sentence": "iCloud ubiquitous storage",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/2)",
+            "mastery": "new",
+            "next_review_at": null,
+            "review_count": 0,
+            "created_at": 1700000500
+          }
+        },
+        "collections": {
+          "col-pm-1": {
+            "id": "col-pm-1",
+            "name": "Research",
+            "sort_order": 1,
+            "created_at": 1700000600,
+            "book_ids": [
+              "book-epub-1"
+            ]
+          }
+        },
+        "collection_order": [
+          "col-pm-1"
+        ],
+        "collection_memberships": [
+          {
+            "collection_id": "col-pm-1",
+            "book_id": "book-epub-1"
+          }
+        ],
+        "chats": {
+          "chat-pm-1": {
+            "id": "chat-pm-1",
+            "book_id": "book-epub-1",
+            "title": "Chapter 1 Q&A",
+            "model": "gpt-5",
+            "pinned": false,
+            "metadata": null,
+            "created_at": 1700000700,
+            "message_ids": [
+              "msg-pm-1",
+              "msg-pm-2"
+            ],
+            "message_count": 2,
+            "last_message_id": "msg-pm-2",
+            "last_message": "It explains provider-managed storage boundaries."
+          }
+        },
+        "chat_messages": {
+          "msg-pm-1": {
+            "id": "msg-pm-1",
+            "chat_id": "chat-pm-1",
+            "role": "user",
+            "content": "Summarize this section.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000701
+          },
+          "msg-pm-2": {
+            "id": "msg-pm-2",
+            "chat_id": "chat-pm-1",
+            "role": "assistant",
+            "content": "It explains provider-managed storage boundaries.",
+            "context": null,
+            "metadata": null,
+            "order": 2,
+            "created_at": 1700000702
+          }
+        },
+        "content_refs": [
+          {
+            "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+            "byte_length": 40,
+            "media_type": "application/pdf"
+          },
+          {
+            "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+            "byte_length": 38,
+            "media_type": "application/epub+zip"
+          },
+          {
+            "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+            "byte_length": 29,
+            "media_type": "image/png"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    },
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 2,
+      "manifest_key": "v2/libraries/lib-pm-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000002.json",
+      "manifest_byte_length": 2047,
+      "manifest_digest": "sha256:3426563f9b6fd95067c728214a4aa91ad2e5703d0faa172b57242b5cd1156d7b",
+      "expected_state": {
+        "books": {
+          "book-epub-1": {
+            "id": "book-epub-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+              "byte_length": 38,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+              "byte_length": 29,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000100,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Provider Managed Reader",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Ada Lovelace",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": [
+                {
+                  "value": "Synthetic EPUB vector",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Science",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-pdf-1": {
+            "id": "book-pdf-1",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+              "byte_length": 40,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000200,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 7
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "PDF Notes Vector",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 8
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Alan Turing",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-epub-1": {
+            "book_id": "book-epub-1",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 42,
+                    "locator": "epubcfi(/6/6!/4/8/1:12)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 26
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 6
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-pm-1": {
+            "id": "hl-pm-1",
+            "book_id": "book-epub-1",
+            "cfi_range": "epubcfi(/6/4!/4/2/1:0,/4/2/1:24)",
+            "text_content": "Key passage for iOS/macOS parity",
+            "created_at": 1700000300,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 10
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "yellow",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 11
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Verified note in provider_managed mode",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {
+          "bm-pm-1": {
+            "id": "bm-pm-1",
+            "book_id": "book-pdf-1",
+            "cfi": "pdf:v1:p3:72,100,400,120",
+            "created_at": 1700000400,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 13
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "label": {
+              "candidates": [
+                {
+                  "value": "Theorem 1",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 14
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words": {
+          "vw-pm-1": {
+            "id": "vw-pm-1",
+            "book_id": "book-epub-1",
+            "word": "ubiquitous",
+            "definition": "present everywhere",
+            "context_sentence": "iCloud ubiquitous storage",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/2)",
+            "created_at": 1700000500,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "schedule": {
+              "candidates": [
+                {
+                  "value": {
+                    "mastery": "new",
+                    "next_review_at": null
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 16
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "reviews": {
+              "base_count": 0,
+              "writer_increments": {}
+            }
+          }
+        },
+        "collections": {
+          "col-pm-1": {
+            "id": "col-pm-1",
+            "created_at": 1700000600,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 17
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "name": {
+              "candidates": [
+                {
+                  "value": "Research",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 18
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "sort_order": {
+              "candidates": [
+                {
+                  "value": 1,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 19
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships": {
+          "col-pm-1": {
+            "book-epub-1": {
+              "collection_id": "col-pm-1",
+              "book_id": "book-epub-1",
+              "state": {
+                "candidates": [
+                  {
+                    "value": "present",
+                    "author": {
+                      "writer": "10000000-0000-4000-8000-000000000001",
+                      "counter": 20
+                    },
+                    "supersedes": {}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "chats": {
+          "chat-pm-1": {
+            "id": "chat-pm-1",
+            "book_id": "book-epub-1",
+            "model": "gpt-5",
+            "metadata": null,
+            "created_at": 1700000700,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 21
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Chapter 1 Q&A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 22
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": false,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 23
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages": {
+          "msg-pm-1": {
+            "id": "msg-pm-1",
+            "chat_id": "chat-pm-1",
+            "role": "user",
+            "content": "Summarize this section.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000701,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 24
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "msg-pm-2": {
+            "id": "msg-pm-2",
+            "chat_id": "chat-pm-1",
+            "role": "assistant",
+            "content": "It explains provider-managed storage boundaries.",
+            "context": null,
+            "metadata": null,
+            "order": 2,
+            "created_at": 1700000702,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 25
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected_projection": {
+        "books": {
+          "book-epub-1": {
+            "id": "book-epub-1",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+              "byte_length": 38,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+              "byte_length": 29,
+              "media_type": "image/png"
+            },
+            "created_at": 1700000100,
+            "title": "Provider Managed Reader",
+            "author": "Ada Lovelace",
+            "description": "Synthetic EPUB vector",
+            "genre": "Science"
+          },
+          "book-pdf-1": {
+            "id": "book-pdf-1",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+              "byte_length": 40,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000200,
+            "title": "PDF Notes Vector",
+            "author": "Alan Turing",
+            "description": null,
+            "genre": null
+          }
+        },
+        "reading_states": {
+          "book-epub-1": {
+            "projected": {
+              "status": "reading",
+              "progress": 42,
+              "locator": "epubcfi(/6/6!/4/8/1:12)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 26
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {
+          "hl-pm-1": {
+            "color": "yellow",
+            "note": "Verified note in provider_managed mode",
+            "note_variants": [
+              {
+                "value": "Verified note in provider_managed mode",
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": false
+          }
+        },
+        "bookmarks": {
+          "bm-pm-1": {
+            "id": "bm-pm-1",
+            "book_id": "book-pdf-1",
+            "cfi": "pdf:v1:p3:72,100,400,120",
+            "label": "Theorem 1",
+            "created_at": 1700000400
+          }
+        },
+        "vocab_words": {
+          "vw-pm-1": {
+            "id": "vw-pm-1",
+            "book_id": "book-epub-1",
+            "word": "ubiquitous",
+            "definition": "present everywhere",
+            "context_sentence": "iCloud ubiquitous storage",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/2)",
+            "mastery": "new",
+            "next_review_at": null,
+            "review_count": 0,
+            "created_at": 1700000500
+          }
+        },
+        "collections": {
+          "col-pm-1": {
+            "id": "col-pm-1",
+            "name": "Research",
+            "sort_order": 1,
+            "created_at": 1700000600,
+            "book_ids": [
+              "book-epub-1"
+            ]
+          }
+        },
+        "collection_order": [
+          "col-pm-1"
+        ],
+        "collection_memberships": [
+          {
+            "collection_id": "col-pm-1",
+            "book_id": "book-epub-1"
+          }
+        ],
+        "chats": {
+          "chat-pm-1": {
+            "id": "chat-pm-1",
+            "book_id": "book-epub-1",
+            "title": "Chapter 1 Q&A",
+            "model": "gpt-5",
+            "pinned": false,
+            "metadata": null,
+            "created_at": 1700000700,
+            "message_ids": [
+              "msg-pm-1",
+              "msg-pm-2"
+            ],
+            "message_count": 2,
+            "last_message_id": "msg-pm-2",
+            "last_message": "It explains provider-managed storage boundaries."
+          }
+        },
+        "chat_messages": {
+          "msg-pm-1": {
+            "id": "msg-pm-1",
+            "chat_id": "chat-pm-1",
+            "role": "user",
+            "content": "Summarize this section.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000701
+          },
+          "msg-pm-2": {
+            "id": "msg-pm-2",
+            "chat_id": "chat-pm-1",
+            "role": "assistant",
+            "content": "It explains provider-managed storage boundaries.",
+            "context": null,
+            "metadata": null,
+            "order": 2,
+            "created_at": 1700000702
+          }
+        },
+        "content_refs": [
+          {
+            "digest": "sha256:1e1bcb6151c878969325817da69e0e609bba3612dfe842abd353742ef1d4bb01",
+            "byte_length": 40,
+            "media_type": "application/pdf"
+          },
+          {
+            "digest": "sha256:5f73380476af3e80ca10a7518c56adb7e8ada98cd0a078acc7a7c81b98738813",
+            "byte_length": 38,
+            "media_type": "application/epub+zip"
+          },
+          {
+            "digest": "sha256:af234737a215f7f6c47c1faa532ab46d593864610d121f96281cb857d99301a3",
+            "byte_length": 29,
+            "media_type": "image/png"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    }
+  ]
+}

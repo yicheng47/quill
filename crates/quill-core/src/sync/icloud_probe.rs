@@ -52,30 +52,40 @@ pub struct IcloudProbeOutcome {
 }
 
 #[cfg(target_os = "macos")]
-fn is_off_main_thread() -> bool {
+pub(crate) fn is_off_main_thread() -> bool {
     // SAFETY: `pthread_main_np` is a thread-safe Darwin libc function with no
     // preconditions; it returns 1 on the main thread and 0 on worker threads.
     unsafe { libc::pthread_main_np() == 0 }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_off_main_thread() -> bool {
+pub(crate) fn is_off_main_thread() -> bool {
     true
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_macos_ubiquity_container(container_id: &str) -> IcloudProbeStatus {
+pub(crate) fn is_expected_mac_bundle() -> bool {
     use objc2::rc::autoreleasepool;
-    use objc2_foundation::{NSBundle, NSFileManager, NSString};
+    use objc2_foundation::NSBundle;
 
     autoreleasepool(|_| {
         let bundle_id = NSBundle::mainBundle()
             .bundleIdentifier()
             .map(|id| id.to_string());
-        if bundle_id.as_deref() != Some(EXPECTED_MAC_BUNDLE_ID) {
-            return IcloudProbeStatus::RefusedUnbundled;
-        }
+        bundle_id.as_deref() == Some(EXPECTED_MAC_BUNDLE_ID)
+    })
+}
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_ubiquity_container(container_id: &str) -> IcloudProbeStatus {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::{NSFileManager, NSString};
+
+    if !is_expected_mac_bundle() {
+        return IcloudProbeStatus::RefusedUnbundled;
+    }
+
+    autoreleasepool(|_| {
         let fm = NSFileManager::defaultManager();
         let ns_container = NSString::from_str(container_id);
         let resolved = fm

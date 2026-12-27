@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::sync::format::{ObjectKey, Sha256Digest};
+use crate::sync::format::{LibraryId, ObjectKey, Sha256Digest};
 
 use super::planner::stream_verify_and_optionally_copy_blob;
 
@@ -201,6 +201,31 @@ pub trait SyncObjectProvider {
         _accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
     ) -> ProviderResult<bool> {
         Ok(false)
+    }
+
+    /// Returns `true` when the provider observed unresolved remote placeholders,
+    /// evicted/dataless items, or incomplete listings under `library_prefix` so
+    /// reconciliation must not claim complete convergence or advance
+    /// `last_verified_sync_at`. Defaults to `false` for the offline simulator.
+    fn has_unresolved_placeholders(&self, _library_prefix: &str) -> bool {
+        false
+    }
+
+    /// Returns `Some(reason)` when container enumeration or item status
+    /// inspection under `library_prefix` (or sibling library discovery) was
+    /// incomplete, omitted entries, or hit canonical `item_state`/conflict
+    /// errors. Preserves healthy reads while blocking unsafe publication and
+    /// preventing `verified_complete` / `last_verified_sync_at` from advancing.
+    fn unresolved_discovery_reason(&self, _library_prefix: &str) -> Option<String> {
+        None
+    }
+
+    /// Discover sibling library IDs present in the same cloud container under
+    /// `v2/libraries/` other than the provider's bound library. Never auto-joins
+    /// or merges sibling libraries; non-empty results report ambiguity and block
+    /// claiming cross-library sync completion.
+    fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+        Ok(Vec::new())
     }
 }
 

@@ -10,9 +10,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::sync::format::{
-    check_blob_payload_allowed, encode_writer_generation, reconstruct_writer_generation,
-    validate_generation, validate_merged_state_wire_invariants, BlobRef, ChunkRef, FormatError,
-    LibraryId, LibraryManifest, ObjectKey, ProtectionMode, ReconstructedGeneration, Sha256Digest,
+    check_blob_payload_allowed, decode_manifest, encode_writer_generation_with_mode,
+    reconstruct_writer_generation, validate_generation, validate_merged_state_wire_invariants,
+    BlobRef, ChunkRef, FormatError, LibraryId, LibraryManifest, ObjectKey, ProtectionMode,
+    ReconstructedGeneration, Sha256Digest,
 };
 use crate::sync::merge::{MergeError, ReplicaState, WriterId};
 
@@ -33,16 +34,21 @@ pub enum PublicationRuntimeMode {
     Production,
 }
 
-/// Fail closed if a caller attempts to use the test-only draft protection mode
-/// outside the offline simulator.
+/// Fail closed if a caller attempts to mix protection modes across runtime
+/// boundaries (`unencrypted_test_draft` is strictly test-only for the offline
+/// simulator; `provider_managed` is strictly for production-format runs).
 pub fn validate_protection_mode_for_runtime(
     mode: ProtectionMode,
     runtime: PublicationRuntimeMode,
 ) -> PublishResult<()> {
     match (mode, runtime) {
         (ProtectionMode::UnencryptedTestDraft, PublicationRuntimeMode::OfflineSimulator) => Ok(()),
+        (ProtectionMode::ProviderManaged, PublicationRuntimeMode::Production) => Ok(()),
         (ProtectionMode::UnencryptedTestDraft, PublicationRuntimeMode::Production) => {
             Err(PublishError::DraftProtectionModeRejectedOutsideSimulator)
+        }
+        (ProtectionMode::ProviderManaged, PublicationRuntimeMode::OfflineSimulator) => {
+            Err(PublishError::ProductionProtectionModeRejectedInSimulator)
         }
     }
 }
@@ -51,6 +57,8 @@ pub fn validate_protection_mode_for_runtime(
 pub enum PublishError {
     #[error("unencrypted_test_draft protection mode is test-only and rejected outside the offline simulator")]
     DraftProtectionModeRejectedOutsideSimulator,
+    #[error("provider_managed protection mode is rejected inside the offline draft simulator (use PublicationRuntimeMode::Production)")]
+    ProductionProtectionModeRejectedInSimulator,
     #[error("format error while planning publication: {0}")]
     Format(#[from] FormatError),
     #[error("previous manifest belongs to library {actual:?}, expected {expected:?}")]
@@ -293,6 +301,36 @@ pub fn plan_publication_with_resolver<F>(
     state: &ReplicaState,
     previous_manifest: Option<&LibraryManifest>,
     known_remote_blobs: &BTreeMap<Sha256Digest, u64>,
+    resolve_missing_blob: F,
+) -> PublishResult<StreamingPublicationPlan>
+where
+    F: FnMut(&BlobRef) -> PublishResult<Option<BlobPayloadSource>>,
+{
+    plan_publication_with_resolver_and_mode(
+        library_id,
+        writer_id,
+        generation,
+        state,
+        previous_manifest,
+        known_remote_blobs,
+        ProtectionMode::UnencryptedTestDraft,
+        resolve_missing_blob,
+    )
+}
+
+/// Core shared publication planner parameterized by explicit `ProtectionMode`
+/// so both `UnencryptedTestDraft` (offline simulator) and `ProviderManaged`
+/// (production-format cloud path) share one exact staging, verification, and
+/// retry implementation with zero mode mixing.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_publication_with_resolver_and_mode<F>(
+    library_id: &LibraryId,
+    writer_id: WriterId,
+    generation: u64,
+    state: &ReplicaState,
+    previous_manifest: Option<&LibraryManifest>,
+    known_remote_blobs: &BTreeMap<Sha256Digest, u64>,
+    protection_mode: ProtectionMode,
     mut resolve_missing_blob: F,
 ) -> PublishResult<StreamingPublicationPlan>
 where
@@ -312,6 +350,17 @@ where
                 actual: prev.writer_id,
             });
         }
+        if prev.protection_mode != protection_mode {
+            return Err(FormatError::ProtectionModeMismatch {
+                object_key: prev
+                    .object_key()
+                    .map(|k| k.as_str())
+                    .unwrap_or_else(|_| "<previous-manifest>".to_string()),
+                expected: protection_mode,
+                actual: prev.protection_mode,
+            }
+            .into());
+        }
         if generation <= prev.generation {
             return Err(PublishError::NonMonotonicGeneration {
                 previous: prev.generation,
@@ -320,7 +369,13 @@ where
         }
     }
 
-    let encoded = encode_writer_generation(library_id, writer_id, generation, state)?;
+    let encoded = encode_writer_generation_with_mode(
+        library_id,
+        writer_id,
+        generation,
+        state,
+        protection_mode,
+    )?;
 
     let prev_chunk_set: BTreeSet<(ObjectKey, Sha256Digest, u64)> = previous_manifest
         .map(|prev| {
@@ -925,6 +980,7 @@ pub(crate) fn reconstruct_latest_complete_generation_with_bytes<P: SyncObjectPro
     library_id: &LibraryId,
     writer_id: WriterId,
     cached_manifests: &BTreeMap<ObjectKey, Vec<u8>>,
+    expected_protection_mode: Option<ProtectionMode>,
 ) -> ReconstructResult<(
     LatestGenerationScan,
     Option<(ObjectKey, Vec<u8>, Sha256Digest)>,
@@ -961,6 +1017,21 @@ pub(crate) fn reconstruct_latest_complete_generation_with_bytes<P: SyncObjectPro
                 expected: entry.meta.digest.as_prefixed_str(),
                 actual: actual_meta.digest.as_prefixed_str(),
             }));
+        }
+        // Fail closed on format/protection_mode mismatch BEFORE attempting chunk
+        // reconstruction or skipping past a newer generation!
+        let decoded_manifest =
+            decode_manifest(library_id, Some(writer_id), &entry.key, &manifest_bytes)?;
+        if let Some(expected_mode) = expected_protection_mode {
+            if decoded_manifest.protection_mode != expected_mode {
+                return Err(ReconstructError::Format(
+                    FormatError::ProtectionModeMismatch {
+                        object_key: entry.key.as_str(),
+                        expected: expected_mode,
+                        actual: decoded_manifest.protection_mode,
+                    },
+                ));
+            }
         }
         match reconstruct_generation_from_manifest_bytes(
             provider,
@@ -1013,6 +1084,7 @@ pub fn reconstruct_latest_complete_generation<P: SyncObjectProvider>(
         library_id,
         writer_id,
         &BTreeMap::new(),
+        None,
     )?;
     Ok(scan)
 }
