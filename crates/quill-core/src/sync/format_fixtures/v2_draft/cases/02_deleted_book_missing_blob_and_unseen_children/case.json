@@ -1,0 +1,450 @@
+{
+  "id": "02_deleted_book_missing_blob_and_unseen_children",
+  "description": "Preserves deleted book tombstone history without its gone never-uploaded blob, deletion survival via concurrent highlight, unparented reading state and chat for book-missing, and an orphan chat message whose parent chat is absent.",
+  "library_id": "lib-tombstone-01",
+  "objects": [
+    {
+      "file": "blob_01.bin",
+      "object_key": "v2/libraries/lib-tombstone-01/blobs/sha256-c98868533b670dc6d9fe6c69118675734bb9e85bcf5106122e168031c56b38b0",
+      "byte_length": 23,
+      "digest": "sha256:c98868533b670dc6d9fe6c69118675734bb9e85bcf5106122e168031c56b38b0"
+    },
+    {
+      "file": "annotations_0001.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/chunks/annotations/sha256-b4f3e8d68ba2c5450d7b63247b62c4fe866d76af9875c0f7a32e294fa520fdf9.json",
+      "byte_length": 807,
+      "digest": "sha256:b4f3e8d68ba2c5450d7b63247b62c4fe866d76af9875c0f7a32e294fa520fdf9"
+    },
+    {
+      "file": "catalog_0001.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-1e050ac2d7dbc891e28dbf338f4f0321e444f77fa44b4593a24fc6a4f4594161.json",
+      "byte_length": 1993,
+      "digest": "sha256:1e050ac2d7dbc891e28dbf338f4f0321e444f77fa44b4593a24fc6a4f4594161"
+    },
+    {
+      "file": "chats_0001.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-124d51252eeac73521a86b2b185fa1c68cd080cc2043855a3b6988448afd3930.json",
+      "byte_length": 785,
+      "digest": "sha256:124d51252eeac73521a86b2b185fa1c68cd080cc2043855a3b6988448afd3930"
+    },
+    {
+      "file": "orphan_chats_0001.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/chunks/orphan_chats/sha256-03282c130174c0d27b0417fcb2a8673af8e199b10bea02bd2e7a4e3ba33553e3.json",
+      "byte_length": 558,
+      "digest": "sha256:03282c130174c0d27b0417fcb2a8673af8e199b10bea02bd2e7a4e3ba33553e3"
+    },
+    {
+      "file": "reading_state_0001.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-1ba5cf01ea616a55d36e09eb18dab235ca40d63001ceb39dc4e6112a5c1bcf60.json",
+      "byte_length": 428,
+      "digest": "sha256:1ba5cf01ea616a55d36e09eb18dab235ca40d63001ceb39dc4e6112a5c1bcf60"
+    },
+    {
+      "file": "manifest_0001_g1.json",
+      "object_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 1943,
+      "digest": "sha256:91219a5cd8b4546fb994804bc29a98dd4ee851b114d069abf7bd63a7542259ab"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-tombstone-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 1943,
+      "manifest_digest": "sha256:91219a5cd8b4546fb994804bc29a98dd4ee851b114d069abf7bd63a7542259ab",
+      "expected_state": {
+        "books": {
+          "book-ephemeral": {
+            "id": "book-ephemeral",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:9e9c6873260b05ad2763a2d194141d681e6218b3dab3a7450c1778e83fbfad14",
+              "byte_length": 29,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": null,
+            "created_at": 1700000020000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "deleted",
+                    "covered_fields": {
+                      "author": {
+                        "10000000-0000-4000-8000-000000000001": 3
+                      },
+                      "title": {
+                        "10000000-0000-4000-8000-000000000001": 2
+                      }
+                    }
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 7
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 1
+                  }
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Deleted Draft",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Temp",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          },
+          "book-surviving": {
+            "id": "book-surviving",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c98868533b670dc6d9fe6c69118675734bb9e85bcf5106122e168031c56b38b0",
+              "byte_length": 23,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": null,
+            "created_at": 1700000021000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "deleted",
+                    "covered_fields": {
+                      "author": {
+                        "10000000-0000-4000-8000-000000000001": 6
+                      },
+                      "title": {
+                        "10000000-0000-4000-8000-000000000001": 5
+                      }
+                    }
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 8
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 4
+                  }
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Surviving Book",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Author",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 6
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": []
+            }
+          }
+        },
+        "reading_states": {
+          "book-missing": {
+            "book_id": "book-missing",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 42,
+                    "locator": "epubcfi(/6/8!/4/2)"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 50
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-rescue": {
+            "id": "hl-rescue",
+            "book_id": "book-surviving",
+            "cfi_range": "epubcfi(/6/2!/4/2)",
+            "text_content": "Rescued passage",
+            "created_at": 1700000022000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "green",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Keeps book alive",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_memberships": {},
+        "chats": {
+          "chat-unparented": {
+            "id": "chat-unparented",
+            "book_id": "book-missing",
+            "model": null,
+            "metadata": null,
+            "created_at": 1700000023000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 51
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Early chat",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 52
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": false,
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 53
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages": {
+          "msg-orphan-1": {
+            "id": "msg-orphan-1",
+            "chat_id": "chat-not-yet-arrived",
+            "role": "user",
+            "content": "Arrived before parent chat",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000024000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 54
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected_projection": {
+        "books": {
+          "book-surviving": {
+            "id": "book-surviving",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:c98868533b670dc6d9fe6c69118675734bb9e85bcf5106122e168031c56b38b0",
+              "byte_length": 23,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": null,
+            "created_at": 1700000021000,
+            "title": "Surviving Book",
+            "author": "Author",
+            "description": null,
+            "genre": null,
+            "survived_deletion": {
+              "deletion_authors": [
+                {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 8
+                }
+              ],
+              "causes": [
+                {
+                  "kind": "surviving_descendant",
+                  "entity": {
+                    "kind": "highlight",
+                    "id": "hl-rescue"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "reading_states": {},
+        "highlights": {
+          "hl-rescue": {
+            "color": "green",
+            "note": "Keeps book alive",
+            "note_variants": [
+              {
+                "value": "Keeps book alive",
+                "authors": [
+                  {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 3
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": false
+          }
+        },
+        "bookmarks": {},
+        "vocab_words": {},
+        "collections": {},
+        "collection_order": [],
+        "collection_memberships": [],
+        "chats": {},
+        "chat_messages": {},
+        "content_refs": [
+          {
+            "digest": "sha256:c98868533b670dc6d9fe6c69118675734bb9e85bcf5106122e168031c56b38b0",
+            "byte_length": 23,
+            "media_type": "application/epub+zip"
+          }
+        ],
+        "suppressed_entities": [
+          {
+            "kind": "book",
+            "id": "book-ephemeral"
+          }
+        ],
+        "unresolved_children": [
+          {
+            "entity": {
+              "kind": "reading_state",
+              "book_id": "book-missing"
+            },
+            "missing_parents": [
+              {
+                "kind": "book",
+                "id": "book-missing"
+              }
+            ]
+          },
+          {
+            "entity": {
+              "kind": "chat",
+              "id": "chat-unparented"
+            },
+            "missing_parents": [
+              {
+                "kind": "book",
+                "id": "book-missing"
+              }
+            ]
+          },
+          {
+            "entity": {
+              "kind": "chat_message",
+              "id": "msg-orphan-1"
+            },
+            "missing_parents": [
+              {
+                "kind": "chat",
+                "id": "chat-not-yet-arrived"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

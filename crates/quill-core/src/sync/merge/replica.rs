@@ -849,8 +849,19 @@ impl Replica {
         self.state.merge_into(incoming)
     }
 
+    fn ensure_counter_headroom(&self, count: u64) -> MergeResult<()> {
+        self.counter
+            .checked_add(count)
+            .ok_or(MergeError::InvalidCounter(0))?;
+        Ok(())
+    }
+
     fn peek_next_author(&self) -> MergeResult<AuthoringPair> {
-        AuthoringPair::new(self.writer_id, self.counter + 1)
+        let next = self
+            .counter
+            .checked_add(1)
+            .ok_or(MergeError::InvalidCounter(0))?;
+        AuthoringPair::new(self.writer_id, next)
     }
 
     fn alloc_author(&mut self) -> MergeResult<AuthoringPair> {
@@ -1024,6 +1035,12 @@ impl Replica {
         if let Some(pos) = &initial_position {
             pos.validate()?;
         }
+
+        let needed_counters = 3u64
+            + u64::from(description.is_some())
+            + u64::from(genre.is_some())
+            + u64::from(initial_position.is_some());
+        self.ensure_counter_headroom(needed_counters)?;
 
         let lifecycle_author = self.alloc_author()?;
         let title_author = self.alloc_author()?;
@@ -1210,6 +1227,69 @@ impl Replica {
             return Ok(false);
         }
 
+        let hl_ids: Vec<String> = self
+            .state
+            .highlights
+            .iter()
+            .filter(|(id, hl)| hl.book_id == book_id && live.alive_highlights.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let bm_ids: Vec<String> = self
+            .state
+            .bookmarks
+            .iter()
+            .filter(|(id, bm)| bm.book_id == book_id && live.alive_bookmarks.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let vw_ids: Vec<String> = self
+            .state
+            .vocab_words
+            .iter()
+            .filter(|(id, vw)| vw.book_id == book_id && live.alive_vocab_words.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let chat_ids: Vec<String> = self
+            .state
+            .chats
+            .iter()
+            .filter(|(id, c)| c.book_id == book_id && live.alive_chats.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let chat_msg_ids: Vec<(String, Vec<String>)> = chat_ids
+            .iter()
+            .map(|chat_id| {
+                let msg_ids = self
+                    .state
+                    .chat_messages
+                    .iter()
+                    .filter(|(id, m)| {
+                        m.chat_id == *chat_id && live.alive_chat_messages.contains_key(*id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                (chat_id.clone(), msg_ids)
+            })
+            .collect();
+        let membership_collections: Vec<String> = live
+            .alive_memberships
+            .iter()
+            .filter(|(_, bid)| bid == book_id)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+
+        let total_msg_count: u64 = chat_msg_ids
+            .iter()
+            .map(|(_, msgs)| msgs.len() as u64)
+            .sum();
+        let needed_counters = 1u64
+            .saturating_add(hl_ids.len() as u64)
+            .saturating_add(bm_ids.len() as u64)
+            .saturating_add(vw_ids.len() as u64)
+            .saturating_add(chat_msg_ids.len() as u64)
+            .saturating_add(total_msg_count)
+            .saturating_add(membership_collections.len() as u64);
+        self.ensure_counter_headroom(needed_counters)?;
+
         let book_covered = self.state.books[book_id]
             .covered_fields(self.state.reading_states.get(book_id));
         let book_author = self.alloc_author()?;
@@ -1220,13 +1300,6 @@ impl Replica {
             .lifecycle
             .author_superseding_all(book_author, LifecycleState::deleted(book_covered))?;
 
-        let hl_ids: Vec<String> = self
-            .state
-            .highlights
-            .iter()
-            .filter(|(id, hl)| hl.book_id == book_id && live.alive_highlights.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .collect();
         for hl_id in hl_ids {
             let covered = self.state.highlights[&hl_id].covered_fields();
             let author = self.alloc_author()?;
@@ -1238,13 +1311,6 @@ impl Replica {
                 .author_superseding_all(author, LifecycleState::deleted(covered))?;
         }
 
-        let bm_ids: Vec<String> = self
-            .state
-            .bookmarks
-            .iter()
-            .filter(|(id, bm)| bm.book_id == book_id && live.alive_bookmarks.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .collect();
         for bm_id in bm_ids {
             let covered = self.state.bookmarks[&bm_id].covered_fields();
             let author = self.alloc_author()?;
@@ -1256,13 +1322,6 @@ impl Replica {
                 .author_superseding_all(author, LifecycleState::deleted(covered))?;
         }
 
-        let vw_ids: Vec<String> = self
-            .state
-            .vocab_words
-            .iter()
-            .filter(|(id, vw)| vw.book_id == book_id && live.alive_vocab_words.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .collect();
         for vw_id in vw_ids {
             let covered = self.state.vocab_words[&vw_id].covered_fields();
             let author = self.alloc_author()?;
@@ -1274,14 +1333,7 @@ impl Replica {
                 .author_superseding_all(author, LifecycleState::deleted(covered))?;
         }
 
-        let chat_ids: Vec<String> = self
-            .state
-            .chats
-            .iter()
-            .filter(|(id, c)| c.book_id == book_id && live.alive_chats.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for chat_id in chat_ids {
+        for (chat_id, msg_ids) in chat_msg_ids {
             let covered = self.state.chats[&chat_id].covered_fields();
             let author = self.alloc_author()?;
             self.state
@@ -1291,15 +1343,6 @@ impl Replica {
                 .lifecycle
                 .author_superseding_all(author, LifecycleState::deleted(covered))?;
 
-            let msg_ids: Vec<String> = self
-                .state
-                .chat_messages
-                .iter()
-                .filter(|(id, m)| {
-                    m.chat_id == chat_id && live.alive_chat_messages.contains_key(*id)
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
             for msg_id in msg_ids {
                 let covered = self.state.chat_messages[&msg_id].covered_fields();
                 let msg_author = self.alloc_author()?;
@@ -1312,12 +1355,6 @@ impl Replica {
             }
         }
 
-        let membership_collections: Vec<String> = live
-            .alive_memberships
-            .iter()
-            .filter(|(_, bid)| bid == book_id)
-            .map(|(cid, _)| cid.clone())
-            .collect();
         for cid in membership_collections {
             let author = self.alloc_author()?;
             self.state
@@ -1768,6 +1805,7 @@ impl Replica {
             });
         }
         self.ensure_book_not_suppressed(&book_id)?;
+        self.ensure_counter_headroom(2 + u64::from(note.is_some()))?;
 
         let lifecycle_author = self.alloc_author()?;
         let color_author = self.alloc_author()?;
@@ -2003,6 +2041,7 @@ impl Replica {
             });
         }
         self.ensure_book_not_suppressed(&book_id)?;
+        self.ensure_counter_headroom(1 + u64::from(label.is_some()))?;
 
         let lifecycle_author = self.alloc_author()?;
         let label_reg = if let Some(label_text) = label {
@@ -2140,6 +2179,7 @@ impl Replica {
             });
         }
         self.ensure_book_not_suppressed(&book_id)?;
+        self.ensure_counter_headroom(2)?;
 
         let lifecycle_author = self.alloc_author()?;
         let schedule_author = self.alloc_author()?;
@@ -2271,6 +2311,7 @@ impl Replica {
                 id,
             });
         }
+        self.ensure_counter_headroom(3)?;
         let lifecycle_author = self.alloc_author()?;
         let name_author = self.alloc_author()?;
         let order_author = self.alloc_author()?;
@@ -2368,6 +2409,14 @@ impl Replica {
             return Ok(false);
         }
 
+        let member_books: Vec<String> = live
+            .alive_memberships
+            .iter()
+            .filter(|(cid, _)| cid == collection_id)
+            .map(|(_, bid)| bid.clone())
+            .collect();
+        self.ensure_counter_headroom(1u64.saturating_add(member_books.len() as u64))?;
+
         let covered = self.state.collections[collection_id].covered_fields();
         let author = self.alloc_author()?;
         self.state
@@ -2377,12 +2426,6 @@ impl Replica {
             .lifecycle
             .author_superseding_all(author, LifecycleState::deleted(covered))?;
 
-        let member_books: Vec<String> = live
-            .alive_memberships
-            .iter()
-            .filter(|(cid, _)| cid == collection_id)
-            .map(|(_, bid)| bid.clone())
-            .collect();
         for book_id in member_books {
             let rm_author = self.alloc_author()?;
             self.state
@@ -2516,6 +2559,7 @@ impl Replica {
             return Err(MergeError::DuplicateEntityId { kind: "chat", id });
         }
         self.ensure_book_not_suppressed(&book_id)?;
+        self.ensure_counter_headroom(3)?;
 
         let lifecycle_author = self.alloc_author()?;
         let title_author = self.alloc_author()?;
@@ -2603,6 +2647,15 @@ impl Replica {
             return Ok(false);
         }
 
+        let msg_ids: Vec<String> = self
+            .state
+            .chat_messages
+            .iter()
+            .filter(|(id, m)| m.chat_id == chat_id && live.alive_chat_messages.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.ensure_counter_headroom(1u64.saturating_add(msg_ids.len() as u64))?;
+
         let covered = self.state.chats[chat_id].covered_fields();
         let author = self.alloc_author()?;
         self.state
@@ -2612,13 +2665,6 @@ impl Replica {
             .lifecycle
             .author_superseding_all(author, LifecycleState::deleted(covered))?;
 
-        let msg_ids: Vec<String> = self
-            .state
-            .chat_messages
-            .iter()
-            .filter(|(id, m)| m.chat_id == chat_id && live.alive_chat_messages.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .collect();
         for msg_id in msg_ids {
             let msg_covered = self.state.chat_messages[&msg_id].covered_fields();
             let msg_author = self.alloc_author()?;

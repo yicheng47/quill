@@ -1,0 +1,1585 @@
+{
+  "id": "01_full_library_and_page_turn_reuse",
+  "description": "Two immutable writer generations covering all 9 M2 domains, unresolved competing highlight notes, and exact chunk/blob reuse across a single page turn (only reading_state and gen-2 manifest are new).",
+  "library_id": "lib-alpha-01",
+  "objects": [
+    {
+      "file": "blob_01.bin",
+      "object_key": "v2/libraries/lib-alpha-01/blobs/sha256-391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+      "byte_length": 32,
+      "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312"
+    },
+    {
+      "file": "blob_02.bin",
+      "object_key": "v2/libraries/lib-alpha-01/blobs/sha256-6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+      "byte_length": 32,
+      "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d"
+    },
+    {
+      "file": "blob_03.bin",
+      "object_key": "v2/libraries/lib-alpha-01/blobs/sha256-87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+      "byte_length": 27,
+      "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3"
+    },
+    {
+      "file": "annotations_0001.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/annotations/sha256-4bc8a772d1a34489197c721606f425f3bf80638dd8dd4b53ae16e33e34967490.json",
+      "byte_length": 2118,
+      "digest": "sha256:4bc8a772d1a34489197c721606f425f3bf80638dd8dd4b53ae16e33e34967490"
+    },
+    {
+      "file": "catalog_0001.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/catalog/sha256-2af1fe3ebdaeb15c9a88e283644c9011181d0c259309b5e07b79ef577524b910.json",
+      "byte_length": 2814,
+      "digest": "sha256:2af1fe3ebdaeb15c9a88e283644c9011181d0c259309b5e07b79ef577524b910"
+    },
+    {
+      "file": "chats_0001.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-07c06f77dad27af22a9117f866dc315d896fcb3f1cb501ad62001b93c1605e2c.json",
+      "byte_length": 1094,
+      "digest": "sha256:07c06f77dad27af22a9117f866dc315d896fcb3f1cb501ad62001b93c1605e2c"
+    },
+    {
+      "file": "chats_0001_02.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/chats/sha256-f75acc0cba0ff5640e4c15ccea39cd7657de30ba88301be971278fb177d42e4b.json",
+      "byte_length": 1094,
+      "digest": "sha256:f75acc0cba0ff5640e4c15ccea39cd7657de30ba88301be971278fb177d42e4b"
+    },
+    {
+      "file": "reading_state_0001.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-2bddb0c529bc7870d2247d12b7672ed2fd8e0cb7b68a61e89edf81ce97658cd1.json",
+      "byte_length": 655,
+      "digest": "sha256:2bddb0c529bc7870d2247d12b7672ed2fd8e0cb7b68a61e89edf81ce97658cd1"
+    },
+    {
+      "file": "reading_state_0001_02.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-75ef48b545b8463526e5f8f24a4017fcfd7c9a2c5c39c5755e63f539dc3c6128.json",
+      "byte_length": 696,
+      "digest": "sha256:75ef48b545b8463526e5f8f24a4017fcfd7c9a2c5c39c5755e63f539dc3c6128"
+    },
+    {
+      "file": "manifest_0001_g1.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "byte_length": 2367,
+      "digest": "sha256:3f5181266f93811f4abb353abaecb21c089da5b6fa30916b7831cd7d66e8d0d0"
+    },
+    {
+      "file": "manifest_0001_g2.json",
+      "object_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000002.json",
+      "byte_length": 2367,
+      "digest": "sha256:cd98a798e1ac3d32fabe79d1928d434792d5dd6c15d6dd3af888aeb587689235"
+    }
+  ],
+  "generations": [
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 1,
+      "manifest_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+      "manifest_byte_length": 2367,
+      "manifest_digest": "sha256:3f5181266f93811f4abb353abaecb21c089da5b6fa30916b7831cd7d66e8d0d0",
+      "expected_state": {
+        "books": {
+          "book-dune": {
+            "id": "book-dune",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+              "byte_length": 32,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+              "byte_length": 27,
+              "media_type": "image/jpeg"
+            },
+            "created_at": 1700000001000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Dune",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Frank Herbert",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": [
+                {
+                  "value": "Desert classic",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Sci-Fi",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-spec": {
+            "id": "book-spec",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+              "byte_length": 32,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000002000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 7
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Sync Spec",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 8
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Quill Team",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Engineering",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 10
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "reading_states": {
+          "book-dune": {
+            "book_id": "book-dune",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 25,
+                    "locator": "epubcfi(/6/4!/4/2/1:0)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 6
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-spec": {
+            "book_id": "book-spec",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "finished",
+                    "progress": 100,
+                    "locator": "pdf:v1:p12:0,0,500,700"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 11
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-1": {
+            "id": "hl-1",
+            "book_id": "book-dune",
+            "cfi_range": "epubcfi(/6/4!/4/6/1:0,/4/6/1:24)",
+            "text_content": "Fear is the mind-killer.",
+            "created_at": 1700000003000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "yellow",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 13
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Competing note B",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 14
+                  }
+                },
+                {
+                  "value": "Revised note A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 14
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {
+          "bm-1": {
+            "id": "bm-1",
+            "book_id": "book-spec",
+            "cfi": "pdf:v1:p4:10,20,100,40",
+            "created_at": 1700000004000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 16
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "label": {
+              "candidates": [
+                {
+                  "value": "Key invariant",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 17
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words": {
+          "vw-1": {
+            "id": "vw-1",
+            "book_id": "book-dune",
+            "word": "gom jabbar",
+            "definition": "High-handed enemy",
+            "context_sentence": "The gom jabbar is a test.",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/8)",
+            "created_at": 1700000005000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 18
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "schedule": {
+              "candidates": [
+                {
+                  "value": {
+                    "mastery": "learning",
+                    "next_review_at": 1700100000000
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 20
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 19
+                  }
+                }
+              ]
+            },
+            "reviews": {
+              "base_count": 0,
+              "writer_increments": {
+                "10000000-0000-4000-8000-000000000001": 1
+              }
+            }
+          }
+        },
+        "collections": {
+          "col-1": {
+            "id": "col-1",
+            "created_at": 1700000006000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 21
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "name": {
+              "candidates": [
+                {
+                  "value": "Favorites",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 22
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "sort_order": {
+              "candidates": [
+                {
+                  "value": 1,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 23
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships": {
+          "col-1": {
+            "book-dune": {
+              "collection_id": "col-1",
+              "book_id": "book-dune",
+              "state": {
+                "candidates": [
+                  {
+                    "value": "present",
+                    "author": {
+                      "writer": "10000000-0000-4000-8000-000000000001",
+                      "counter": 24
+                    },
+                    "supersedes": {}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "chats": {
+          "chat-dune": {
+            "id": "chat-dune",
+            "book_id": "book-dune",
+            "model": "gpt-5",
+            "metadata": null,
+            "created_at": 1700000007000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 25
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Ecology",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 26
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": true,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 27
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "chat-spec": {
+            "id": "chat-spec",
+            "book_id": "book-spec",
+            "model": null,
+            "metadata": null,
+            "created_at": 1700000009000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 29
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Review",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 30
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": false,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 31
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages": {
+          "msg-dune-1": {
+            "id": "msg-dune-1",
+            "chat_id": "chat-dune",
+            "role": "user",
+            "content": "Explain Arrakis.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000008000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 28
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "msg-spec-1": {
+            "id": "msg-spec-1",
+            "chat_id": "chat-spec",
+            "role": "user",
+            "content": "Check immutability.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000010000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 32
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected_projection": {
+        "books": {
+          "book-dune": {
+            "id": "book-dune",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+              "byte_length": 32,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+              "byte_length": 27,
+              "media_type": "image/jpeg"
+            },
+            "created_at": 1700000001000,
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "description": "Desert classic",
+            "genre": "Sci-Fi"
+          },
+          "book-spec": {
+            "id": "book-spec",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+              "byte_length": 32,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000002000,
+            "title": "Sync Spec",
+            "author": "Quill Team",
+            "description": null,
+            "genre": "Engineering"
+          }
+        },
+        "reading_states": {
+          "book-dune": {
+            "projected": {
+              "status": "reading",
+              "progress": 25,
+              "locator": "epubcfi(/6/4!/4/2/1:0)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 6
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          },
+          "book-spec": {
+            "projected": {
+              "status": "finished",
+              "progress": 100,
+              "locator": "pdf:v1:p12:0,0,500,700"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 11
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {
+          "hl-1": {
+            "color": "yellow",
+            "note": "Competing note B",
+            "note_variants": [
+              {
+                "value": "Competing note B",
+                "authors": [
+                  {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  }
+                ]
+              },
+              {
+                "value": "Revised note A",
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": true
+          }
+        },
+        "bookmarks": {
+          "bm-1": {
+            "id": "bm-1",
+            "book_id": "book-spec",
+            "cfi": "pdf:v1:p4:10,20,100,40",
+            "label": "Key invariant",
+            "created_at": 1700000004000
+          }
+        },
+        "vocab_words": {
+          "vw-1": {
+            "id": "vw-1",
+            "book_id": "book-dune",
+            "word": "gom jabbar",
+            "definition": "High-handed enemy",
+            "context_sentence": "The gom jabbar is a test.",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/8)",
+            "mastery": "learning",
+            "next_review_at": 1700100000000,
+            "review_count": 1,
+            "created_at": 1700000005000
+          }
+        },
+        "collections": {
+          "col-1": {
+            "id": "col-1",
+            "name": "Favorites",
+            "sort_order": 1,
+            "created_at": 1700000006000,
+            "book_ids": [
+              "book-dune"
+            ]
+          }
+        },
+        "collection_order": [
+          "col-1"
+        ],
+        "collection_memberships": [
+          {
+            "collection_id": "col-1",
+            "book_id": "book-dune"
+          }
+        ],
+        "chats": {
+          "chat-dune": {
+            "id": "chat-dune",
+            "book_id": "book-dune",
+            "title": "Ecology",
+            "model": "gpt-5",
+            "pinned": true,
+            "metadata": null,
+            "created_at": 1700000007000,
+            "message_ids": [
+              "msg-dune-1"
+            ],
+            "message_count": 1,
+            "last_message_id": "msg-dune-1",
+            "last_message": "Explain Arrakis."
+          },
+          "chat-spec": {
+            "id": "chat-spec",
+            "book_id": "book-spec",
+            "title": "Review",
+            "model": null,
+            "pinned": false,
+            "metadata": null,
+            "created_at": 1700000009000,
+            "message_ids": [
+              "msg-spec-1"
+            ],
+            "message_count": 1,
+            "last_message_id": "msg-spec-1",
+            "last_message": "Check immutability."
+          }
+        },
+        "chat_messages": {
+          "msg-dune-1": {
+            "id": "msg-dune-1",
+            "chat_id": "chat-dune",
+            "role": "user",
+            "content": "Explain Arrakis.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000008000
+          },
+          "msg-spec-1": {
+            "id": "msg-spec-1",
+            "chat_id": "chat-spec",
+            "role": "user",
+            "content": "Check immutability.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000010000
+          }
+        },
+        "content_refs": [
+          {
+            "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+            "byte_length": 32,
+            "media_type": "application/epub+zip"
+          },
+          {
+            "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+            "byte_length": 32,
+            "media_type": "application/pdf"
+          },
+          {
+            "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+            "byte_length": 27,
+            "media_type": "image/jpeg"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    },
+    {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "generation": 2,
+      "manifest_key": "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000002.json",
+      "manifest_byte_length": 2367,
+      "manifest_digest": "sha256:cd98a798e1ac3d32fabe79d1928d434792d5dd6c15d6dd3af888aeb587689235",
+      "expected_state": {
+        "books": {
+          "book-dune": {
+            "id": "book-dune",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+              "byte_length": 32,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+              "byte_length": 27,
+              "media_type": "image/jpeg"
+            },
+            "created_at": 1700000001000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 1
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Dune",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 2
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Frank Herbert",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 3
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": [
+                {
+                  "value": "Desert classic",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 4
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Sci-Fi",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 5
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "book-spec": {
+            "id": "book-spec",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+              "byte_length": 32,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000002000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 7
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Sync Spec",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 8
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "author": {
+              "candidates": [
+                {
+                  "value": "Quill Team",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 9
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "description": {
+              "candidates": []
+            },
+            "genre": {
+              "candidates": [
+                {
+                  "value": "Engineering",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 10
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "reading_states": {
+          "book-dune": {
+            "book_id": "book-dune",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "reading",
+                    "progress": 31,
+                    "locator": "epubcfi(/6/6!/4/2/1:0)"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 33
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 6
+                  }
+                }
+              ]
+            }
+          },
+          "book-spec": {
+            "book_id": "book-spec",
+            "position": {
+              "candidates": [
+                {
+                  "value": {
+                    "status": "finished",
+                    "progress": 100,
+                    "locator": "pdf:v1:p12:0,0,500,700"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 11
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "highlights": {
+          "hl-1": {
+            "id": "hl-1",
+            "book_id": "book-dune",
+            "cfi_range": "epubcfi(/6/4!/4/6/1:0,/4/6/1:24)",
+            "text_content": "Fear is the mind-killer.",
+            "created_at": 1700000003000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 12
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "color": {
+              "candidates": [
+                {
+                  "value": "yellow",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 13
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "note": {
+              "candidates": [
+                {
+                  "value": "Competing note B",
+                  "author": {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 14
+                  }
+                },
+                {
+                  "value": "Revised note A",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 14
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "bookmarks": {
+          "bm-1": {
+            "id": "bm-1",
+            "book_id": "book-spec",
+            "cfi": "pdf:v1:p4:10,20,100,40",
+            "created_at": 1700000004000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 16
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "label": {
+              "candidates": [
+                {
+                  "value": "Key invariant",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 17
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "vocab_words": {
+          "vw-1": {
+            "id": "vw-1",
+            "book_id": "book-dune",
+            "word": "gom jabbar",
+            "definition": "High-handed enemy",
+            "context_sentence": "The gom jabbar is a test.",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/8)",
+            "created_at": 1700000005000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 18
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "schedule": {
+              "candidates": [
+                {
+                  "value": {
+                    "mastery": "learning",
+                    "next_review_at": 1700100000000
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 20
+                  },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 19
+                  }
+                }
+              ]
+            },
+            "reviews": {
+              "base_count": 0,
+              "writer_increments": {
+                "10000000-0000-4000-8000-000000000001": 1
+              }
+            }
+          }
+        },
+        "collections": {
+          "col-1": {
+            "id": "col-1",
+            "created_at": 1700000006000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 21
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "name": {
+              "candidates": [
+                {
+                  "value": "Favorites",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 22
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "sort_order": {
+              "candidates": [
+                {
+                  "value": 1,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 23
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "collection_memberships": {
+          "col-1": {
+            "book-dune": {
+              "collection_id": "col-1",
+              "book_id": "book-dune",
+              "state": {
+                "candidates": [
+                  {
+                    "value": "present",
+                    "author": {
+                      "writer": "10000000-0000-4000-8000-000000000001",
+                      "counter": 24
+                    },
+                    "supersedes": {}
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "chats": {
+          "chat-dune": {
+            "id": "chat-dune",
+            "book_id": "book-dune",
+            "model": "gpt-5",
+            "metadata": null,
+            "created_at": 1700000007000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 25
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Ecology",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 26
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": true,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 27
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "chat-spec": {
+            "id": "chat-spec",
+            "book_id": "book-spec",
+            "model": null,
+            "metadata": null,
+            "created_at": 1700000009000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 29
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "title": {
+              "candidates": [
+                {
+                  "value": "Review",
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 30
+                  },
+                  "supersedes": {}
+                }
+              ]
+            },
+            "pinned": {
+              "candidates": [
+                {
+                  "value": false,
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 31
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        },
+        "chat_messages": {
+          "msg-dune-1": {
+            "id": "msg-dune-1",
+            "chat_id": "chat-dune",
+            "role": "user",
+            "content": "Explain Arrakis.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000008000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 28
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          },
+          "msg-spec-1": {
+            "id": "msg-spec-1",
+            "chat_id": "chat-spec",
+            "role": "user",
+            "content": "Check immutability.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000010000,
+            "lifecycle": {
+              "candidates": [
+                {
+                  "value": {
+                    "kind": "alive"
+                  },
+                  "author": {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 32
+                  },
+                  "supersedes": {}
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected_projection": {
+        "books": {
+          "book-dune": {
+            "id": "book-dune",
+            "format": "epub",
+            "file_ref": {
+              "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+              "byte_length": 32,
+              "media_type": "application/epub+zip"
+            },
+            "cover_ref": {
+              "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+              "byte_length": 27,
+              "media_type": "image/jpeg"
+            },
+            "created_at": 1700000001000,
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "description": "Desert classic",
+            "genre": "Sci-Fi"
+          },
+          "book-spec": {
+            "id": "book-spec",
+            "format": "pdf",
+            "file_ref": {
+              "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+              "byte_length": 32,
+              "media_type": "application/pdf"
+            },
+            "cover_ref": null,
+            "created_at": 1700000002000,
+            "title": "Sync Spec",
+            "author": "Quill Team",
+            "description": null,
+            "genre": "Engineering"
+          }
+        },
+        "reading_states": {
+          "book-dune": {
+            "projected": {
+              "status": "reading",
+              "progress": 31,
+              "locator": "epubcfi(/6/6!/4/2/1:0)"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 33
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          },
+          "book-spec": {
+            "projected": {
+              "status": "finished",
+              "progress": 100,
+              "locator": "pdf:v1:p12:0,0,500,700"
+            },
+            "projected_authors": [
+              {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 11
+              }
+            ],
+            "alternates": [],
+            "has_conflict": false
+          }
+        },
+        "highlights": {
+          "hl-1": {
+            "color": "yellow",
+            "note": "Competing note B",
+            "note_variants": [
+              {
+                "value": "Competing note B",
+                "authors": [
+                  {
+                    "writer": "7fffffff-0000-4000-8000-000000000002",
+                    "counter": 1
+                  }
+                ]
+              },
+              {
+                "value": "Revised note A",
+                "authors": [
+                  {
+                    "writer": "10000000-0000-4000-8000-000000000001",
+                    "counter": 15
+                  }
+                ]
+              }
+            ],
+            "has_note_conflict": true
+          }
+        },
+        "bookmarks": {
+          "bm-1": {
+            "id": "bm-1",
+            "book_id": "book-spec",
+            "cfi": "pdf:v1:p4:10,20,100,40",
+            "label": "Key invariant",
+            "created_at": 1700000004000
+          }
+        },
+        "vocab_words": {
+          "vw-1": {
+            "id": "vw-1",
+            "book_id": "book-dune",
+            "word": "gom jabbar",
+            "definition": "High-handed enemy",
+            "context_sentence": "The gom jabbar is a test.",
+            "context_explanation": null,
+            "cfi": "epubcfi(/6/4!/4/8)",
+            "mastery": "learning",
+            "next_review_at": 1700100000000,
+            "review_count": 1,
+            "created_at": 1700000005000
+          }
+        },
+        "collections": {
+          "col-1": {
+            "id": "col-1",
+            "name": "Favorites",
+            "sort_order": 1,
+            "created_at": 1700000006000,
+            "book_ids": [
+              "book-dune"
+            ]
+          }
+        },
+        "collection_order": [
+          "col-1"
+        ],
+        "collection_memberships": [
+          {
+            "collection_id": "col-1",
+            "book_id": "book-dune"
+          }
+        ],
+        "chats": {
+          "chat-dune": {
+            "id": "chat-dune",
+            "book_id": "book-dune",
+            "title": "Ecology",
+            "model": "gpt-5",
+            "pinned": true,
+            "metadata": null,
+            "created_at": 1700000007000,
+            "message_ids": [
+              "msg-dune-1"
+            ],
+            "message_count": 1,
+            "last_message_id": "msg-dune-1",
+            "last_message": "Explain Arrakis."
+          },
+          "chat-spec": {
+            "id": "chat-spec",
+            "book_id": "book-spec",
+            "title": "Review",
+            "model": null,
+            "pinned": false,
+            "metadata": null,
+            "created_at": 1700000009000,
+            "message_ids": [
+              "msg-spec-1"
+            ],
+            "message_count": 1,
+            "last_message_id": "msg-spec-1",
+            "last_message": "Check immutability."
+          }
+        },
+        "chat_messages": {
+          "msg-dune-1": {
+            "id": "msg-dune-1",
+            "chat_id": "chat-dune",
+            "role": "user",
+            "content": "Explain Arrakis.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000008000
+          },
+          "msg-spec-1": {
+            "id": "msg-spec-1",
+            "chat_id": "chat-spec",
+            "role": "user",
+            "content": "Check immutability.",
+            "context": null,
+            "metadata": null,
+            "order": 1,
+            "created_at": 1700000010000
+          }
+        },
+        "content_refs": [
+          {
+            "digest": "sha256:391b20f6ee230fa99a5e694c2484c4ee15ce95340ed9f061a524c4201859a312",
+            "byte_length": 32,
+            "media_type": "application/epub+zip"
+          },
+          {
+            "digest": "sha256:6ee8f5883898711adce238d76e1247519701c8a71720a9b80f19c6dbbc4edf3d",
+            "byte_length": 32,
+            "media_type": "application/pdf"
+          },
+          {
+            "digest": "sha256:87e2417b1e3e7c9e0439437bb0deecb375723a657051ace987c9a92eff4ad7a3",
+            "byte_length": 27,
+            "media_type": "image/jpeg"
+          }
+        ],
+        "suppressed_entities": [],
+        "unresolved_children": []
+      }
+    }
+  ]
+}

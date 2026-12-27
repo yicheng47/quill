@@ -1,0 +1,41 @@
+//! Minimal provider object operations, deterministic simulated provider,
+//! offline resumable publication planner, and durable SQLite publication engine
+//! (#370 M3b).
+//!
+//! This module stays strictly offline and isolated from app commands, UI, MCP,
+//! and real cloud providers. Production transfer remains disabled and
+//! `ProtectionMode::UnencryptedTestDraft` is rejected outside the simulator.
+
+mod durable;
+mod planner;
+mod provider;
+
+#[cfg(test)]
+mod durable_tests;
+#[cfg(test)]
+mod tests;
+
+pub use durable::{
+    abandon_paused_staged_generation, bind_destination, check_remote_compatibility_and_forks,
+    deliver_confirmation_callback, disconnect_destination, handle_account_change,
+    load_active_destination, load_destination, load_destination_writer,
+    load_staged_generation_summary, merge_verified_remote_peer, observe_and_confirm_staged,
+    publish_cycle, resume_destination_if_account_matches, stage_or_resume_local,
+    upload_staged_to_provider, AccountChangeOutcome, BindingToken, ConfirmOutcome,
+    ConfirmationCallback, DestinationKey, DestinationRecord, DestinationStatus,
+    DestinationWriterRecord, DurablePublishError, DurablePublishResult, PublishCycleOutcome,
+    RemoteCheckOutcome, StageLocalOutcome, StagedGenerationSummary, UploadOutcome,
+    PUBLICATION_SCHEMA_VERSION,
+};
+pub use planner::{
+    plan_publication, plan_publication_with_resolver, reconstruct_generation_from_provider,
+    reconstruct_latest_complete_generation, reconstruct_library_view,
+    validate_protection_mode_for_runtime, verify_blob_file_streaming, BlobPayloadSource,
+    LatestGenerationScan, ObjectUploadState, PlannedBlob, PlannedObject, PublicationPlan,
+    PublicationRuntimeMode, PublicationSession, PublishError, PublishProgress, PublishResult,
+    PublishStatus, ReconstructError, ReconstructResult, StreamingPublicationPlan,
+};
+pub use provider::{
+    ConfirmAction, ConfirmationStatus, ObjectMeta, ObjectSummary, ProviderError, ProviderOp,
+    ProviderResult, PutOutcome, SimulatedProvider, SyncObjectProvider,
+};

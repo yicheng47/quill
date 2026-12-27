@@ -105,7 +105,7 @@ pub fn normalize_reading_position(
         .map_err(|e| AppError::Other(format!("invalid reading position: {e}")))
 }
 
-fn domain_as_str(domain: SyncDomain) -> &'static str {
+pub(crate) fn domain_as_str(domain: SyncDomain) -> &'static str {
     match domain {
         SyncDomain::Books => "books",
         SyncDomain::ReadingStates => "reading_states",
@@ -119,7 +119,7 @@ fn domain_as_str(domain: SyncDomain) -> &'static str {
     }
 }
 
-fn parse_domain(raw: &str) -> AppResult<SyncDomain> {
+pub(crate) fn parse_domain(raw: &str) -> AppResult<SyncDomain> {
     match raw {
         "books" => Ok(SyncDomain::Books),
         "reading_states" => Ok(SyncDomain::ReadingStates),
@@ -2949,145 +2949,138 @@ pub fn set_connected(db: &Db) -> AppResult<LocalSyncState> {
 // -----------------------------------------------------------------------------
 
 /// Reconstruct the normalized `sync::merge::ReplicaState` from the incremental
-/// SQLite history tables under a single deferred read transaction so concurrent
-/// commits on other connections can never produce a torn snapshot across domains.
-pub fn load_replica_state(db: &Db) -> AppResult<ReplicaState> {
+/// SQLite history tables inside an existing read or write transaction.
+pub(crate) fn load_replica_state_on(tx: &Transaction<'_>) -> AppResult<ReplicaState> {
+    ensure_sync_schema_ready_on(tx)?;
     let mut state = ReplicaState::new();
+
     {
-        let mut conn = db.reader();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        ensure_sync_schema_ready_on(&tx)?;
-
-        {
-            let mut stmt = tx.prepare("SELECT id, record_json FROM sync_books ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: BookRecord =
-                    serde_json::from_str(&raw).map_err(|e| to_app_err("parse sync_books", e))?;
-                state.books.insert(id, rec);
-            }
+        let mut stmt = tx.prepare("SELECT id, record_json FROM sync_books ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: BookRecord =
+                serde_json::from_str(&raw).map_err(|e| to_app_err("parse sync_books", e))?;
+            state.books.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt = tx.prepare(
-                "SELECT book_id, record_json FROM sync_reading_states ORDER BY book_id ASC",
-            )?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (book_id, raw) in rows {
-                let rec: ReadingStateRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_reading_states", e))?;
-                state.reading_states.insert(book_id, rec);
-            }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT book_id, record_json FROM sync_reading_states ORDER BY book_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (book_id, raw) in rows {
+            let rec: ReadingStateRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_reading_states", e))?;
+            state.reading_states.insert(book_id, rec);
         }
+    }
 
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, record_json FROM sync_highlights ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: HighlightRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_highlights", e))?;
-                state.highlights.insert(id, rec);
-            }
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, record_json FROM sync_highlights ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: HighlightRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_highlights", e))?;
+            state.highlights.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, record_json FROM sync_bookmarks ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: BookmarkRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_bookmarks", e))?;
-                state.bookmarks.insert(id, rec);
-            }
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, record_json FROM sync_bookmarks ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: BookmarkRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_bookmarks", e))?;
+            state.bookmarks.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, record_json FROM sync_vocab_words ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: VocabWordRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_vocab_words", e))?;
-                state.vocab_words.insert(id, rec);
-            }
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, record_json FROM sync_vocab_words ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: VocabWordRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_vocab_words", e))?;
+            state.vocab_words.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, record_json FROM sync_collections ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: CollectionRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_collections", e))?;
-                state.collections.insert(id, rec);
-            }
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, record_json FROM sync_collections ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: CollectionRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_collections", e))?;
+            state.collections.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt = tx.prepare(
-                "SELECT collection_id, book_id, record_json
-                 FROM sync_collection_memberships
-                 ORDER BY collection_id ASC, book_id ASC",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (cid, bid, raw) in rows {
-                let rec: CollectionMembershipRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_collection_memberships", e))?;
-                state
-                    .collection_memberships
-                    .entry(cid)
-                    .or_default()
-                    .insert(bid, rec);
-            }
+    {
+        let mut stmt = tx.prepare(
+            "SELECT collection_id, book_id, record_json
+             FROM sync_collection_memberships
+             ORDER BY collection_id ASC, book_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cid, bid, raw) in rows {
+            let rec: CollectionMembershipRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_collection_memberships", e))?;
+            state
+                .collection_memberships
+                .entry(cid)
+                .or_default()
+                .insert(bid, rec);
         }
+    }
 
-        {
-            let mut stmt = tx.prepare("SELECT id, record_json FROM sync_chats ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: ChatRecord =
-                    serde_json::from_str(&raw).map_err(|e| to_app_err("parse sync_chats", e))?;
-                state.chats.insert(id, rec);
-            }
+    {
+        let mut stmt = tx.prepare("SELECT id, record_json FROM sync_chats ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: ChatRecord =
+                serde_json::from_str(&raw).map_err(|e| to_app_err("parse sync_chats", e))?;
+            state.chats.insert(id, rec);
         }
+    }
 
-        {
-            let mut stmt =
-                tx.prepare("SELECT id, record_json FROM sync_chat_messages ORDER BY id ASC")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, raw) in rows {
-                let rec: ChatMessageRecord = serde_json::from_str(&raw)
-                    .map_err(|e| to_app_err("parse sync_chat_messages", e))?;
-                state.chat_messages.insert(id, rec);
-            }
+    {
+        let mut stmt =
+            tx.prepare("SELECT id, record_json FROM sync_chat_messages ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, raw) in rows {
+            let rec: ChatMessageRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_chat_messages", e))?;
+            state.chat_messages.insert(id, rec);
         }
-
-        tx.commit()?;
     }
 
     state
@@ -3096,39 +3089,188 @@ pub fn load_replica_state(db: &Db) -> AppResult<ReplicaState> {
     Ok(state)
 }
 
-/// List all unpublished dirty revisions ordered by `revision_seq ASC`.
-pub fn list_dirty_revisions(db: &Db) -> AppResult<Vec<DirtyRevision>> {
-    let rows = {
-        let mut conn = db.reader();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        ensure_sync_schema_ready_on(&tx)?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT domain, entity_id, secondary_id, field, writer_id, counter, revision_seq,
-                        base_supersedes_json, unpublished_review_delta, updated_at
-                 FROM sync_dirty_revisions
-                 ORDER BY revision_seq ASC, domain ASC, entity_id ASC, secondary_id ASC, field ASC",
+/// Upsert a normalized `ReplicaState` into the incremental M3a `sync_*` tables
+/// inside an existing `BEGIN IMMEDIATE` transaction without minting local dirty
+/// revisions or modifying `sync_local_state`. Used when merging verified remote
+/// fork or peer history so subsequent publications retain both branches' edits.
+pub(crate) fn persist_replica_state_on(
+    tx: &Transaction<'_>,
+    state: &ReplicaState,
+    now: i64,
+) -> AppResult<()> {
+    ensure_sync_schema_ready_on(tx)?;
+    let projected = state.project();
+
+    for record in state.books.values() {
+        let is_deleted = !projected.books.contains_key(&record.id);
+        let json =
+            serde_json::to_string(record).map_err(|e| to_app_err("encode sync_books", e))?;
+        tx.execute(
+            "INSERT INTO sync_books (id, record_json, is_deleted, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               record_json = excluded.record_json,
+               is_deleted = excluded.is_deleted,
+               updated_at = excluded.updated_at",
+            params![record.id, json, i64::from(is_deleted), now],
+        )?;
+    }
+
+    for record in state.reading_states.values() {
+        let json = serde_json::to_string(record)
+            .map_err(|e| to_app_err("encode sync_reading_states", e))?;
+        tx.execute(
+            "INSERT INTO sync_reading_states (book_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO UPDATE SET
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.book_id, json, now],
+        )?;
+    }
+
+    for record in state.highlights.values() {
+        let json =
+            serde_json::to_string(record).map_err(|e| to_app_err("encode sync_highlights", e))?;
+        tx.execute(
+            "INSERT INTO sync_highlights (id, book_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               book_id = excluded.book_id,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, record.book_id, json, now],
+        )?;
+    }
+
+    for record in state.bookmarks.values() {
+        let json =
+            serde_json::to_string(record).map_err(|e| to_app_err("encode sync_bookmarks", e))?;
+        tx.execute(
+            "INSERT INTO sync_bookmarks (id, book_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               book_id = excluded.book_id,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, record.book_id, json, now],
+        )?;
+    }
+
+    for record in state.vocab_words.values() {
+        let json =
+            serde_json::to_string(record).map_err(|e| to_app_err("encode sync_vocab_words", e))?;
+        tx.execute(
+            "INSERT INTO sync_vocab_words (id, book_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               book_id = excluded.book_id,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, record.book_id, json, now],
+        )?;
+    }
+
+    for record in state.collections.values() {
+        let json =
+            serde_json::to_string(record).map_err(|e| to_app_err("encode sync_collections", e))?;
+        tx.execute(
+            "INSERT INTO sync_collections (id, record_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, json, now],
+        )?;
+    }
+
+    for books_map in state.collection_memberships.values() {
+        for record in books_map.values() {
+            let json = serde_json::to_string(record)
+                .map_err(|e| to_app_err("encode sync_collection_memberships", e))?;
+            tx.execute(
+                "INSERT INTO sync_collection_memberships (collection_id, book_id, record_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(collection_id, book_id) DO UPDATE SET
+                   record_json = excluded.record_json,
+                   updated_at = excluded.updated_at",
+                params![record.collection_id, record.book_id, json, now],
             )?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            mapped
-        };
-        tx.commit()?;
-        rows
+        }
+    }
+
+    for record in state.chats.values() {
+        let json = serde_json::to_string(record).map_err(|e| to_app_err("encode sync_chats", e))?;
+        tx.execute(
+            "INSERT INTO sync_chats (id, book_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               book_id = excluded.book_id,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, record.book_id, json, now],
+        )?;
+    }
+
+    for record in state.chat_messages.values() {
+        let msg_order = i64::try_from(record.order)
+            .map_err(|_| AppError::Other(MergeError::InvalidMessageOrder(0).to_string()))?;
+        let json = serde_json::to_string(record)
+            .map_err(|e| to_app_err("encode sync_chat_messages", e))?;
+        tx.execute(
+            "INSERT INTO sync_chat_messages (id, chat_id, msg_order, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               chat_id = excluded.chat_id,
+               msg_order = excluded.msg_order,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![record.id, record.chat_id, msg_order, json, now],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Reconstruct the normalized `sync::merge::ReplicaState` from the incremental
+/// SQLite history tables under a single deferred read transaction so concurrent
+/// commits on other connections can never produce a torn snapshot across domains.
+pub fn load_replica_state(db: &Db) -> AppResult<ReplicaState> {
+    let mut conn = db.reader();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let state = load_replica_state_on(&tx)?;
+    tx.commit()?;
+    Ok(state)
+}
+
+/// List all unpublished dirty revisions ordered by `revision_seq ASC` inside an
+/// existing read or write transaction.
+pub(crate) fn list_dirty_revisions_on(tx: &Transaction<'_>) -> AppResult<Vec<DirtyRevision>> {
+    ensure_sync_schema_ready_on(tx)?;
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT domain, entity_id, secondary_id, field, writer_id, counter, revision_seq,
+                    base_supersedes_json, unpublished_review_delta, updated_at
+             FROM sync_dirty_revisions
+             ORDER BY revision_seq ASC, domain ASC, entity_id ASC, secondary_id ASC, field ASC",
+        )?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        mapped
     };
 
     let mut out = Vec::with_capacity(rows.len());
@@ -3162,6 +3304,15 @@ pub fn list_dirty_revisions(db: &Db) -> AppResult<Vec<DirtyRevision>> {
             updated_at,
         });
     }
+    Ok(out)
+}
+
+/// List all unpublished dirty revisions ordered by `revision_seq ASC`.
+pub fn list_dirty_revisions(db: &Db) -> AppResult<Vec<DirtyRevision>> {
+    let mut conn = db.reader();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let out = list_dirty_revisions_on(&tx)?;
+    tx.commit()?;
     Ok(out)
 }
 

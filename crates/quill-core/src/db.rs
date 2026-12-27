@@ -21,6 +21,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (13, include_str!("../migrations/013_covers_in_db.sql")),
     (14, include_str!("../migrations/014_chats_pagination_index.sql")),
     (15, include_str!("../migrations/015_sync_local_history.sql")),
+    (16, include_str!("../migrations/016_sync_publication.sql")),
 ];
 
 /// SQLite handle for the local library database.
@@ -537,7 +538,7 @@ mod tests {
         let conn = db.conn.lock().unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
     }
 
     #[test]
@@ -574,6 +575,13 @@ mod tests {
         assert!(tables.contains(&"sync_chats".to_string()));
         assert!(tables.contains(&"sync_chat_messages".to_string()));
         assert!(tables.contains(&"sync_dirty_revisions".to_string()));
+        assert!(tables.contains(&"sync_destinations".to_string()));
+        assert!(tables.contains(&"sync_destination_writers".to_string()));
+        assert!(tables.contains(&"sync_writer_manifest_receipts".to_string()));
+        assert!(tables.contains(&"sync_known_remote_blobs".to_string()));
+        assert!(tables.contains(&"sync_staged_generations".to_string()));
+        assert!(tables.contains(&"sync_staged_objects".to_string()));
+        assert!(tables.contains(&"sync_staged_revisions".to_string()));
     }
 
     #[test]
@@ -584,7 +592,7 @@ mod tests {
         Db::run_migrations_on(&conn).unwrap();
         let version: i64 =
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
     }
 
     #[test]
