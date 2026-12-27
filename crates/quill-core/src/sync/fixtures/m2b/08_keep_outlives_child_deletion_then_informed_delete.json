@@ -1,0 +1,659 @@
+{
+  "schema_version": 2,
+  "id": "keep_outlives_child_deletion_then_informed_delete",
+  "description": "Explicit Keep on a book surviving a delete-versus-new-highlight conflict supersedes the deletion so deleting the surviving highlight cannot hide the book (while observed old highlights stay deleted), and a subsequent informed delete after observing Keep removes the book and drops its content references.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 14
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-kept": {
+        "id": "book-kept",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:kept-epub",
+          "byte_length": 1100000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:kept-cover",
+          "byte_length": 32000,
+          "media_type": "image/jpeg"
+        },
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Kept Book",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author K",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-kept-then-deleted": {
+        "id": "book-kept-then-deleted",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:deleted-epub",
+          "byte_length": 950000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Deleted Later",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Author D",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-kept": {
+        "book_id": "book-kept",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 30, "locator": "epubcfi(/6/10!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-kept-then-deleted": {
+        "book_id": "book-kept-then-deleted",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 60, "locator": "epubcfi(/6/20!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {
+      "hl-old-1": {
+        "id": "hl-old-1",
+        "book_id": "book-kept",
+        "cfi_range": "epubcfi(/6/10!/4/2/1:0,/4/2/1:10)",
+        "text_content": "Old quote 1",
+        "created_at": 1700000003000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Old 1",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "hl-old-2": {
+        "id": "hl-old-2",
+        "book_id": "book-kept-then-deleted",
+        "cfi_range": "epubcfi(/6/20!/4/2/1:0,/4/2/1:10)",
+        "text_content": "Old quote 2",
+        "created_at": 1700000004000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Old 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-kept"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-kept-then-deleted"
+    },
+    {
+      "kind": "create_highlight",
+      "replica": "mac_b",
+      "id": "hl-new-1",
+      "book_id": "book-kept",
+      "cfi_range": "epubcfi(/6/12!/4/2/1:0,/4/2/1:18)",
+      "text_content": "Fresh quote 1",
+      "color": "blue",
+      "note": "Saves kept book",
+      "created_at": 1700000050000
+    },
+    {
+      "kind": "create_highlight",
+      "replica": "mac_b",
+      "id": "hl-new-2",
+      "book_id": "book-kept-then-deleted",
+      "cfi_range": "epubcfi(/6/22!/4/2/1:0,/4/2/1:18)",
+      "text_content": "Fresh quote 2",
+      "color": "green",
+      "note": "Saves book before informed delete",
+      "created_at": 1700000051000
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_b",
+      "to": "mac_a"
+    },
+    {
+      "kind": "keep_book",
+      "replica": "mac_a",
+      "book_id": "book-kept",
+      "shown_deletions": [
+        { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 }
+      ]
+    },
+    {
+      "kind": "keep_book",
+      "replica": "mac_a",
+      "book_id": "book-kept-then-deleted",
+      "shown_deletions": [
+        { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 }
+      ]
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_a",
+      "to": "mac_b"
+    },
+    {
+      "kind": "delete_highlight",
+      "replica": "mac_b",
+      "highlight_id": "hl-new-1"
+    },
+    {
+      "kind": "delete_highlight",
+      "replica": "mac_b",
+      "highlight_id": "hl-new-2"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_b",
+      "to": "mac_a"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-kept-then-deleted"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["iphone_c", "mac_a", "mac_b", "iphone_c"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 21,
+      "mac_b": 8
+    },
+    "state": {
+      "books": {
+        "book-kept": {
+          "id": "book-kept",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:kept-epub",
+            "byte_length": 1100000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:kept-cover",
+            "byte_length": 32000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "alive",
+                  "suppressed_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 4 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 2 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 19 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 15 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Kept Book",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author K",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-kept-then-deleted": {
+          "id": "book-kept-then-deleted",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:deleted-epub",
+            "byte_length": 950000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 10 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 11 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 9 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 21 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 20 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Deleted Later",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Author D",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-kept": {
+          "book_id": "book-kept",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 30, "locator": "epubcfi(/6/10!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-kept-then-deleted": {
+          "book_id": "book-kept-then-deleted",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 60, "locator": "epubcfi(/6/20!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {
+        "hl-new-1": {
+          "id": "hl-new-1",
+          "book_id": "book-kept",
+          "cfi_range": "epubcfi(/6/12!/4/2/1:0,/4/2/1:18)",
+          "text_content": "Fresh quote 1",
+          "created_at": 1700000050000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "7fffffff-0000-4000-8000-000000000002": 2 },
+                    "note": { "7fffffff-0000-4000-8000-000000000002": 3 }
+                  }
+                },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 7 },
+                "supersedes": { "7fffffff-0000-4000-8000-000000000002": 1 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "blue",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Saves kept book",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "hl-new-2": {
+          "id": "hl-new-2",
+          "book_id": "book-kept-then-deleted",
+          "cfi_range": "epubcfi(/6/22!/4/2/1:0,/4/2/1:18)",
+          "text_content": "Fresh quote 2",
+          "created_at": 1700000051000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "7fffffff-0000-4000-8000-000000000002": 5 },
+                    "note": { "7fffffff-0000-4000-8000-000000000002": 6 }
+                  }
+                },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 8 },
+                "supersedes": { "7fffffff-0000-4000-8000-000000000002": 4 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "green",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Saves book before informed delete",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "hl-old-1": {
+          "id": "hl-old-1",
+          "book_id": "book-kept",
+          "cfi_range": "epubcfi(/6/10!/4/2/1:0,/4/2/1:10)",
+          "text_content": "Old quote 1",
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 6 },
+                    "note": { "10000000-0000-4000-8000-000000000001": 7 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Old 1",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "hl-old-2": {
+          "id": "hl-old-2",
+          "book_id": "book-kept-then-deleted",
+          "cfi_range": "epubcfi(/6/20!/4/2/1:0,/4/2/1:10)",
+          "text_content": "Old quote 2",
+          "created_at": 1700000004000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 13 },
+                    "note": { "10000000-0000-4000-8000-000000000001": 14 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 12 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Old 2",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-kept": {
+          "id": "book-kept",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:kept-epub",
+            "byte_length": 1100000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:kept-cover",
+            "byte_length": 32000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "title": "Kept Book",
+          "author": "Author K",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {
+        "book-kept": {
+          "projected": { "status": "reading", "progress": 30, "locator": "epubcfi(/6/10!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:kept-cover",
+          "byte_length": 32000,
+          "media_type": "image/jpeg"
+        },
+        {
+          "digest": "sha256:kept-epub",
+          "byte_length": 1100000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "book", "id": "book-kept-then-deleted" },
+        { "kind": "highlight", "id": "hl-new-1" },
+        { "kind": "highlight", "id": "hl-new-2" },
+        { "kind": "highlight", "id": "hl-old-1" },
+        { "kind": "highlight", "id": "hl-old-2" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}

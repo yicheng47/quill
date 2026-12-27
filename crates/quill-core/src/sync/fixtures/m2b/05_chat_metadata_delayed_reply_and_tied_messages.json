@@ -1,0 +1,569 @@
+{
+  "schema_version": 2,
+  "id": "chat_metadata_delayed_reply_and_tied_messages",
+  "description": "Chat title and pinned status merge independently, a delayed reply from a slower clock gets a higher per-chat logical order so it follows its prompt in both thread order and last-message preview, and concurrent tied orders break deterministically by message ID.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 9
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-dune": {
+        "id": "book-dune",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {
+      "chat-delayed": {
+        "id": "chat-delayed",
+        "book_id": "book-dune",
+        "model": "gpt-4o",
+        "metadata": null,
+        "created_at": 1700000500000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Chapter 3",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "pinned": {
+          "candidates": [
+            {
+              "value": false,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "chat-tied": {
+        "id": "chat-tied",
+        "book_id": "book-dune",
+        "model": "claude-sonnet",
+        "metadata": null,
+        "created_at": 1700000500000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Themes",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "pinned": {
+          "candidates": [
+            {
+              "value": false,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "rename_chat",
+      "replica": "mac_a",
+      "chat_id": "chat-delayed",
+      "title": "Dune Chapter 3 Analysis"
+    },
+    {
+      "kind": "set_chat_pinned",
+      "replica": "mac_b",
+      "chat_id": "chat-delayed",
+      "pinned": true
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "mac_a",
+      "id": "msg-01-prompt",
+      "chat_id": "chat-delayed",
+      "role": "user",
+      "content": "Explain the Litany Against Fear.",
+      "context": "Fear is the mind-killer.",
+      "metadata": null,
+      "created_at": 1700000600000
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_a",
+      "to": "iphone_c"
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "iphone_c",
+      "id": "msg-02-reply",
+      "chat_id": "chat-delayed",
+      "role": "assistant",
+      "content": "It is a Bene Gesserit focus technique.",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000000000
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "mac_a",
+      "id": "msg-t1-prompt",
+      "chat_id": "chat-tied",
+      "role": "user",
+      "content": "What drives Paul?",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000600000
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_a",
+      "to": "mac_b"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_a",
+      "to": "iphone_c"
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "mac_b",
+      "id": "msg-t2-alpha",
+      "chat_id": "chat-tied",
+      "role": "assistant",
+      "content": "Duty to House Atreides.",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000900000
+    },
+    {
+      "kind": "add_chat_message",
+      "replica": "iphone_c",
+      "id": "msg-t2-zeta",
+      "chat_id": "chat-tied",
+      "role": "assistant",
+      "content": "Prescience and survival.",
+      "context": null,
+      "metadata": null,
+      "created_at": 1700000100000
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["iphone_c", "mac_a", "mac_b", "iphone_c"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 2,
+      "mac_a": 12,
+      "mac_b": 2
+    },
+    "state": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {
+        "chat-delayed": {
+          "id": "chat-delayed",
+          "book_id": "book-dune",
+          "model": "gpt-4o",
+          "metadata": null,
+          "created_at": 1700000500000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune Chapter 3 Analysis",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "pinned": {
+            "candidates": [
+              {
+                "value": true,
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 6 }
+              }
+            ]
+          }
+        },
+        "chat-tied": {
+          "id": "chat-tied",
+          "book_id": "book-dune",
+          "model": "claude-sonnet",
+          "metadata": null,
+          "created_at": 1700000500000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Themes",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "pinned": {
+            "candidates": [
+              {
+                "value": false,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "chat_messages": {
+        "msg-01-prompt": {
+          "id": "msg-01-prompt",
+          "chat_id": "chat-delayed",
+          "role": "user",
+          "content": "Explain the Litany Against Fear.",
+          "context": "Fear is the mind-killer.",
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000600000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "msg-02-reply": {
+          "id": "msg-02-reply",
+          "chat_id": "chat-delayed",
+          "role": "assistant",
+          "content": "It is a Bene Gesserit focus technique.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000000000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "msg-t1-prompt": {
+          "id": "msg-t1-prompt",
+          "chat_id": "chat-tied",
+          "role": "user",
+          "content": "What drives Paul?",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000600000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "msg-t2-alpha": {
+          "id": "msg-t2-alpha",
+          "chat_id": "chat-tied",
+          "role": "assistant",
+          "content": "Duty to House Atreides.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000900000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "msg-t2-zeta": {
+          "id": "msg-t2-zeta",
+          "chat_id": "chat-tied",
+          "role": "assistant",
+          "content": "Prescience and survival.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000100000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Dune",
+          "author": "Frank Herbert",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {
+        "chat-delayed": {
+          "id": "chat-delayed",
+          "book_id": "book-dune",
+          "title": "Dune Chapter 3 Analysis",
+          "model": "gpt-4o",
+          "pinned": true,
+          "metadata": null,
+          "created_at": 1700000500000,
+          "message_ids": ["msg-01-prompt", "msg-02-reply"],
+          "message_count": 2,
+          "last_message_id": "msg-02-reply",
+          "last_message": "It is a Bene Gesserit focus technique."
+        },
+        "chat-tied": {
+          "id": "chat-tied",
+          "book_id": "book-dune",
+          "title": "Themes",
+          "model": "claude-sonnet",
+          "pinned": false,
+          "metadata": null,
+          "created_at": 1700000500000,
+          "message_ids": ["msg-t1-prompt", "msg-t2-alpha", "msg-t2-zeta"],
+          "message_count": 3,
+          "last_message_id": "msg-t2-zeta",
+          "last_message": "Prescience and survival."
+        }
+      },
+      "chat_messages": {
+        "msg-01-prompt": {
+          "id": "msg-01-prompt",
+          "chat_id": "chat-delayed",
+          "role": "user",
+          "content": "Explain the Litany Against Fear.",
+          "context": "Fear is the mind-killer.",
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000600000
+        },
+        "msg-02-reply": {
+          "id": "msg-02-reply",
+          "chat_id": "chat-delayed",
+          "role": "assistant",
+          "content": "It is a Bene Gesserit focus technique.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000000000
+        },
+        "msg-t1-prompt": {
+          "id": "msg-t1-prompt",
+          "chat_id": "chat-tied",
+          "role": "user",
+          "content": "What drives Paul?",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000600000
+        },
+        "msg-t2-alpha": {
+          "id": "msg-t2-alpha",
+          "chat_id": "chat-tied",
+          "role": "assistant",
+          "content": "Duty to House Atreides.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000900000
+        },
+        "msg-t2-zeta": {
+          "id": "msg-t2-zeta",
+          "chat_id": "chat-tied",
+          "role": "assistant",
+          "content": "Prescience and survival.",
+          "context": null,
+          "metadata": null,
+          "order": 2,
+          "created_at": 1700000100000
+        }
+      },
+      "content_refs": [
+        {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

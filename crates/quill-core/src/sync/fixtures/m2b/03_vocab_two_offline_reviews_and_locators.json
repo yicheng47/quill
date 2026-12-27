@@ -1,0 +1,485 @@
+{
+  "schema_version": 2,
+  "id": "vocab_two_offline_reviews_and_locators",
+  "description": "Simultaneous offline vocabulary reviews couple mastery with next_review_at atomically (breaking ties by unsigned UUID bytes, never wall clock), count every writer's reviews exactly once across replays via per-writer maximums, and preserve EPUB and PDF v1 locators.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 10
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-epub": {
+        "id": "book-epub",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:epub-book",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Invisible Cities",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Italo Calvino",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-pdf": {
+        "id": "book-pdf",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:pdf-book",
+          "byte_length": 900000,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Distributed Systems",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Martin Kleppmann",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {
+      "vocab-epub-1": {
+        "id": "vocab-epub-1",
+        "book_id": "book-epub",
+        "word": "palimpsest",
+        "definition": "A manuscript reused over earlier writing.",
+        "context_sentence": "The city is a palimpsest of older streets.",
+        "context_explanation": "Metaphor for layered urban history.",
+        "cfi": "epubcfi(/6/8!/4/2/1:12)",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "schedule": {
+          "candidates": [
+            {
+              "value": { "mastery": "learning", "next_review_at": 1700100000000 },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "reviews": {
+          "base_count": 1,
+          "writer_increments": {}
+        }
+      },
+      "vocab-pdf-1": {
+        "id": "vocab-pdf-1",
+        "book_id": "book-pdf",
+        "word": "idempotent",
+        "definition": "Unchanged in effect when applied multiple times.",
+        "context_sentence": "Merging replica state must be idempotent.",
+        "context_explanation": null,
+        "cfi": "pdf:v1:p42",
+        "created_at": 1700000011000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "schedule": {
+          "candidates": [
+            {
+              "value": { "mastery": "new", "next_review_at": null },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "reviews": {
+          "base_count": 0,
+          "writer_increments": {}
+        }
+      }
+    },
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "review_vocab_word",
+      "replica": "mac_a",
+      "vocab_id": "vocab-epub-1",
+      "mastery": "learning",
+      "next_review_at": 1700200000000
+    },
+    {
+      "kind": "review_vocab_word",
+      "replica": "mac_b",
+      "vocab_id": "vocab-epub-1",
+      "mastery": "mastered",
+      "next_review_at": 1700900000000
+    },
+    {
+      "kind": "review_vocab_word",
+      "replica": "mac_b",
+      "vocab_id": "vocab-pdf-1",
+      "mastery": "learning",
+      "next_review_at": 1700300000000
+    },
+    {
+      "kind": "review_vocab_word",
+      "replica": "mac_b",
+      "vocab_id": "vocab-pdf-1",
+      "mastery": "mastered",
+      "next_review_at": 1700800000000
+    },
+    {
+      "kind": "review_vocab_word",
+      "replica": "iphone_c",
+      "vocab_id": "vocab-pdf-1",
+      "mastery": "learning",
+      "next_review_at": 1700250000000
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 1,
+      "mac_a": 11,
+      "mac_b": 3
+    },
+    "state": {
+      "books": {
+        "book-epub": {
+          "id": "book-epub",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:epub-book",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Invisible Cities",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Italo Calvino",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:pdf-book",
+            "byte_length": 900000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Distributed Systems",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Martin Kleppmann",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {
+        "vocab-epub-1": {
+          "id": "vocab-epub-1",
+          "book_id": "book-epub",
+          "word": "palimpsest",
+          "definition": "A manuscript reused over earlier writing.",
+          "context_sentence": "The city is a palimpsest of older streets.",
+          "context_explanation": "Metaphor for layered urban history.",
+          "cfi": "epubcfi(/6/8!/4/2/1:12)",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "schedule": {
+            "candidates": [
+              {
+                "value": { "mastery": "mastered", "next_review_at": 1700900000000 },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 8 }
+              },
+              {
+                "value": { "mastery": "learning", "next_review_at": 1700200000000 },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 8 }
+              }
+            ]
+          },
+          "reviews": {
+            "base_count": 1,
+            "writer_increments": {
+              "10000000-0000-4000-8000-000000000001": 1,
+              "7fffffff-0000-4000-8000-000000000002": 1
+            }
+          }
+        },
+        "vocab-pdf-1": {
+          "id": "vocab-pdf-1",
+          "book_id": "book-pdf",
+          "word": "idempotent",
+          "definition": "Unchanged in effect when applied multiple times.",
+          "context_sentence": "Merging replica state must be idempotent.",
+          "context_explanation": null,
+          "cfi": "pdf:v1:p42",
+          "created_at": 1700000011000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "schedule": {
+            "candidates": [
+              {
+                "value": { "mastery": "learning", "next_review_at": 1700250000000 },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              },
+              {
+                "value": { "mastery": "mastered", "next_review_at": 1700800000000 },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 10,
+                  "7fffffff-0000-4000-8000-000000000002": 2
+                }
+              }
+            ]
+          },
+          "reviews": {
+            "base_count": 0,
+            "writer_increments": {
+              "7fffffff-0000-4000-8000-000000000002": 2,
+              "80000000-0000-4000-8000-000000000003": 1
+            }
+          }
+        }
+      },
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-epub": {
+          "id": "book-epub",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:epub-book",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Invisible Cities",
+          "author": "Italo Calvino",
+          "description": null,
+          "genre": null
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:pdf-book",
+            "byte_length": 900000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Distributed Systems",
+          "author": "Martin Kleppmann",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {
+        "vocab-epub-1": {
+          "id": "vocab-epub-1",
+          "book_id": "book-epub",
+          "word": "palimpsest",
+          "definition": "A manuscript reused over earlier writing.",
+          "context_sentence": "The city is a palimpsest of older streets.",
+          "context_explanation": "Metaphor for layered urban history.",
+          "cfi": "epubcfi(/6/8!/4/2/1:12)",
+          "mastery": "mastered",
+          "next_review_at": 1700900000000,
+          "review_count": 3,
+          "created_at": 1700000010000
+        },
+        "vocab-pdf-1": {
+          "id": "vocab-pdf-1",
+          "book_id": "book-pdf",
+          "word": "idempotent",
+          "definition": "Unchanged in effect when applied multiple times.",
+          "context_sentence": "Merging replica state must be idempotent.",
+          "context_explanation": null,
+          "cfi": "pdf:v1:p42",
+          "mastery": "learning",
+          "next_review_at": 1700250000000,
+          "review_count": 3,
+          "created_at": 1700000011000
+        }
+      },
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:epub-book",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:pdf-book",
+          "byte_length": 900000,
+          "media_type": "application/pdf"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

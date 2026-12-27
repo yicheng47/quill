@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::version::{AuthoringPair, FieldCandidate, FieldRegister, MergeError, MergeResult};
+use super::version::{
+    AuthoringPair, FieldCandidate, FieldRegister, MergeError, MergeResult, VersionVector,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,7 +242,15 @@ impl ReadingStateRecord {
     }
 
     pub fn project(&self) -> ReadingStateProjection {
-        let mut groups = self.position.grouped_values();
+        self.project_with_coverage(None)
+    }
+
+    pub fn project_with_coverage(
+        &self,
+        covered: Option<&VersionVector>,
+    ) -> ReadingStateProjection {
+        let effective = self.position.effective_register(covered);
+        let mut groups = effective.grouped_values();
         groups.sort_by_key(|group| {
             std::cmp::Reverse((
                 group.value.status == ReadingStatus::Finished,

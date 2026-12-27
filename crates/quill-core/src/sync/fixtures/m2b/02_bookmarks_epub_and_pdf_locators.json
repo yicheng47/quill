@@ -1,0 +1,564 @@
+{
+  "schema_version": 2,
+  "id": "bookmarks_epub_and_pdf_locators",
+  "description": "Bookmarks merge by ID across EPUB and PDF v1 locators, suppress stale copies after deletion, keep a bookmark alive when a concurrent label edit races deletion, and break tied label edits by authoring pair.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 12
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-epub": {
+        "id": "book-epub",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:epub-book",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-pdf": {
+        "id": "book-pdf",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:pdf-book",
+          "byte_length": 900000,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Handbook",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Quill",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {
+      "bm-epub-del": {
+        "id": "bm-epub-del",
+        "book_id": "book-epub",
+        "cfi": "epubcfi(/6/14!/4/2/1:0)",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "label": {
+          "candidates": [
+            {
+              "value": "Chapter 3",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "bm-pdf-survive": {
+        "id": "bm-pdf-survive",
+        "book_id": "book-pdf",
+        "cfi": "pdf:v1:p18",
+        "created_at": 1700000011000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "label": {
+          "candidates": [
+            {
+              "value": "Figure 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "bm-pdf-tie": {
+        "id": "bm-pdf-tie",
+        "book_id": "book-pdf",
+        "cfi": "pdf:v1:p42",
+        "created_at": 1700000012000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "label": {
+          "candidates": [
+            {
+              "value": "Draft",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "delete_bookmark",
+      "replica": "mac_a",
+      "bookmark_id": "bm-epub-del"
+    },
+    {
+      "kind": "delete_bookmark",
+      "replica": "mac_a",
+      "bookmark_id": "bm-pdf-survive"
+    },
+    {
+      "kind": "set_bookmark_label",
+      "replica": "mac_b",
+      "bookmark_id": "bm-pdf-survive",
+      "label": "Figure 2 — updated"
+    },
+    {
+      "kind": "create_bookmark",
+      "replica": "mac_b",
+      "id": "bm-epub-new",
+      "book_id": "book-epub",
+      "cfi": "epubcfi(/6/20!/4/2/1:0)",
+      "label": "Key quote",
+      "created_at": 1700000020000
+    },
+    {
+      "kind": "create_bookmark",
+      "replica": "iphone_c",
+      "id": "bm-pdf-new",
+      "book_id": "book-pdf",
+      "cfi": "pdf:v1:p99",
+      "label": null,
+      "created_at": 1700000021000
+    },
+    {
+      "kind": "set_bookmark_label",
+      "replica": "mac_b",
+      "bookmark_id": "bm-pdf-tie",
+      "label": "Label B"
+    },
+    {
+      "kind": "set_bookmark_label",
+      "replica": "iphone_c",
+      "bookmark_id": "bm-pdf-tie",
+      "label": "Label C"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "mac_a", "iphone_c", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 2,
+      "mac_a": 14,
+      "mac_b": 4
+    },
+    "state": {
+      "books": {
+        "book-epub": {
+          "id": "book-epub",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:epub-book",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:pdf-book",
+            "byte_length": 900000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Handbook",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Quill",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {
+        "bm-epub-del": {
+          "id": "bm-epub-del",
+          "book_id": "book-epub",
+          "cfi": "epubcfi(/6/14!/4/2/1:0)",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "label": { "10000000-0000-4000-8000-000000000001": 8 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 7 }
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Chapter 3",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "bm-epub-new": {
+          "id": "bm-epub-new",
+          "book_id": "book-epub",
+          "cfi": "epubcfi(/6/20!/4/2/1:0)",
+          "created_at": 1700000020000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Key quote",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "bm-pdf-new": {
+          "id": "bm-pdf-new",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p99",
+          "created_at": 1700000021000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "label": { "candidates": [] }
+        },
+        "bm-pdf-survive": {
+          "id": "bm-pdf-survive",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p18",
+          "created_at": 1700000011000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "label": { "10000000-0000-4000-8000-000000000001": 10 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 9 }
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Figure 2 — updated",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              }
+            ]
+          }
+        },
+        "bm-pdf-tie": {
+          "id": "bm-pdf-tie",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p42",
+          "created_at": 1700000012000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Label C",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 12 }
+              },
+              {
+                "value": "Label B",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 12 }
+              }
+            ]
+          }
+        }
+      },
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-epub": {
+          "id": "book-epub",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:epub-book",
+            "byte_length": 500000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Dune",
+          "author": "Frank Herbert",
+          "description": null,
+          "genre": null
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:pdf-book",
+            "byte_length": 900000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Handbook",
+          "author": "Quill",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {
+        "bm-epub-new": {
+          "id": "bm-epub-new",
+          "book_id": "book-epub",
+          "cfi": "epubcfi(/6/20!/4/2/1:0)",
+          "label": "Key quote",
+          "created_at": 1700000020000
+        },
+        "bm-pdf-new": {
+          "id": "bm-pdf-new",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p99",
+          "label": null,
+          "created_at": 1700000021000
+        },
+        "bm-pdf-survive": {
+          "id": "bm-pdf-survive",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p18",
+          "label": "Figure 2 — updated",
+          "created_at": 1700000011000,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "label",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 }
+              }
+            ]
+          }
+        },
+        "bm-pdf-tie": {
+          "id": "bm-pdf-tie",
+          "book_id": "book-pdf",
+          "cfi": "pdf:v1:p42",
+          "label": "Label C",
+          "created_at": 1700000012000
+        }
+      },
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:epub-book",
+          "byte_length": 500000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:pdf-book",
+          "byte_length": 900000,
+          "media_type": "application/pdf"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "bookmark", "id": "bm-epub-del" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}

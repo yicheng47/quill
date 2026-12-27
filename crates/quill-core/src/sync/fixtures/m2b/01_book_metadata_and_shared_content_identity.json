@@ -1,0 +1,558 @@
+{
+  "schema_version": 2,
+  "id": "book_metadata_and_shared_content_identity",
+  "description": "Book metadata merges field by field across three replicas, tied scalar fields break by unsigned UUID bytes, and two books sharing identical content bytes retain separate book IDs and keep the shared content reference alive when one copy is deleted.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 14
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-dune-a": {
+        "id": "book-dune-a",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": {
+          "candidates": [
+            {
+              "value": "Desert planet",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "genre": {
+          "candidates": [
+            {
+              "value": "Sci-Fi",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-dune-b": {
+        "id": "book-dune-b",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune (Study Copy)",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-pdf-spec": {
+        "id": "book-pdf-spec",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:spec-pdf-v1",
+          "byte_length": 840000,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000003000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Spec",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Unknown Author",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-dune-a": {
+        "book_id": "book-dune-a",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-dune-b": {
+        "book_id": "book-dune-b",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 10, "locator": "epubcfi(/6/4!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-pdf-spec": {
+        "book_id": "book-pdf-spec",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 25, "locator": "pdf:v1:p12" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "set_book_title",
+      "replica": "mac_a",
+      "book_id": "book-dune-a",
+      "title": "Dune (1965)"
+    },
+    {
+      "kind": "set_book_genre",
+      "replica": "mac_b",
+      "book_id": "book-dune-a",
+      "genre": "Science Fiction"
+    },
+    {
+      "kind": "set_book_description",
+      "replica": "iphone_c",
+      "book_id": "book-dune-a",
+      "description": "Arrakis chronicles"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "mac_b",
+      "book_id": "book-pdf-spec",
+      "title": "Sync Spec (Mac B)"
+    },
+    {
+      "kind": "set_book_title",
+      "replica": "iphone_c",
+      "book_id": "book-pdf-spec",
+      "title": "Sync Spec (iPhone C)"
+    },
+    {
+      "kind": "set_book_author",
+      "replica": "mac_b",
+      "book_id": "book-pdf-spec",
+      "author": "Quill Team"
+    },
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-dune-b"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["mac_a", "iphone_c", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 2,
+      "mac_a": 16,
+      "mac_b": 3
+    },
+    "state": {
+      "books": {
+        "book-dune-a": {
+          "id": "book-dune-a",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune (1965)",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 2 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": {
+            "candidates": [
+              {
+                "value": "Arrakis chronicles",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 4 }
+              }
+            ]
+          },
+          "genre": {
+            "candidates": [
+              {
+                "value": "Science Fiction",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          }
+        },
+        "book-dune-b": {
+          "id": "book-dune-b",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 8 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 13 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 7 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 6 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune (Study Copy)",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-pdf-spec": {
+          "id": "book-pdf-spec",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:spec-pdf-v1",
+            "byte_length": 840000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Sync Spec (iPhone C)",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              },
+              {
+                "value": "Sync Spec (Mac B)",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Quill Team",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 11 }
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-dune-a": {
+          "book_id": "book-dune-a",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-dune-b": {
+          "book_id": "book-dune-b",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 10, "locator": "epubcfi(/6/4!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-pdf-spec": {
+          "book_id": "book-pdf-spec",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 25, "locator": "pdf:v1:p12" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-dune-a": {
+          "id": "book-dune-a",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "title": "Dune (1965)",
+          "author": "Frank Herbert",
+          "description": "Arrakis chronicles",
+          "genre": "Science Fiction"
+        },
+        "book-pdf-spec": {
+          "id": "book-pdf-spec",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:spec-pdf-v1",
+            "byte_length": 840000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000003000,
+          "title": "Sync Spec (iPhone C)",
+          "author": "Quill Team",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {
+        "book-dune-a": {
+          "projected": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        },
+        "book-pdf-spec": {
+          "projected": { "status": "reading", "progress": 25, "locator": "pdf:v1:p12" },
+          "projected_authors": [
+            { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:spec-pdf-v1",
+          "byte_length": 840000,
+          "media_type": "application/pdf"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "book", "id": "book-dune-b" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}

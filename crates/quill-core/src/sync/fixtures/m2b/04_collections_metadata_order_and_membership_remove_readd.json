@@ -1,0 +1,550 @@
+{
+  "schema_version": 2,
+  "id": "collections_metadata_order_and_membership_remove_readd",
+  "description": "Collection name and sort_order merge independently, deterministic collection_order sorts by (sort_order, created_at, id), a concurrent membership removal wins regardless of authoring pair, and a later observed explicit re-add supersedes the removal.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 14
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-dune": {
+        "id": "book-dune",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": null,
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {},
+    "highlights": {},
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {
+      "col-concurrent": {
+        "id": "col-concurrent",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "Sci-Fi",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 2,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "col-readd": {
+        "id": "col-readd",
+        "created_at": 1700000020000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "Favorites",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 1,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "col-tie-b": {
+        "id": "col-tie-b",
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "Tie B",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 0,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "collection_memberships": {
+      "col-concurrent": {
+        "book-dune": {
+          "collection_id": "col-concurrent",
+          "book_id": "book-dune",
+          "state": {
+            "candidates": [
+              {
+                "value": "present",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "col-readd": {
+        "book-dune": {
+          "collection_id": "col-readd",
+          "book_id": "book-dune",
+          "state": {
+            "candidates": [
+              {
+                "value": "present",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "rename_collection",
+      "replica": "mac_a",
+      "collection_id": "col-concurrent",
+      "name": "Classic Sci-Fi"
+    },
+    {
+      "kind": "set_collection_sort_order",
+      "replica": "mac_b",
+      "collection_id": "col-concurrent",
+      "sort_order": 0
+    },
+    {
+      "kind": "create_collection",
+      "replica": "iphone_c",
+      "id": "col-tie-a",
+      "name": "Tie A",
+      "sort_order": 0,
+      "created_at": 1700000010000
+    },
+    {
+      "kind": "remove_book_from_collection",
+      "replica": "mac_a",
+      "collection_id": "col-concurrent",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "remove_book_from_collection",
+      "replica": "mac_b",
+      "collection_id": "col-concurrent",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "add_book_to_collection",
+      "replica": "mac_b",
+      "collection_id": "col-concurrent",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "remove_book_from_collection",
+      "replica": "mac_a",
+      "collection_id": "col-readd",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_a",
+      "to": "mac_b"
+    },
+    {
+      "kind": "add_book_to_collection",
+      "replica": "mac_b",
+      "collection_id": "col-readd",
+      "book_id": "book-dune"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["mac_a", "iphone_c", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 3,
+      "mac_a": 17,
+      "mac_b": 4
+    },
+    "state": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {
+        "col-concurrent": {
+          "id": "col-concurrent",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Classic Sci-Fi",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 6 }
+              }
+            ]
+          }
+        },
+        "col-readd": {
+          "id": "col-readd",
+          "created_at": 1700000020000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Favorites",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 1,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "col-tie-a": {
+          "id": "col-tie-a",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Tie A",
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "80000000-0000-4000-8000-000000000003", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "col-tie-b": {
+          "id": "col-tie-b",
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Tie B",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "collection_memberships": {
+        "col-concurrent": {
+          "book-dune": {
+            "collection_id": "col-concurrent",
+            "book_id": "book-dune",
+            "state": {
+              "candidates": [
+                {
+                  "value": "present",
+                  "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                  "supersedes": {
+                    "10000000-0000-4000-8000-000000000001": 13,
+                    "7fffffff-0000-4000-8000-000000000002": 2
+                  }
+                },
+                {
+                  "value": "removed",
+                  "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+                  "supersedes": { "10000000-0000-4000-8000-000000000001": 13 }
+                }
+              ]
+            }
+          }
+        },
+        "col-readd": {
+          "book-dune": {
+            "collection_id": "col-readd",
+            "book_id": "book-dune",
+            "state": {
+              "candidates": [
+                {
+                  "value": "present",
+                  "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                  "supersedes": { "10000000-0000-4000-8000-000000000001": 17 }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": null,
+          "created_at": 1700000001000,
+          "title": "Dune",
+          "author": "Frank Herbert",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {
+        "col-concurrent": {
+          "id": "col-concurrent",
+          "name": "Classic Sci-Fi",
+          "sort_order": 0,
+          "created_at": 1700000010000,
+          "book_ids": []
+        },
+        "col-readd": {
+          "id": "col-readd",
+          "name": "Favorites",
+          "sort_order": 1,
+          "created_at": 1700000020000,
+          "book_ids": ["book-dune"]
+        },
+        "col-tie-a": {
+          "id": "col-tie-a",
+          "name": "Tie A",
+          "sort_order": 0,
+          "created_at": 1700000010000,
+          "book_ids": []
+        },
+        "col-tie-b": {
+          "id": "col-tie-b",
+          "name": "Tie B",
+          "sort_order": 0,
+          "created_at": 1700000010000,
+          "book_ids": []
+        }
+      },
+      "collection_order": ["col-concurrent", "col-tie-a", "col-tie-b", "col-readd"],
+      "collection_memberships": [
+        { "collection_id": "col-readd", "book_id": "book-dune" }
+      ],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        }
+      ],
+      "suppressed_entities": [],
+      "unresolved_children": []
+    }
+  }
+}

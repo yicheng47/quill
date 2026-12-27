@@ -1,0 +1,636 @@
+{
+  "schema_version": 2,
+  "id": "delete_book_vs_stale_copy_suppresses_descendants",
+  "description": "Deleting a book records exact covered field versions on the book and every observed descendant, suppresses stale copies from an offline replica in every delivery order, drops unreferenced content_refs, and leaves unrelated collections intact.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0,
+      "starts_empty": true
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 19
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-dune": {
+        "id": "book-dune",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-dune": {
+        "book_id": "book-dune",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {
+      "hl-1": {
+        "id": "hl-1",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:20)",
+        "text_content": "Fear is the mind-killer.",
+        "created_at": 1700000005000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Note",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "bookmarks": {
+      "bm-1": {
+        "id": "bm-1",
+        "book_id": "book-dune",
+        "cfi": "epubcfi(/6/14!/4/2/1:0)",
+        "created_at": 1700000006000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "label": {
+          "candidates": [
+            {
+              "value": "Ch 2",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words": {
+      "vocab-1": {
+        "id": "vocab-1",
+        "book_id": "book-dune",
+        "word": "gom jabbar",
+        "definition": "The high-handed enemy.",
+        "context_sentence": null,
+        "context_explanation": null,
+        "cfi": "epubcfi(/6/14!/4/2/1:0)",
+        "created_at": 1700000007000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "schedule": {
+          "candidates": [
+            {
+              "value": { "mastery": "learning", "next_review_at": 1700100000000 },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "reviews": {
+          "base_count": 1,
+          "writer_increments": {
+            "10000000-0000-4000-8000-000000000001": 1
+          }
+        }
+      }
+    },
+    "collections": {
+      "col-1": {
+        "id": "col-1",
+        "created_at": 1700000008000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "name": {
+          "candidates": [
+            {
+              "value": "Sci-Fi",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "sort_order": {
+          "candidates": [
+            {
+              "value": 0,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "collection_memberships": {
+      "col-1": {
+        "book-dune": {
+          "collection_id": "col-1",
+          "book_id": "book-dune",
+          "state": {
+            "candidates": [
+              {
+                "value": "present",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      }
+    },
+    "chats": {
+      "chat-1": {
+        "id": "chat-1",
+        "book_id": "book-dune",
+        "model": "gpt-4o",
+        "metadata": null,
+        "created_at": 1700000009000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Discuss",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "pinned": {
+          "candidates": [
+            {
+              "value": true,
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages": {
+      "msg-1": {
+        "id": "msg-1",
+        "chat_id": "chat-1",
+        "role": "user",
+        "content": "Summarize chapter 1.",
+        "context": null,
+        "metadata": null,
+        "order": 1,
+        "created_at": 1700000010000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 19 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-dune"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["iphone_c", "mac_a", "mac_b", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 26,
+      "mac_b": 0
+    },
+    "state": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 4 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 2 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 20 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 1 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-dune": {
+          "book_id": "book-dune",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {
+        "hl-1": {
+          "id": "hl-1",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:20)",
+          "text_content": "Fear is the mind-killer.",
+          "created_at": 1700000005000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 6 },
+                    "note": { "10000000-0000-4000-8000-000000000001": 7 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 21 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Note",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {
+        "bm-1": {
+          "id": "bm-1",
+          "book_id": "book-dune",
+          "cfi": "epubcfi(/6/14!/4/2/1:0)",
+          "created_at": 1700000006000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "label": { "10000000-0000-4000-8000-000000000001": 9 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 22 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 8 }
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Ch 2",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "vocab_words": {
+        "vocab-1": {
+          "id": "vocab-1",
+          "book_id": "book-dune",
+          "word": "gom jabbar",
+          "definition": "The high-handed enemy.",
+          "context_sentence": null,
+          "context_explanation": null,
+          "cfi": "epubcfi(/6/14!/4/2/1:0)",
+          "created_at": 1700000007000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "reviews": { "10000000-0000-4000-8000-000000000001": 1 },
+                    "schedule": { "10000000-0000-4000-8000-000000000001": 11 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 23 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 10 }
+              }
+            ]
+          },
+          "schedule": {
+            "candidates": [
+              {
+                "value": { "mastery": "learning", "next_review_at": 1700100000000 },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "reviews": {
+            "base_count": 1,
+            "writer_increments": {
+              "10000000-0000-4000-8000-000000000001": 1
+            }
+          }
+        }
+      },
+      "collections": {
+        "col-1": {
+          "id": "col-1",
+          "created_at": 1700000008000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "name": {
+            "candidates": [
+              {
+                "value": "Sci-Fi",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "sort_order": {
+            "candidates": [
+              {
+                "value": 0,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "collection_memberships": {
+        "col-1": {
+          "book-dune": {
+            "collection_id": "col-1",
+            "book_id": "book-dune",
+            "state": {
+              "candidates": [
+                {
+                  "value": "removed",
+                  "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 26 },
+                  "supersedes": { "10000000-0000-4000-8000-000000000001": 15 }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "chats": {
+        "chat-1": {
+          "id": "chat-1",
+          "book_id": "book-dune",
+          "model": "gpt-4o",
+          "metadata": null,
+          "created_at": 1700000009000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "pinned": { "10000000-0000-4000-8000-000000000001": 18 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 17 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 24 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 16 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Discuss",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "pinned": {
+            "candidates": [
+              {
+                "value": true,
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "chat_messages": {
+        "msg-1": {
+          "id": "msg-1",
+          "chat_id": "chat-1",
+          "role": "user",
+          "content": "Summarize chapter 1.",
+          "context": null,
+          "metadata": null,
+          "order": 1,
+          "created_at": 1700000010000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {}
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 25 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 19 }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "books": {},
+      "reading_states": {},
+      "highlights": {},
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {
+        "col-1": {
+          "id": "col-1",
+          "name": "Sci-Fi",
+          "sort_order": 0,
+          "created_at": 1700000008000,
+          "book_ids": []
+        }
+      },
+      "collection_order": ["col-1"],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [],
+      "suppressed_entities": [
+        { "kind": "book", "id": "book-dune" },
+        { "kind": "highlight", "id": "hl-1" },
+        { "kind": "bookmark", "id": "bm-1" },
+        { "kind": "vocab_word", "id": "vocab-1" },
+        { "kind": "chat", "id": "chat-1" },
+        { "kind": "chat_message", "id": "msg-1" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}

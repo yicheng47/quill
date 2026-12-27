@@ -1,0 +1,685 @@
+{
+  "schema_version": 2,
+  "id": "delete_book_vs_new_annotation_survives",
+  "description": "Deleting a book suppresses observed annotations and stale copies while a concurrent new highlight keeps the book alive as a required ancestor with its content references and survival reason; concurrently editing a deleted highlight's note keeps the highlight alive too.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 16
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "books": {
+      "book-dune": {
+        "id": "book-dune",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        "created_at": 1700000001000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 1 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Dune",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Frank Herbert",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      },
+      "book-pdf": {
+        "id": "book-pdf",
+        "format": "pdf",
+        "file_ref": {
+          "digest": "sha256:spec-pdf-v1",
+          "byte_length": 840000,
+          "media_type": "application/pdf"
+        },
+        "cover_ref": null,
+        "created_at": 1700000002000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "title": {
+          "candidates": [
+            {
+              "value": "Architecture Notes",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "author": {
+          "candidates": [
+            {
+              "value": "Quill Team",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "description": { "candidates": [] },
+        "genre": { "candidates": [] }
+      }
+    },
+    "reading_states": {
+      "book-dune": {
+        "book_id": "book-dune",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-pdf": {
+        "book_id": "book-pdf",
+        "position": {
+          "candidates": [
+            {
+              "value": { "status": "reading", "progress": 20, "locator": "pdf:v1:p10" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {
+      "hl-old": {
+        "id": "hl-old",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:24)",
+        "text_content": "Fear is the mind-killer.",
+        "created_at": 1700000005000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 5 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Old note",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "hl-pdf-edited": {
+        "id": "hl-pdf-edited",
+        "book_id": "book-pdf",
+        "cfi_range": "pdf:v1:p10",
+        "text_content": "Never lose concurrent edits.",
+        "created_at": 1700000006000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 14 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "color": {
+          "candidates": [
+            {
+              "value": "blue",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Before edit",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 16 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "bookmarks": {
+      "bm-old": {
+        "id": "bm-old",
+        "book_id": "book-dune",
+        "cfi": "epubcfi(/6/14!/4/2/1:0)",
+        "created_at": 1700000007000,
+        "lifecycle": {
+          "candidates": [
+            {
+              "value": { "kind": "alive" },
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 8 },
+              "supersedes": {}
+            }
+          ]
+        },
+        "label": {
+          "candidates": [
+            {
+              "value": "Old mark",
+              "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words": {},
+    "collections": {},
+    "collection_memberships": {},
+    "chats": {},
+    "chat_messages": {}
+  },
+  "edits": [
+    {
+      "kind": "delete_book",
+      "replica": "mac_a",
+      "book_id": "book-dune"
+    },
+    {
+      "kind": "delete_highlight",
+      "replica": "mac_a",
+      "highlight_id": "hl-pdf-edited"
+    },
+    {
+      "kind": "create_highlight",
+      "replica": "mac_b",
+      "id": "hl-new",
+      "book_id": "book-dune",
+      "cfi_range": "epubcfi(/6/18!/4/2/1:0,/4/2/1:28)",
+      "text_content": "Water belongs to the tribe.",
+      "color": "green",
+      "note": "Saved offline",
+      "created_at": 1700000050000
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-pdf-edited",
+      "note": "Concurrent PDF note"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["iphone_c", "mac_a", "mac_b"],
+    ["iphone_c", "mac_b", "mac_a", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 0,
+      "mac_a": 20,
+      "mac_b": 4
+    },
+    "state": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "author": { "10000000-0000-4000-8000-000000000001": 3 },
+                    "reading_state": { "10000000-0000-4000-8000-000000000001": 4 },
+                    "title": { "10000000-0000-4000-8000-000000000001": 2 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 1 }
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Dune",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Frank Herbert",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:spec-pdf-v1",
+            "byte_length": 840000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 10 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "title": {
+            "candidates": [
+              {
+                "value": "Architecture Notes",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 11 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "author": {
+            "candidates": [
+              {
+                "value": "Quill Team",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 12 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "description": { "candidates": [] },
+          "genre": { "candidates": [] }
+        }
+      },
+      "reading_states": {
+        "book-dune": {
+          "book_id": "book-dune",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "book-pdf": {
+          "book_id": "book-pdf",
+          "position": {
+            "candidates": [
+              {
+                "value": { "status": "reading", "progress": 20, "locator": "pdf:v1:p10" },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {
+        "hl-new": {
+          "id": "hl-new",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/18!/4/2/1:0,/4/2/1:28)",
+          "text_content": "Water belongs to the tribe.",
+          "created_at": 1700000050000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": { "kind": "alive" },
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 1 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "green",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 2 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Saved offline",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "hl-old": {
+          "id": "hl-old",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:0,/4/2/1:24)",
+          "text_content": "Fear is the mind-killer.",
+          "created_at": 1700000005000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 6 },
+                    "note": { "10000000-0000-4000-8000-000000000001": 7 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 18 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 5 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 6 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Old note",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 7 },
+                "supersedes": {}
+              }
+            ]
+          }
+        },
+        "hl-pdf-edited": {
+          "id": "hl-pdf-edited",
+          "book_id": "book-pdf",
+          "cfi_range": "pdf:v1:p10",
+          "text_content": "Never lose concurrent edits.",
+          "created_at": 1700000006000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "color": { "10000000-0000-4000-8000-000000000001": 15 },
+                    "note": { "10000000-0000-4000-8000-000000000001": 16 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 20 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 14 }
+              }
+            ]
+          },
+          "color": {
+            "candidates": [
+              {
+                "value": "blue",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 15 },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Concurrent PDF note",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 16 }
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {
+        "bm-old": {
+          "id": "bm-old",
+          "book_id": "book-dune",
+          "cfi": "epubcfi(/6/14!/4/2/1:0)",
+          "created_at": 1700000007000,
+          "lifecycle": {
+            "candidates": [
+              {
+                "value": {
+                  "kind": "deleted",
+                  "covered_fields": {
+                    "label": { "10000000-0000-4000-8000-000000000001": 9 }
+                  }
+                },
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 19 },
+                "supersedes": { "10000000-0000-4000-8000-000000000001": 8 }
+              }
+            ]
+          },
+          "label": {
+            "candidates": [
+              {
+                "value": "Old mark",
+                "author": { "writer": "10000000-0000-4000-8000-000000000001", "counter": 9 },
+                "supersedes": {}
+              }
+            ]
+          }
+        }
+      },
+      "vocab_words": {},
+      "collections": {},
+      "collection_memberships": {},
+      "chats": {},
+      "chat_messages": {}
+    },
+    "projected": {
+      "books": {
+        "book-dune": {
+          "id": "book-dune",
+          "format": "epub",
+          "file_ref": {
+            "digest": "sha256:dune-epub-v1",
+            "byte_length": 1200000,
+            "media_type": "application/epub+zip"
+          },
+          "cover_ref": {
+            "digest": "sha256:dune-cover-v1",
+            "byte_length": 45000,
+            "media_type": "image/jpeg"
+          },
+          "created_at": 1700000001000,
+          "title": "Dune",
+          "author": "Frank Herbert",
+          "description": null,
+          "genre": null,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 17 }
+            ],
+            "causes": [
+              {
+                "kind": "surviving_descendant",
+                "entity": { "kind": "highlight", "id": "hl-new" }
+              }
+            ]
+          }
+        },
+        "book-pdf": {
+          "id": "book-pdf",
+          "format": "pdf",
+          "file_ref": {
+            "digest": "sha256:spec-pdf-v1",
+            "byte_length": 840000,
+            "media_type": "application/pdf"
+          },
+          "cover_ref": null,
+          "created_at": 1700000002000,
+          "title": "Architecture Notes",
+          "author": "Quill Team",
+          "description": null,
+          "genre": null
+        }
+      },
+      "reading_states": {
+        "book-dune": {
+          "projected": { "status": "reading", "progress": 42, "locator": "epubcfi(/6/14!/4/2/1:0)" },
+          "projected_authors": [
+            { "writer": "10000000-0000-4000-8000-000000000001", "counter": 4 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        },
+        "book-pdf": {
+          "projected": { "status": "reading", "progress": 20, "locator": "pdf:v1:p10" },
+          "projected_authors": [
+            { "writer": "10000000-0000-4000-8000-000000000001", "counter": 13 }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {
+        "hl-new": {
+          "color": "green",
+          "note": "Saved offline",
+          "note_variants": [
+            {
+              "value": "Saved offline",
+              "authors": [
+                { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 3 }
+              ]
+            }
+          ],
+          "has_note_conflict": false
+        },
+        "hl-pdf-edited": {
+          "color": "blue",
+          "note": "Concurrent PDF note",
+          "note_variants": [
+            {
+              "value": "Concurrent PDF note",
+              "authors": [
+                { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              ]
+            }
+          ],
+          "has_note_conflict": false,
+          "survived_deletion": {
+            "deletion_authors": [
+              { "writer": "10000000-0000-4000-8000-000000000001", "counter": 20 }
+            ],
+            "causes": [
+              {
+                "kind": "concurrent_field_edit",
+                "field": "note",
+                "author": { "writer": "7fffffff-0000-4000-8000-000000000002", "counter": 4 }
+              }
+            ]
+          }
+        }
+      },
+      "bookmarks": {},
+      "vocab_words": {},
+      "collections": {},
+      "collection_order": [],
+      "collection_memberships": [],
+      "chats": {},
+      "chat_messages": {},
+      "content_refs": [
+        {
+          "digest": "sha256:dune-cover-v1",
+          "byte_length": 45000,
+          "media_type": "image/jpeg"
+        },
+        {
+          "digest": "sha256:dune-epub-v1",
+          "byte_length": 1200000,
+          "media_type": "application/epub+zip"
+        },
+        {
+          "digest": "sha256:spec-pdf-v1",
+          "byte_length": 840000,
+          "media_type": "application/pdf"
+        }
+      ],
+      "suppressed_entities": [
+        { "kind": "highlight", "id": "hl-old" },
+        { "kind": "bookmark", "id": "bm-old" }
+      ],
+      "unresolved_children": []
+    }
+  }
+}
