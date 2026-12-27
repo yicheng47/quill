@@ -57,8 +57,8 @@ use crate::db::Db;
 use crate::secrets::Secrets;
 use crate::sync::format::{
     check_blob_payload_allowed, LibraryId, ObjectKey, ProtectionMode, Sha256Digest,
-    MAX_METADATA_OBJECT_BYTES, PROTECTION_MODE_UNENCRYPTED_TEST_DRAFT,
-    PROVIDER_MANAGED_DISCLOSURE_ID,
+    MAX_METADATA_OBJECT_BYTES, PROTECTION_MODE_PROVIDER_MANAGED,
+    PROTECTION_MODE_UNENCRYPTED_TEST_DRAFT, PROVIDER_MANAGED_DISCLOSURE_ID,
 };
 use crate::sync::icloud_probe::{
     is_off_main_thread, DEFAULT_PROBE_TIMEOUT, EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
@@ -1288,6 +1288,7 @@ pub struct IcloudProvider<B: IcloudSystemBackend> {
     coordinated_list_hash_reads: AtomicU64,
     coordinated_list_hash_bytes: AtomicU64,
     cancelled: Arc<AtomicBool>,
+    external_cancelled: Mutex<Option<Arc<AtomicBool>>>,
     account_mismatch_observed: Arc<AtomicBool>,
     force_download_retry: AtomicBool,
     next_transfer_id: AtomicU64,
@@ -1359,6 +1360,7 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             coordinated_list_hash_reads: AtomicU64::new(0),
             coordinated_list_hash_bytes: AtomicU64::new(0),
             cancelled: Arc::new(AtomicBool::new(false)),
+            external_cancelled: Mutex::new(None),
             account_mismatch_observed: Arc::new(AtomicBool::new(false)),
             force_download_retry: AtomicBool::new(false),
             next_transfer_id: AtomicU64::new(1),
@@ -1587,8 +1589,18 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         })
     }
 
+    fn is_any_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self
+                .external_cancelled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     fn check_operational(&self) -> Result<(), IcloudError> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.is_any_cancelled() {
             return Err(IcloudError::Cancelled);
         }
         if !is_off_main_thread() {
@@ -2130,8 +2142,16 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 key: Box::new(key.clone()),
                 detail: e.to_string(),
             })?;
-        } else if matches!(key, ObjectKey::Manifest { .. } | ObjectKey::Chunk { .. }) {
+        } else if matches!(
+            key,
+            ObjectKey::Manifest { .. }
+                | ObjectKey::Chunk { .. }
+                | ObjectKey::MigrationBaseline { .. }
+        ) {
             reject_draft_mode_in_icloud_payload(key, bytes)?;
+            if matches!(key, ObjectKey::MigrationBaseline { .. }) {
+                reject_non_provider_managed_baseline_in_icloud(key, bytes)?;
+            }
         }
 
         let attempted_meta = ObjectMeta::from_bytes(bytes);
@@ -2803,6 +2823,11 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 self.record_placeholder(&key);
                 if matches!(key, ObjectKey::Manifest { .. }) {
                     self.record_discovery_issue(key.as_str(), "unresolved_manifest_placeholder");
+                } else if matches!(key, ObjectKey::MigrationBaseline { .. }) {
+                    self.record_discovery_issue(
+                        key.as_str(),
+                        "unresolved_migration_baseline_placeholder",
+                    );
                 }
                 let _ = self.request_placeholder_download(&key, force_retry);
                 continue;
@@ -2843,6 +2868,11 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 self.record_placeholder(&key);
                 if matches!(key, ObjectKey::Manifest { .. }) {
                     self.record_discovery_issue(key.as_str(), "unresolved_manifest_placeholder");
+                } else if matches!(key, ObjectKey::MigrationBaseline { .. }) {
+                    self.record_discovery_issue(
+                        key.as_str(),
+                        "unresolved_migration_baseline_placeholder",
+                    );
                 }
                 let _ = self.request_placeholder_download(&key, force_retry);
                 continue;
@@ -3061,6 +3091,31 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             .map(|d| d.library_id)
             .collect())
     }
+
+    fn validate_runtime_and_protection_mode(
+        &self,
+        protection_mode: ProtectionMode,
+        runtime_mode: PublicationRuntimeMode,
+    ) -> ProviderResult<()> {
+        if protection_mode != ProtectionMode::ProviderManaged
+            || runtime_mode != PublicationRuntimeMode::Production
+        {
+            return Err(ProviderError::LocalSource {
+                key: Box::new(ObjectKey::blob(
+                    self.library_id.clone(),
+                    Sha256Digest::from_bytes(&[]),
+                )),
+                detail: "draft_or_simulator_runtime_rejected_by_icloud_provider".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_external_cancellation_flag(&self, flag: Option<Arc<AtomicBool>>) {
+        if let Ok(mut guard) = self.external_cancelled.lock() {
+            *guard = flag;
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -3094,6 +3149,27 @@ fn reject_draft_mode_in_icloud_payload(key: &ObjectKey, bytes: &[u8]) -> Provide
                 detail: "draft_protection_mode_rejected_in_icloud_provider".to_string(),
             });
         }
+    }
+    Ok(())
+}
+
+fn reject_non_provider_managed_baseline_in_icloud(
+    key: &ObjectKey,
+    bytes: &[u8],
+) -> ProviderResult<()> {
+    let valid = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|val| {
+            val.get("protection_mode")
+                .and_then(|v| v.as_str())
+                .map(|m| m == PROTECTION_MODE_PROVIDER_MANAGED)
+        })
+        .unwrap_or(false);
+    if !valid {
+        return Err(ProviderError::LocalSource {
+            key: Box::new(key.clone()),
+            detail: "unsupported_protection_mode_in_icloud_provider".to_string(),
+        });
     }
     Ok(())
 }

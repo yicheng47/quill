@@ -1,0 +1,214 @@
+{
+  "schema_version": 1,
+  "case_id": "05_ambiguous_keep_both_conflict",
+  "description": "Uncovered local device with ambiguous reading progress (65% vs 80%) surfaces conflict requiring decision and preserves real M2 alternate position under keep_both_as_conflict",
+  "scenario": "legacy_migrate_to_v2",
+  "library_id": "lib-i3-case-05",
+  "protection_mode": "unencrypted_test_draft",
+  "legacy_subdir": "legacy",
+  "subsequent_legacy_subdir": null,
+  "input_files": [
+    {
+      "rel_path": "legacy/books/book-dune.epub",
+      "byte_length": 1780,
+      "digest": "sha256:7ee6032b9e5edaa20763d27ed2b55bbbc53ca72d1601b1c3dfc6bb336537bd67"
+    },
+    {
+      "rel_path": "legacy/covers/book-dune.img",
+      "byte_length": 98,
+      "digest": "sha256:8db4ab19e1ee9aad32746fb34606da57df67fdce09b3935e006ec57dca2bd1fd"
+    },
+    {
+      "rel_path": "legacy/logs/dev-mac-a.snapshot.json",
+      "byte_length": 858,
+      "digest": "sha256:d0698150a8da3cb218346b5f4d4da2edbde8088424b9f718e372c6391328d026"
+    },
+    {
+      "rel_path": "legacy/logs/dev-mac-b.jsonl",
+      "byte_length": 458,
+      "digest": "sha256:9e18804680ec81f7e08431fe617dc4f54094a8e7c24855cd367f68b2a1af5a05"
+    }
+  ],
+  "expected_baseline": {
+    "file": "expected/baseline.json",
+    "object_key": "v2/libraries/lib-i3-case-05/migrations/sha256-5586da0eea2d660d89a6c58f627120ad22b9837d02727e2f64646773a3fde78e.json",
+    "byte_length": 3930,
+    "digest": "sha256:5586da0eea2d660d89a6c58f627120ad22b9837d02727e2f64646773a3fde78e",
+    "baseline_writer_id": "cc445a43-4344-4f84-a7d4-5bc24061ad1b",
+    "baseline_state_digest": "sha256:cfc4f4dc4e4d999c81106bf85323c8049b1eda235bb3ad33c6676bbfac59efd8",
+    "source_coverage_digest": "sha256:3148567da86365e7b316325aaf99e63d6b3f865a66077828c3cf21b55e9a645b"
+  },
+  "devices": [
+    {
+      "device_label": "device_a",
+      "device_uuid": "dev-mac-a",
+      "v2_writer_id": "33333333-3333-4333-8333-333333333333",
+      "icloud_enabled": true,
+      "books": [],
+      "highlights": [],
+      "pending_events": [],
+      "decisions": {}
+    },
+    {
+      "device_label": "device_c_uncovered",
+      "device_uuid": "dev-uncovered-c",
+      "v2_writer_id": "44444444-4444-4444-8444-444444444444",
+      "icloud_enabled": null,
+      "books": [
+        {
+          "id": "book-dune",
+          "title": "Dune",
+          "author": "Frank Herbert",
+          "description": "Arrakis",
+          "genre": "Sci-Fi",
+          "file_path": "books/book-dune.epub",
+          "format": "epub",
+          "status": "reading",
+          "progress": 65,
+          "current_cfi": "epubcfi(/6/12!/4)",
+          "created_at": 1000,
+          "updated_at": 4000,
+          "updated_by_device": "dev-uncovered-c",
+          "cover_path": "covers/book-dune.img",
+          "local_file_fixture": "legacy/books/book-dune.epub",
+          "local_cover_fixture": "legacy/covers/book-dune.img"
+        }
+      ],
+      "highlights": [],
+      "pending_events": [],
+      "decisions": {
+        "book:book-dune:reading_state": "keep_both_as_conflict"
+      }
+    }
+  ],
+  "expected_previews": {
+    "device_a": {
+      "can_commit": true,
+      "will_publish_new_baseline": true,
+      "books_added_from_source": 1,
+      "stale_local_rows_covered_by_baseline": 0,
+      "suppressed_deleted_book_ids": [],
+      "proven_local_edit_entity_ids": [],
+      "conflicts_requiring_decision": 0,
+      "required_conflict_ids": [],
+      "expected_unresolved_kinds": [],
+      "expected_diagnostic_kinds": [],
+      "expected_blocker_kinds": []
+    },
+    "device_c_uncovered": {
+      "can_commit": true,
+      "will_publish_new_baseline": false,
+      "books_added_from_source": 0,
+      "stale_local_rows_covered_by_baseline": 0,
+      "suppressed_deleted_book_ids": [],
+      "proven_local_edit_entity_ids": [],
+      "conflicts_requiring_decision": 1,
+      "required_conflict_ids": [
+        "book:book-dune:reading_state"
+      ],
+      "expected_unresolved_kinds": [],
+      "expected_diagnostic_kinds": [],
+      "expected_blocker_kinds": []
+    }
+  },
+  "expected_converged_projection": {
+    "books": {
+      "book-dune": {
+        "id": "book-dune",
+        "format": "epub",
+        "file_ref": {
+          "digest": "sha256:7ee6032b9e5edaa20763d27ed2b55bbbc53ca72d1601b1c3dfc6bb336537bd67",
+          "byte_length": 1780,
+          "media_type": "application/epub+zip"
+        },
+        "cover_ref": {
+          "digest": "sha256:8db4ab19e1ee9aad32746fb34606da57df67fdce09b3935e006ec57dca2bd1fd",
+          "byte_length": 98,
+          "media_type": "image/png"
+        },
+        "created_at": 1000,
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "description": "Arrakis",
+        "genre": "Sci-Fi"
+      }
+    },
+    "reading_states": {
+      "book-dune": {
+        "projected": {
+          "status": "reading",
+          "progress": 80,
+          "locator": "epubcfi(/6/16!/4/2)"
+        },
+        "projected_authors": [
+          {
+            "writer": "cc445a43-4344-4f84-a7d4-5bc24061ad1b",
+            "counter": 6
+          }
+        ],
+        "alternates": [
+          {
+            "position": {
+              "status": "reading",
+              "progress": 65,
+              "locator": "epubcfi(/6/12!/4)"
+            },
+            "authors": [
+              {
+                "writer": "44444444-4444-4444-8444-444444444444",
+                "counter": 1
+              }
+            ]
+          }
+        ],
+        "has_conflict": true
+      }
+    },
+    "highlights": {
+      "hl-shared": {
+        "color": "yellow",
+        "note": "Fear is the mind-killer",
+        "note_variants": [
+          {
+            "value": "Fear is the mind-killer",
+            "authors": [
+              {
+                "writer": "cc445a43-4344-4f84-a7d4-5bc24061ad1b",
+                "counter": 9
+              }
+            ]
+          }
+        ],
+        "has_note_conflict": false
+      }
+    },
+    "bookmarks": {},
+    "vocab_words": {},
+    "collections": {},
+    "collection_order": [],
+    "collection_memberships": [],
+    "chats": {},
+    "chat_messages": {},
+    "content_refs": [
+      {
+        "digest": "sha256:7ee6032b9e5edaa20763d27ed2b55bbbc53ca72d1601b1c3dfc6bb336537bd67",
+        "byte_length": 1780,
+        "media_type": "application/epub+zip"
+      },
+      {
+        "digest": "sha256:8db4ab19e1ee9aad32746fb34606da57df67fdce09b3935e006ec57dca2bd1fd",
+        "byte_length": 98,
+        "media_type": "image/png"
+      }
+    ],
+    "suppressed_entities": [],
+    "unresolved_children": []
+  },
+  "expected_subsequent_legacy_write_count": 0,
+  "expected_repeat_join_zero_puts": true,
+  "forbidden_portable_substrings": [
+    "dev-mac-a",
+    "dev-mac-b",
+    "dev-uncovered-c"
+  ]
+}

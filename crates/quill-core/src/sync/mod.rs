@@ -15,6 +15,9 @@
 //!   and host lifecycle (M4b).
 //! - `reconcile`: multi-writer receive, visible SQLite projection, verified
 //!   binary installation, local repair, and safe local-writer pruning (M3c).
+//! - `recovery`: read-only local detection, legacy migration preview,
+//!   reproducible shared migration baseline, verified rollback, and durable
+//!   restart recovery (M5a).
 
 pub mod blob;
 pub mod capture;
@@ -26,6 +29,7 @@ pub mod identity;
 pub mod merge;
 pub mod publish;
 pub mod reconcile;
+pub mod recovery;
 pub mod worker;
 
 #[cfg(test)]

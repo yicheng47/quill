@@ -40,7 +40,8 @@ pub use durable::{
 pub use planner::{
     plan_publication, plan_publication_with_resolver, plan_publication_with_resolver_and_mode,
     reconstruct_generation_from_provider, reconstruct_latest_complete_generation,
-    reconstruct_library_view, validate_protection_mode_for_runtime, verify_blob_file_streaming,
+    reconstruct_library_view, reconstruct_library_view_with_mode,
+    validate_protection_mode_for_runtime, verify_blob_file_streaming,
     BlobPayloadSource, LatestGenerationScan, ObjectUploadState, PlannedBlob, PlannedObject,
     PublicationPlan, PublicationRuntimeMode, PublicationSession, PublishError, PublishProgress,
     PublishResult, PublishStatus, ReconstructError, ReconstructResult, StreamingPublicationPlan,

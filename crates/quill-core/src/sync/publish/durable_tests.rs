@@ -233,7 +233,7 @@ fn migration_016_upgrades_fresh_and_populated_v15_default_inactive_and_guards_pr
     // 1. Fresh DB upgrades cleanly to current schema (>= v16), default-inactive, zero staging dir.
     let fresh_dir = TempDir::new().unwrap();
     let fresh_db = Db::init(fresh_dir.path()).unwrap();
-    assert_eq!(fresh_db.schema_version(), 17);
+    assert_eq!(fresh_db.schema_version(), 18);
     assert!(load_active_destination(&fresh_db).unwrap().is_none());
     assert!(!fresh_dir.path().join(".sync-staging").exists());
 
@@ -303,7 +303,7 @@ fn migration_016_upgrades_fresh_and_populated_v15_default_inactive_and_guards_pr
 
     // Upgrade via Db::init to current schema (>= v16).
     let upgraded = Db::init(pop_dir.path()).unwrap();
-    assert_eq!(upgraded.schema_version(), 17);
+    assert_eq!(upgraded.schema_version(), 18);
     let local_state = load_local_state(&upgraded).unwrap();
     assert_eq!(local_state.writer_id, preserved_writer);
     assert_eq!(local_state.counter, 7);

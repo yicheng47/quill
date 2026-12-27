@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "case_id": "02_remote_only_copy_back_epub_pdf",
+  "description": "Upgraded Mac with remote-only EPUB/PDF originals executes local-only copy-back preserving post-M1 edits without binding or publishing",
+  "scenario": "legacy_local_copy_back",
+  "library_id": null,
+  "protection_mode": "unencrypted_test_draft",
+  "legacy_subdir": "legacy",
+  "subsequent_legacy_subdir": null,
+  "input_files": [
+    {
+      "rel_path": "legacy/books/book-e.epub",
+      "byte_length": 1792,
+      "digest": "sha256:2085bc487570bb0c3009d8036a3d71d717909ebdd239f76c345ca9693d51cee9"
+    },
+    {
+      "rel_path": "legacy/books/book-p.pdf",
+      "byte_length": 417,
+      "digest": "sha256:841cd2d7c4a6cafbbd1a6840047836056a179cdf2048b9a94e66f1c2e7cf82be"
+    },
+    {
+      "rel_path": "legacy/covers/book-e.img",
+      "byte_length": 103,
+      "digest": "sha256:205d10ca5e7a57afab1c1d0362dec3fe0b456306efd5ee21fccb533598fd9d0e"
+    },
+    {
+      "rel_path": "legacy/covers/book-p.img",
+      "byte_length": 96,
+      "digest": "sha256:fd23c3fb0d318ccc8ce47ccd38ea0b747ac372d5ddcb73a7a1e247f717ae8508"
+    },
+    {
+      "rel_path": "legacy/logs/dev-old-mac.snapshot.json",
+      "byte_length": 889,
+      "digest": "sha256:8f6db69f1d9e411e98979c101fac9c79e546050394ac74c4fe91ac352402445a"
+    }
+  ],
+  "expected_baseline": {
+    "file": "expected/baseline.json",
+    "object_key": "v2/libraries/local-copy-back/migrations/sha256-d408496cbace370145bec134a3a8f95b684f333abc08ad9000a4cbc25b790e81.json",
+    "byte_length": 3378,
+    "digest": "sha256:d408496cbace370145bec134a3a8f95b684f333abc08ad9000a4cbc25b790e81",
+    "baseline_writer_id": "9f3456d2-71a8-4fdc-a1ba-ecf8ea86fc5d",
+    "baseline_state_digest": "sha256:fdce4027c98fc549c27abe203ef0b6b40318d879f4de1273738892bd94ed30ec",
+    "source_coverage_digest": "sha256:2345aa2a64c17cdec7c9a9256410c96dc08b0cf1c1ba8887eec96e177fbd8336"
+  },
+  "devices": [
+    {
+      "device_label": "upgraded_mac",
+      "device_uuid": "dev-old-mac",
+      "icloud_enabled": true,
+      "books": [
+        {
+          "id": "book-e",
+          "title": "Neuromancer (Post-M1 Edit)",
+          "author": "William Gibson",
+          "description": null,
+          "genre": null,
+          "file_path": "books/book-e.epub",
+          "format": "epub",
+          "status": "reading",
+          "progress": 40,
+          "current_cfi": "epubcfi(/6/8!)",
+          "created_at": 1000,
+          "updated_at": 9000,
+          "updated_by_device": "dev-old-mac",
+          "cover_path": "covers/book-e.img",
+          "local_file_fixture": null,
+          "local_cover_fixture": null
+        }
+      ],
+      "highlights": [
+        {
+          "id": "hl-post-m1",
+          "book_id": "book-e",
+          "cfi_range": "epubcfi(/6/8!/2,/1:0,/1:9)",
+          "color": "green",
+          "note": "Post-M1 offline note",
+          "text_content": "The sky above the port",
+          "created_at": 9500,
+          "updated_at": 9500,
+          "updated_by_device": "migration"
+        }
+      ],
+      "pending_events": [],
+      "decisions": {}
+    }
+  ],
+  "expected_previews": {
+    "upgraded_mac": {
+      "can_commit": true,
+      "will_publish_new_baseline": false,
+      "books_added_from_source": 1,
+      "stale_local_rows_covered_by_baseline": 0,
+      "suppressed_deleted_book_ids": [],
+      "proven_local_edit_entity_ids": [
+        "book-e",
+        "hl-post-m1"
+      ],
+      "conflicts_requiring_decision": 0,
+      "required_conflict_ids": [],
+      "expected_unresolved_kinds": [],
+      "expected_diagnostic_kinds": [],
+      "expected_blocker_kinds": []
+    }
+  },
+  "expected_converged_projection": null,
+  "expected_subsequent_legacy_write_count": 0,
+  "expected_repeat_join_zero_puts": false,
+  "forbidden_portable_substrings": [
+    "dev-old-mac",
+    "/should/never/be/read",
+    "/Users/"
+  ]
+}

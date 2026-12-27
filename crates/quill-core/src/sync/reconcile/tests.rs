@@ -416,7 +416,7 @@ fn migration_017_upgrades_fresh_and_populated_v16_and_enforces_production_guard(
     // Fresh DB -> v17, default-inactive, zero .sync-downloads or .sync-staging.
     let fresh_dir = TempDir::new().unwrap();
     let fresh_db = Db::init(fresh_dir.path()).unwrap();
-    assert_eq!(fresh_db.schema_version(), 17);
+    assert_eq!(fresh_db.schema_version(), 18);
     assert_eq!(load_local_state(&fresh_db).unwrap().capture_state, CaptureState::Inactive);
     assert!(!fresh_dir.path().join(".sync-downloads").exists());
     assert!(!fresh_dir.path().join(".sync-staging").exists());
@@ -491,7 +491,7 @@ fn migration_017_upgrades_fresh_and_populated_v16_and_enforces_production_guard(
 
     // Upgrade via Db::init -> v17, preserving all rows.
     let upgraded = Db::init(pop_dir.path()).unwrap();
-    assert_eq!(upgraded.schema_version(), 17);
+    assert_eq!(upgraded.schema_version(), 18);
     assert_eq!(load_local_state(&upgraded).unwrap().writer_id, preserved_writer);
     assert!(load_destination(&upgraded, &dest).unwrap().unwrap().is_active);
     assert!(load_reconcile_state(&upgraded, &dest).unwrap().is_none());
@@ -2038,7 +2038,7 @@ fn count_keys_by_kind(entries: &[(ObjectKey, u64)]) -> (usize, usize, usize, usi
     for (k, _) in entries {
         match k {
             ObjectKey::Manifest { .. } => manifests += 1,
-            ObjectKey::Blob { .. } => blobs += 1,
+            ObjectKey::Blob { .. } | ObjectKey::MigrationBaseline { .. } => blobs += 1,
             ObjectKey::Chunk { kind, .. } => match kind {
                 ChunkKind::Catalog => catalog += 1,
                 ChunkKind::ReadingState => reading_state += 1,
@@ -2060,7 +2060,7 @@ fn bytes_by_kind(entries: &[(ObjectKey, u64)]) -> (u64, u64, u64, u64, u64, u64)
     for (k, bytes) in entries {
         match k {
             ObjectKey::Manifest { .. } => manifests += bytes,
-            ObjectKey::Blob { .. } => blobs += bytes,
+            ObjectKey::Blob { .. } | ObjectKey::MigrationBaseline { .. } => blobs += bytes,
             ObjectKey::Chunk { kind, .. } => match kind {
                 ChunkKind::Catalog => catalog += bytes,
                 ChunkKind::ReadingState => reading_state += bytes,

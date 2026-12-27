@@ -5604,7 +5604,9 @@ fn upload_staged_to_provider_inner<P: SyncObjectProvider>(
     let (staged, manifest_bytes, objects) = {
         let mut conn = db.reader();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let active = verify_active_binding_on(&tx, token, runtime_mode)?;
+        let active_mode = ProtectionMode::parse(&active.protection_mode)?;
+        provider.validate_runtime_and_protection_mode(active_mode, runtime_mode)?;
         let Some(staged) = load_staged_generation_summary_on(&tx, &token.destination)? else {
             tx.commit()?;
             return Ok(UploadOutcome::NoStagedGeneration);

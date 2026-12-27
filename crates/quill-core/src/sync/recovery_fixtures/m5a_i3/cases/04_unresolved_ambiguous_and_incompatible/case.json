@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "case_id": "04_unresolved_ambiguous_and_incompatible",
+  "description": "Evicted .icloud original, truncated JSONL log, unsupported mobi format, and incompatible entity ID fail closed with recoverable diagnostics",
+  "scenario": "legacy_local_copy_back",
+  "library_id": null,
+  "protection_mode": "unencrypted_test_draft",
+  "legacy_subdir": "legacy",
+  "subsequent_legacy_subdir": null,
+  "input_files": [
+    {
+      "rel_path": "legacy/books/.book-delayed.epub.icloud",
+      "byte_length": 26,
+      "digest": "sha256:9a89b50d11731925625d3ac6843e1e65bd5acee240730f6d42121a8f69e89dee"
+    },
+    {
+      "rel_path": "legacy/logs/dev-trunc.jsonl",
+      "byte_length": 89,
+      "digest": "sha256:2391a22741619a093738f90c718c8093666534f3f851dfacaa2abe056ec15a45"
+    },
+    {
+      "rel_path": "legacy/logs/dev-bad.snapshot.json",
+      "byte_length": 826,
+      "digest": "sha256:7a8e16a0d769fd9d359103a6186ffa991c5d19d2129ca5b3df7f5122d72edf82"
+    }
+  ],
+  "expected_baseline": null,
+  "devices": [
+    {
+      "device_label": "empty_observer",
+      "device_uuid": "dev-observer",
+      "icloud_enabled": null,
+      "books": [],
+      "highlights": [],
+      "pending_events": [],
+      "decisions": {}
+    }
+  ],
+  "expected_previews": {
+    "empty_observer": {
+      "can_commit": false,
+      "will_publish_new_baseline": false,
+      "books_added_from_source": 0,
+      "stale_local_rows_covered_by_baseline": 0,
+      "suppressed_deleted_book_ids": [],
+      "proven_local_edit_entity_ids": [],
+      "conflicts_requiring_decision": 0,
+      "required_conflict_ids": [],
+      "expected_unresolved_kinds": [
+        "evicted_book_original",
+        "malformed_legacy_log_line",
+        "malformed_legacy_log_line",
+        "missing_book_original"
+      ],
+      "expected_diagnostic_kinds": [
+        "incompatible_entity_id",
+        "unsupported_book_format"
+      ],
+      "expected_blocker_kinds": [
+        "incompatible_inputs",
+        "unresolved_book_originals",
+        "unresolved_legacy_metadata"
+      ]
+    }
+  },
+  "expected_converged_projection": null,
+  "expected_subsequent_legacy_write_count": 0,
+  "expected_repeat_join_zero_puts": false,
+  "forbidden_portable_substrings": []
+}

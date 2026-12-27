@@ -159,7 +159,23 @@ fn object_key_round_trip_and_strict_rejections() {
     let blob_key = ObjectKey::blob(library.clone(), digest.clone());
     assert_eq!(ObjectKey::parse(&blob_key.as_str()).unwrap(), blob_key);
 
+    let baseline_key = ObjectKey::migration_baseline(library.clone(), digest.clone());
+    assert_eq!(
+        baseline_key.as_str(),
+        format!(
+            "v2/libraries/lib-alpha-01/migrations/{}.json",
+            digest.path_segment()
+        )
+    );
+    assert_eq!(
+        ObjectKey::parse(&baseline_key.as_str()).unwrap(),
+        baseline_key
+    );
+
     let bad_keys = [
+        "v2/libraries/lib-alpha-01/migrations/sha256-0000000000000000000000000000000000000000000000000000000000000000",
+        "v2/libraries/lib-alpha-01/migrations/sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.json",
+        "v2/libraries/lib-alpha-01/migrations/extra/sha256-0000000000000000000000000000000000000000000000000000000000000000.json",
         "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/1.json",
         "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000000.json",
         "v2/libraries/lib-alpha-01/writers/10000000-0000-4000-8000-000000000001/manifests/09223372036854775808.json",
