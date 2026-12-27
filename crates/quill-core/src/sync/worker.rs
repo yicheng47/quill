@@ -431,6 +431,7 @@ enum RuntimeSlot {
     Idle,
     Attaching {
         session_gen: u64,
+        token: BindingToken,
         cancelled: Arc<AtomicBool>,
         attach_exited: ExitSignal,
     },
@@ -567,18 +568,11 @@ impl SyncWorker {
         {
             return Err(IcloudError::PathAliasingRejected);
         }
-        if provider.is_native_production_backend() {
-            validate_production_icloud_activation(
-                self.is_dev,
-                consent,
-                &token.destination.library_id,
-            )?;
-        }
 
-        // Reserve `RuntimeSlot::Attaching` BEFORE any SQLite or live account
-        // preflight I/O so concurrent `shutdown()` / `disconnect()` can cancel
-        // preflight immediately and implicit replacement of an active worker is
-        // refused cleanly.
+        // Reserve `RuntimeSlot::Attaching` BEFORE native signature verification,
+        // SQLite lookup, or live account preflight I/O so concurrent
+        // `shutdown()` / `disconnect()` can cancel preflight immediately and
+        // implicit replacement of an active worker is refused cleanly.
         let stop_flag = Arc::new(AtomicBool::new(false));
         let session_aborted = Arc::new(AtomicBool::new(false));
         let attach_exited: ExitSignal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -596,6 +590,7 @@ impl SyncWorker {
                     let new_gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
                     *rt_guard = RuntimeSlot::Attaching {
                         session_gen: new_gen,
+                        token: token.clone(),
                         cancelled: Arc::clone(&stop_flag),
                         attach_exited: Arc::clone(&attach_exited),
                     };
@@ -613,6 +608,17 @@ impl SyncWorker {
                 }
             }
         };
+
+        if provider.is_native_production_backend() {
+            if let Err(err) = validate_production_icloud_activation(
+                self.is_dev,
+                consent,
+                &token.destination.library_id,
+            ) {
+                self.release_attaching_slot(session_gen, &attach_exited);
+                return Err(err);
+            }
+        }
 
         // Double-check the destination is actively bound in SQLite in
         // `provider_managed` mode (outside `self.runtime`).
@@ -1271,19 +1277,20 @@ impl SyncWorker {
                         .pending_disconnect_token
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
-                    (Some(active), None, gen, Some(tok))
+                    (Some(active), None, gen, tok)
                 }
                 RuntimeSlot::Attaching { session_gen, .. } => {
                     let gen = *session_gen;
-                    let (cancelled, attach_exited) = match std::mem::replace(
+                    let (tok, cancelled, attach_exited) = match std::mem::replace(
                         &mut *guard,
                         RuntimeSlot::Stopping { session_gen: gen },
                     ) {
                         RuntimeSlot::Attaching {
+                            token,
                             cancelled,
                             attach_exited,
                             ..
-                        } => (cancelled, attach_exited),
+                        } => (token, cancelled, attach_exited),
                         _ => unreachable!(),
                     };
                     let _ = self.session_counter.compare_exchange(
@@ -1293,12 +1300,11 @@ impl SyncWorker {
                         Ordering::Acquire,
                     );
                     cancelled.store(true, Ordering::Release);
-                    let pending_tok = self
+                    *self
                         .pending_disconnect_token
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    (None, Some(attach_exited), gen, pending_tok)
+                        .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+                    (None, Some(attach_exited), gen, tok)
                 }
                 RuntimeSlot::Stopping { .. } => {
                     return Err(IcloudError::Io {
@@ -1318,25 +1324,23 @@ impl SyncWorker {
                     };
                     let gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
                     *guard = RuntimeSlot::Stopping { session_gen: gen };
-                    (None, None, gen, Some(tok))
+                    (None, None, gen, tok)
                 }
             }
         };
 
-        // 2. Persist SQLite disconnection strictly bounded by `deadline`
-        //    (when a bound token exists), while `Stopping` blocks any reattach.
+        // 2. Persist SQLite disconnection strictly bounded by `deadline`,
+        //    while `Stopping` blocks any concurrent reattach.
         let mut persist_err: Option<IcloudError> = None;
-        if let Some(ref token) = token_to_disconnect {
-            match self.disconnect_destination_bounded(token, deadline) {
-                Ok(()) => {
-                    *self
-                        .pending_disconnect_token
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = None;
-                }
-                Err(err) => {
-                    persist_err = Some(err);
-                }
+        match self.disconnect_destination_bounded(&token_to_disconnect, deadline) {
+            Ok(()) => {
+                *self
+                    .pending_disconnect_token
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Err(err) => {
+                persist_err = Some(err);
             }
         }
 
@@ -1368,17 +1372,15 @@ impl SyncWorker {
             return Err(err);
         }
 
-        if token_to_disconnect.is_some() {
-            {
-                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                st.state = WorkerState::Disconnected;
-                st.verified_complete = false;
-                st.last_error_code = None;
-                st.sibling_library_ids.clear();
-                st.has_unresolved_placeholders = false;
-            }
-            self.emit_status_snapshot();
+        {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.state = WorkerState::Disconnected;
+            st.verified_complete = false;
+            st.last_error_code = None;
+            st.sibling_library_ids.clear();
+            st.has_unresolved_placeholders = false;
         }
+        self.emit_status_snapshot();
         self.release_stopping_slot(stopping_gen);
         Ok(outcome)
     }

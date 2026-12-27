@@ -4266,7 +4266,7 @@ fn activation_boundaries_and_paused_account_switch_cannot_be_bypassed() {
     // 2. Account A has ZERO pending staged generations, then switches to
     //    Account B and pauses as `paused_account_mismatch`. Ordinary
     //    `bind_icloud_destination` MUST fail with `AccountSwitchConfirmationRequired`!
-    backend.set_account(Some(SimulatedAccountToken::new("acct-b", 1)));
+    backend.set_account(Some(SimulatedAccountToken::new("apple-private-token-b", 1)));
     assert_eq!(
         verify_or_pause_bound_account(&core.db, &core.secrets, backend.as_ref(), &token_a.destination)
             .unwrap(),
@@ -4311,7 +4311,9 @@ fn activation_boundaries_and_paused_account_switch_cannot_be_bypassed() {
         PROVIDER_MANAGED_DISCLOSURE_ID,
     )
     .unwrap();
-    assert!(!format!("{confirmation:?}").contains("acct-b"));
+    let confirmation_dbg = format!("{confirmation:?}");
+    assert!(confirmation_dbg.contains("<redacted>"));
+    assert!(!confirmation_dbg.contains("apple-private-token-b"));
 
     // Wrong target library rejected!
     assert_eq!(
@@ -4348,7 +4350,7 @@ fn activation_boundaries_and_paused_account_switch_cannot_be_bypassed() {
     );
 
     // Restoring intended account B succeeds and transitions old paused row to disconnected.
-    backend.set_account(Some(SimulatedAccountToken::new("acct-b", 2)));
+    backend.set_account(Some(SimulatedAccountToken::new("apple-private-token-b", 2)));
     let (token_b, _bound_b, _resolved_b) = confirm_icloud_account_switch(
         &core.db,
         &core.secrets,
@@ -5780,9 +5782,15 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     );
 
     // Part F: Block existing provider's `verify_or_pause_account_in_db`
-    // preflight via `backend.set_account_token_hook`, call `shutdown()`, then
-    // release the check -> MUST abort attach cleanly with zero active runtime,
-    // zero observers, and zero launch pass!
+    // preflight via `backend.set_account_token_hook`, testing BOTH stop
+    // actions (`shutdown()` and `disconnect()`):
+    //   1. `shutdown()` cancels preflight cleanly with zero active runtime,
+    //      zero observers, zero launch pass, while preserving the SQLite
+    //      binding as `Active` at its original epoch/generation.
+    //   2. `disconnect()` cancels preflight AND durably disconnects the SQLite
+    //      row (`status == Disconnected`, `!is_active`, generation 0),
+    //      publishes `WorkerState::Disconnected`, and refuses reattach with
+    //      the old token.
     let (core_f, _host_f) = boot_test_core(&dir.path().join("core-f"));
     let (token_f, bound_f, resolved_f) =
         capture_and_bind(&core_f.db, &core_f.secrets, backend.as_ref(), lib.clone());
@@ -5797,47 +5805,50 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
         5,
         Some("epubcfi(/6/2!/1)"),
     );
-    let prov_f = build_provider(
+
+    // F1: `shutdown()` during blocked `verify_or_pause_account_in_db`.
+    let prov_f1 = build_provider(
         Arc::clone(&backend),
-        resolved_f,
-        lib,
-        bound_f,
-        dir.path().join("stage-f"),
+        resolved_f.clone(),
+        lib.clone(),
+        Arc::clone(&bound_f),
+        dir.path().join("stage-f1"),
     );
-    let (tx_pf, rx_pf) = std::sync::mpsc::channel();
-    let tx_pf_slot = Arc::new(Mutex::new(Some(tx_pf)));
-    let release_pf = Arc::new(Barrier::new(2));
-    let tx_pf_h = Arc::clone(&tx_pf_slot);
-    let release_pf_h = Arc::clone(&release_pf);
+    let (tx_pf1, rx_pf1) = std::sync::mpsc::channel();
+    let tx_pf1_slot = Arc::new(Mutex::new(Some(tx_pf1)));
+    let release_pf1 = Arc::new(Barrier::new(2));
+    let tx_pf1_h = Arc::clone(&tx_pf1_slot);
+    let release_pf1_h = Arc::clone(&release_pf1);
     backend.set_account_token_hook(Some(Arc::new(move || {
-        if let Some(tx) = tx_pf_h.lock().unwrap().take() {
+        if let Some(tx) = tx_pf1_h.lock().unwrap().take() {
             let _ = tx.send(());
-            release_pf_h.wait();
+            release_pf1_h.wait();
         }
     })));
-    let worker_f = Arc::clone(&core_f.sync_worker);
-    let attach_f_thread = std::thread::spawn(move || {
-        worker_f.attach(
-            token_f,
+    let worker_f1 = Arc::clone(&core_f.sync_worker);
+    let token_f1 = token_f.clone();
+    let attach_f1_thread = std::thread::spawn(move || {
+        worker_f1.attach(
+            token_f1,
             PublicationRuntimeMode::Production,
             &consent_ok(),
-            prov_f,
+            prov_f1,
             SyncWorkerConfig {
                 run_launch_pass: true,
                 ..default_fast_worker_config()
             },
         )
     });
-    rx_pf
+    rx_pf1
         .recv_timeout(Duration::from_secs(2))
-        .expect("attach must enter verify_or_pause_account_in_db preflight");
+        .expect("attach must enter verify_or_pause_account_in_db preflight (shutdown case)");
 
     let shut_f_out = core_f.sync_worker.shutdown(Duration::from_millis(120));
     assert_eq!(shut_f_out, ShutdownOutcome::TimedOut);
 
-    release_pf.wait();
+    release_pf1.wait();
     assert_eq!(
-        attach_f_thread.join().unwrap(),
+        attach_f1_thread.join().unwrap(),
         Err(IcloudError::Cancelled),
         "shutdown during preflight must cancel attach before installing worker"
     );
@@ -5846,6 +5857,102 @@ fn disconnect_propagates_db_errors_and_timeouts_and_shutdown_bounds_blocked_atta
     assert_eq!(backend.active_observer_count(), 0);
     assert_eq!(core_f.sync_worker.status().state, WorkerState::Disabled);
     assert_eq!(core_f.sync_worker.status().completed_passes, 0);
+    let row_after_shut = load_destination(&core_f.db, &token_f.destination)
+        .unwrap()
+        .unwrap();
+    assert!(row_after_shut.is_active);
+    assert_eq!(row_after_shut.status, DestinationStatus::Active);
+    assert_eq!(row_after_shut.binding_epoch, token_f.binding_epoch);
+    assert!(load_staged_generation_summary(&core_f.db, &token_f.destination)
+        .unwrap()
+        .is_none());
+
+    // F2: `disconnect()` during blocked `verify_or_pause_account_in_db`.
+    let prov_f2 = build_provider(
+        Arc::clone(&backend),
+        resolved_f.clone(),
+        lib.clone(),
+        Arc::clone(&bound_f),
+        dir.path().join("stage-f2"),
+    );
+    let (tx_pf2, rx_pf2) = std::sync::mpsc::channel();
+    let tx_pf2_slot = Arc::new(Mutex::new(Some(tx_pf2)));
+    let release_pf2 = Arc::new(Barrier::new(2));
+    let tx_pf2_h = Arc::clone(&tx_pf2_slot);
+    let release_pf2_h = Arc::clone(&release_pf2);
+    backend.set_account_token_hook(Some(Arc::new(move || {
+        if let Some(tx) = tx_pf2_h.lock().unwrap().take() {
+            let _ = tx.send(());
+            release_pf2_h.wait();
+        }
+    })));
+    let worker_f2 = Arc::clone(&core_f.sync_worker);
+    let token_f2 = token_f.clone();
+    let attach_f2_thread = std::thread::spawn(move || {
+        worker_f2.attach(
+            token_f2,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_f2,
+            SyncWorkerConfig {
+                run_launch_pass: true,
+                ..default_fast_worker_config()
+            },
+        )
+    });
+    rx_pf2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("attach must enter verify_or_pause_account_in_db preflight (disconnect case)");
+
+    let disc_f_out = core_f
+        .sync_worker
+        .disconnect(Duration::from_millis(120))
+        .unwrap();
+    assert_eq!(disc_f_out, ShutdownOutcome::TimedOut);
+
+    release_pf2.wait();
+    assert_eq!(
+        attach_f2_thread.join().unwrap(),
+        Err(IcloudError::Cancelled),
+        "disconnect during preflight must cancel attach before installing worker"
+    );
+    backend.set_account_token_hook(None);
+    assert!(!core_f.sync_worker.is_active());
+    assert_eq!(backend.active_observer_count(), 0);
+    assert_eq!(core_f.sync_worker.status().state, WorkerState::Disconnected);
+    assert_eq!(core_f.sync_worker.status().completed_passes, 0);
+    let row_after_disc = load_destination(&core_f.db, &token_f.destination)
+        .unwrap()
+        .unwrap();
+    assert!(!row_after_disc.is_active);
+    assert_eq!(row_after_disc.status, DestinationStatus::Disconnected);
+    assert_eq!(row_after_disc.binding_epoch, token_f.binding_epoch + 1);
+    assert!(load_staged_generation_summary(&core_f.db, &token_f.destination)
+        .unwrap()
+        .is_none());
+
+    // Subsequent reattach with the disconnected token MUST fail closed.
+    let prov_f3 = build_provider(
+        Arc::clone(&backend),
+        resolved_f,
+        lib,
+        bound_f,
+        dir.path().join("stage-f3"),
+    );
+    let stale_err = core_f
+        .sync_worker
+        .attach(
+            token_f,
+            PublicationRuntimeMode::Production,
+            &consent_ok(),
+            prov_f3,
+            default_fast_worker_config(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, IcloudError::DurableState { ref code } if code == "stale_binding_on_attach"),
+        "reattach after preflight disconnect must fail with stale_binding_on_attach, got {stale_err:?}"
+    );
 
     core.shutdown();
     core_b.shutdown();
