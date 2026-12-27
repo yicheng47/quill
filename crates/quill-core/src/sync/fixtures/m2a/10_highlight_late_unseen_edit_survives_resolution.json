@@ -1,0 +1,326 @@
+{
+  "schema_version": 1,
+  "id": "highlight_late_unseen_edit_survives_resolution",
+  "description": "A note resolution supersedes only the variants shown to the reader, so a third writer's unseen edit survives identically whether it arrives before or after submission.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 4
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {},
+    "highlights": {
+      "hl-late-after-submit": {
+        "id": "hl-late-after-submit",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+        "text_content": "Fear is the mind-killer.",
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Initial",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "hl-late-before-submit": {
+        "id": "hl-late-before-submit",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/16!/4/2/1:0,/4/2/1:30)",
+        "text_content": "The spice must flow.",
+        "color": {
+          "candidates": [
+            {
+              "value": "green",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 3
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Initial",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 4
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-late-after-submit",
+      "note": "Mac A note"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-late-after-submit",
+      "note": "Mac B note"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "iphone_c",
+      "highlight_id": "hl-late-after-submit",
+      "note": "iPhone C late note"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-late-before-submit",
+      "note": "Mac A note"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-late-before-submit",
+      "note": "Mac B note"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "iphone_c",
+      "highlight_id": "hl-late-before-submit",
+      "note": "iPhone C late note"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "mac_b",
+      "to": "mac_a"
+    },
+    {
+      "kind": "resolve_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-late-after-submit",
+      "note": "Resolved A + B",
+      "shown_authors": [
+        {
+          "writer": "7fffffff-0000-4000-8000-000000000002",
+          "counter": 1
+        },
+        {
+          "writer": "10000000-0000-4000-8000-000000000001",
+          "counter": 5
+        }
+      ]
+    },
+    {
+      "kind": "sync_pair",
+      "from": "iphone_c",
+      "to": "mac_a"
+    },
+    {
+      "kind": "resolve_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-late-before-submit",
+      "note": "Resolved A + B",
+      "shown_authors": [
+        {
+          "writer": "7fffffff-0000-4000-8000-000000000002",
+          "counter": 2
+        },
+        {
+          "writer": "10000000-0000-4000-8000-000000000001",
+          "counter": 6
+        }
+      ]
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["mac_a", "iphone_c", "mac_b"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["iphone_c", "mac_a", "mac_b"],
+    ["iphone_c", "mac_a", "mac_b", "iphone_c", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 2,
+      "mac_a": 8,
+      "mac_b": 2
+    },
+    "state": {
+      "reading_states": {},
+      "highlights": {
+        "hl-late-after-submit": {
+          "id": "hl-late-after-submit",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+          "text_content": "Fear is the mind-killer.",
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 1
+                },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "iPhone C late note",
+                "author": {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              },
+              {
+                "value": "Resolved A + B",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 7
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 5,
+                  "7fffffff-0000-4000-8000-000000000002": 1
+                }
+              }
+            ]
+          }
+        },
+        "hl-late-before-submit": {
+          "id": "hl-late-before-submit",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/16!/4/2/1:0,/4/2/1:30)",
+          "text_content": "The spice must flow.",
+          "color": {
+            "candidates": [
+              {
+                "value": "green",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "iPhone C late note",
+                "author": {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 2
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 4
+                }
+              },
+              {
+                "value": "Resolved A + B",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 8
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 6,
+                  "7fffffff-0000-4000-8000-000000000002": 2
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "reading_states": {},
+      "highlights": {
+        "hl-late-after-submit": {
+          "color": "yellow",
+          "note": "iPhone C late note",
+          "note_variants": [
+            {
+              "value": "iPhone C late note",
+              "authors": [
+                {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 1
+                }
+              ]
+            },
+            {
+              "value": "Resolved A + B",
+              "authors": [
+                {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 7
+                }
+              ]
+            }
+          ],
+          "has_note_conflict": true
+        },
+        "hl-late-before-submit": {
+          "color": "green",
+          "note": "iPhone C late note",
+          "note_variants": [
+            {
+              "value": "iPhone C late note",
+              "authors": [
+                {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 2
+                }
+              ]
+            },
+            {
+              "value": "Resolved A + B",
+              "authors": [
+                {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 8
+                }
+              ]
+            }
+          ],
+          "has_note_conflict": true
+        }
+      }
+    }
+  }
+}

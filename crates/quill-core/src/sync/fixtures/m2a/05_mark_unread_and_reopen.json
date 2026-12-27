@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "id": "mark_unread_and_reopen",
+  "description": "Marking a book unread preserves its saved progress and locator, and opening an unread book transitions Unread to Reading while preserving that saved location.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {
+      "book-mark-unread": {
+        "book_id": "book-mark-unread",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 64,
+                "locator": "epubcfi(/6/20!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-reopen-unread": {
+        "book_id": "book-reopen-unread",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "unread",
+                "progress": 64,
+                "locator": "epubcfi(/6/20!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {}
+  },
+  "edits": [
+    {
+      "kind": "mark_unread",
+      "replica": "mac_a",
+      "book_id": "book-mark-unread"
+    },
+    {
+      "kind": "open_book",
+      "replica": "mac_b",
+      "book_id": "book-reopen-unread"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_b", "mac_a", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 3,
+      "mac_b": 1
+    },
+    "state": {
+      "reading_states": {
+        "book-mark-unread": {
+          "book_id": "book-mark-unread",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "unread",
+                  "progress": 64,
+                  "locator": "epubcfi(/6/20!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              }
+            ]
+          }
+        },
+        "book-reopen-unread": {
+          "book_id": "book-reopen-unread",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 64,
+                  "locator": "epubcfi(/6/20!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {}
+    },
+    "projected": {
+      "reading_states": {
+        "book-mark-unread": {
+          "projected": {
+            "status": "unread",
+            "progress": 64,
+            "locator": "epubcfi(/6/20!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "10000000-0000-4000-8000-000000000001",
+              "counter": 3
+            }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        },
+        "book-reopen-unread": {
+          "projected": {
+            "status": "reading",
+            "progress": 64,
+            "locator": "epubcfi(/6/20!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "7fffffff-0000-4000-8000-000000000002",
+              "counter": 1
+            }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {}
+    }
+  }
+}

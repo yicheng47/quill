@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "id": "highlight_equal_concurrent_notes",
+  "description": "Equal concurrent note texts project once with no visible conflict while preserving both underlying candidates and causal histories.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {},
+    "highlights": {
+      "hl-equal": {
+        "id": "hl-equal",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+        "text_content": "Fear is the mind-killer.",
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": "Old note",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-equal",
+      "note": "Shared insight"
+    },
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_b",
+      "highlight_id": "hl-equal",
+      "note": "Shared insight"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_b", "mac_a", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 3,
+      "mac_b": 1
+    },
+    "state": {
+      "reading_states": {},
+      "highlights": {
+        "hl-equal": {
+          "id": "hl-equal",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+          "text_content": "Fear is the mind-killer.",
+          "color": {
+            "candidates": [
+              {
+                "value": "yellow",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 1
+                },
+                "supersedes": {}
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Shared insight",
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              },
+              {
+                "value": "Shared insight",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "reading_states": {},
+      "highlights": {
+        "hl-equal": {
+          "color": "yellow",
+          "note": "Shared insight",
+          "note_variants": [
+            {
+              "value": "Shared insight",
+              "authors": [
+                {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                }
+              ]
+            }
+          ],
+          "has_note_conflict": false
+        }
+      }
+    }
+  }
+}

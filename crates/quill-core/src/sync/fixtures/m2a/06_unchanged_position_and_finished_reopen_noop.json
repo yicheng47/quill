@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "id": "unchanged_position_and_finished_reopen_noop",
+  "description": "Unchanged open and relocation callbacks emit no sync edits, avoid spurious conflicts with another device's page turn, and cannot lower a Finished book's 100% completion.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 3
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {
+      "book-finished": {
+        "book_id": "book-finished",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "finished",
+                "progress": 100,
+                "locator": "epubcfi(/6/14!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 3
+              },
+              "supersedes": {
+                "10000000-0000-4000-8000-000000000001": 2
+              }
+            }
+          ]
+        }
+      },
+      "book-reading": {
+        "book_id": "book-reading",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 42,
+                "locator": "epubcfi(/6/14!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {}
+  },
+  "edits": [
+    {
+      "kind": "open_book",
+      "replica": "mac_b",
+      "book_id": "book-reading"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-reading",
+      "progress": 42,
+      "locator": "epubcfi(/6/14!/4/2/1:0)"
+    },
+    {
+      "kind": "open_book",
+      "replica": "mac_b",
+      "book_id": "book-finished"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-finished",
+      "progress": 42,
+      "locator": "epubcfi(/6/14!/4/2/1:0)"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_a",
+      "book_id": "book-reading",
+      "progress": 58,
+      "locator": "epubcfi(/6/18!/4/2/1:0)"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_b", "mac_a", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 4,
+      "mac_b": 0
+    },
+    "state": {
+      "reading_states": {
+        "book-finished": {
+          "book_id": "book-finished",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "finished",
+                  "progress": 100,
+                  "locator": "epubcfi(/6/14!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        },
+        "book-reading": {
+          "book_id": "book-reading",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 58,
+                  "locator": "epubcfi(/6/18!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 4
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {}
+    },
+    "projected": {
+      "reading_states": {
+        "book-finished": {
+          "projected": {
+            "status": "finished",
+            "progress": 100,
+            "locator": "epubcfi(/6/14!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "10000000-0000-4000-8000-000000000001",
+              "counter": 3
+            }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        },
+        "book-reading": {
+          "projected": {
+            "status": "reading",
+            "progress": 58,
+            "locator": "epubcfi(/6/18!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "10000000-0000-4000-8000-000000000001",
+              "counter": 4
+            }
+          ],
+          "alternates": [],
+          "has_conflict": false
+        }
+      },
+      "highlights": {}
+    }
+  }
+}

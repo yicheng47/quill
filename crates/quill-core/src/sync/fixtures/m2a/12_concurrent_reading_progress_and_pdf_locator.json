@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "id": "concurrent_reading_progress_and_pdf_locator",
+  "description": "Concurrent non-finished reading positions project greater progress first, break tied progress by greatest authoring pair, and retain complete EPUB and PDF v1 locators.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {
+      "book-pdf-tied-progress": {
+        "book_id": "book-pdf-tied-progress",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 40,
+                "locator": "pdf:v1:p40"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      },
+      "book-progress-ahead": {
+        "book_id": "book-progress-ahead",
+        "position": {
+          "candidates": [
+            {
+              "value": {
+                "status": "reading",
+                "progress": 30,
+                "locator": "epubcfi(/6/10!/4/2/1:0)"
+              },
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    },
+    "highlights": {}
+  },
+  "edits": [
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_a",
+      "book_id": "book-progress-ahead",
+      "progress": 70,
+      "locator": "epubcfi(/6/24!/4/2/1:0)"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-progress-ahead",
+      "progress": 55,
+      "locator": "epubcfi(/6/18!/4/2/1:0)"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "mac_b",
+      "book_id": "book-pdf-tied-progress",
+      "progress": 50,
+      "locator": "pdf:v1:p50"
+    },
+    {
+      "kind": "relocate_reading_state",
+      "replica": "iphone_c",
+      "book_id": "book-pdf-tied-progress",
+      "progress": 50,
+      "locator": "pdf:v1:p51"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a", "mac_b"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 1,
+      "mac_a": 3,
+      "mac_b": 2
+    },
+    "state": {
+      "reading_states": {
+        "book-pdf-tied-progress": {
+          "book_id": "book-pdf-tied-progress",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 50,
+                  "locator": "pdf:v1:p51"
+                },
+                "author": {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              },
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 50,
+                  "locator": "pdf:v1:p50"
+                },
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 2
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        },
+        "book-progress-ahead": {
+          "book_id": "book-progress-ahead",
+          "position": {
+            "candidates": [
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 55,
+                  "locator": "epubcfi(/6/18!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              },
+              {
+                "value": {
+                  "status": "reading",
+                  "progress": 70,
+                  "locator": "epubcfi(/6/24!/4/2/1:0)"
+                },
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      "highlights": {}
+    },
+    "projected": {
+      "reading_states": {
+        "book-pdf-tied-progress": {
+          "projected": {
+            "status": "reading",
+            "progress": 50,
+            "locator": "pdf:v1:p51"
+          },
+          "projected_authors": [
+            {
+              "writer": "80000000-0000-4000-8000-000000000003",
+              "counter": 1
+            }
+          ],
+          "alternates": [
+            {
+              "position": {
+                "status": "reading",
+                "progress": 50,
+                "locator": "pdf:v1:p50"
+              },
+              "authors": [
+                {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 2
+                }
+              ]
+            }
+          ],
+          "has_conflict": true
+        },
+        "book-progress-ahead": {
+          "projected": {
+            "status": "reading",
+            "progress": 70,
+            "locator": "epubcfi(/6/24!/4/2/1:0)"
+          },
+          "projected_authors": [
+            {
+              "writer": "10000000-0000-4000-8000-000000000001",
+              "counter": 3
+            }
+          ],
+          "alternates": [
+            {
+              "position": {
+                "status": "reading",
+                "progress": 55,
+                "locator": "epubcfi(/6/18!/4/2/1:0)"
+              },
+              "authors": [
+                {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                }
+              ]
+            }
+          ],
+          "has_conflict": true
+        }
+      },
+      "highlights": {}
+    }
+  }
+}

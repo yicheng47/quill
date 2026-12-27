@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "id": "highlight_note_vs_color",
+  "description": "Editing a highlight's note on one device while changing its color on another device preserves both edits independently in every delivery order.",
+  "replicas": {
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {},
+    "highlights": {
+      "hl-1": {
+        "id": "hl-1",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+        "text_content": "Fear is the mind-killer.",
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": [
+            {
+              "value": null,
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "set_highlight_note",
+      "replica": "mac_a",
+      "highlight_id": "hl-1",
+      "note": "Litany against fear"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_b",
+      "highlight_id": "hl-1",
+      "color": "blue"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b"],
+    ["mac_b", "mac_a"],
+    ["mac_b", "mac_a", "mac_b", "mac_a"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "mac_a": 3,
+      "mac_b": 1
+    },
+    "state": {
+      "reading_states": {},
+      "highlights": {
+        "hl-1": {
+          "id": "hl-1",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+          "text_content": "Fear is the mind-killer.",
+          "color": {
+            "candidates": [
+              {
+                "value": "blue",
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              }
+            ]
+          },
+          "note": {
+            "candidates": [
+              {
+                "value": "Litany against fear",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "projected": {
+      "reading_states": {},
+      "highlights": {
+        "hl-1": {
+          "color": "blue",
+          "note": "Litany against fear",
+          "note_variants": [
+            {
+              "value": "Litany against fear",
+              "authors": [
+                {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                }
+              ]
+            }
+          ],
+          "has_note_conflict": false
+        }
+      }
+    }
+  }
+}

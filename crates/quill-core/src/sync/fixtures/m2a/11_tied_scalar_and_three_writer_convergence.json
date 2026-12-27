@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "id": "tied_scalar_and_three_writer_convergence",
+  "description": "Tied scalar choices break by unsigned UUID bytes before numeric counter (0x80 > 0x7f even with a lower counter), and retaining un-superseded scalar candidates prevents order dependence when a third writer supersedes only the two-way winner.",
+  "replicas": {
+    "iphone_c": {
+      "writer_id": "80000000-0000-4000-8000-000000000003",
+      "starting_counter": 0
+    },
+    "mac_a": {
+      "writer_id": "10000000-0000-4000-8000-000000000001",
+      "starting_counter": 2
+    },
+    "mac_b": {
+      "writer_id": "7fffffff-0000-4000-8000-000000000002",
+      "starting_counter": 0
+    }
+  },
+  "initial_state": {
+    "reading_states": {},
+    "highlights": {
+      "hl-three-writer-order": {
+        "id": "hl-three-writer-order",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/16!/4/2/1:0,/4/2/1:30)",
+        "text_content": "The spice must flow.",
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 2
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": []
+        }
+      },
+      "hl-uuid-vs-counter": {
+        "id": "hl-uuid-vs-counter",
+        "book_id": "book-dune",
+        "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+        "text_content": "Fear is the mind-killer.",
+        "color": {
+          "candidates": [
+            {
+              "value": "yellow",
+              "author": {
+                "writer": "10000000-0000-4000-8000-000000000001",
+                "counter": 1
+              },
+              "supersedes": {}
+            }
+          ]
+        },
+        "note": {
+          "candidates": []
+        }
+      }
+    }
+  },
+  "edits": [
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_b",
+      "highlight_id": "hl-uuid-vs-counter",
+      "color": "green"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_b",
+      "highlight_id": "hl-uuid-vs-counter",
+      "color": "pink"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_b",
+      "highlight_id": "hl-uuid-vs-counter",
+      "color": "blue"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "iphone_c",
+      "highlight_id": "hl-uuid-vs-counter",
+      "color": "purple"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_b",
+      "highlight_id": "hl-three-writer-order",
+      "color": "blue"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "iphone_c",
+      "highlight_id": "hl-three-writer-order",
+      "color": "purple"
+    },
+    {
+      "kind": "sync_pair",
+      "from": "iphone_c",
+      "to": "mac_a"
+    },
+    {
+      "kind": "set_highlight_color",
+      "replica": "mac_a",
+      "highlight_id": "hl-three-writer-order",
+      "color": "green"
+    }
+  ],
+  "delivery_orders": [
+    ["mac_a", "mac_b", "iphone_c"],
+    ["iphone_c", "mac_b", "mac_a"],
+    ["mac_b", "iphone_c", "mac_a"],
+    ["mac_a", "iphone_c", "mac_b"],
+    ["mac_b", "mac_a", "iphone_c"],
+    ["iphone_c", "mac_a", "mac_b"],
+    ["mac_b", "iphone_c", "mac_a", "mac_b", "iphone_c"]
+  ],
+  "expected": {
+    "replica_counters": {
+      "iphone_c": 2,
+      "mac_a": 3,
+      "mac_b": 4
+    },
+    "state": {
+      "reading_states": {},
+      "highlights": {
+        "hl-three-writer-order": {
+          "id": "hl-three-writer-order",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/16!/4/2/1:0,/4/2/1:30)",
+          "text_content": "The spice must flow.",
+          "color": {
+            "candidates": [
+              {
+                "value": "blue",
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 4
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2
+                }
+              },
+              {
+                "value": "green",
+                "author": {
+                  "writer": "10000000-0000-4000-8000-000000000001",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 2,
+                  "80000000-0000-4000-8000-000000000003": 2
+                }
+              }
+            ]
+          },
+          "note": {
+            "candidates": []
+          }
+        },
+        "hl-uuid-vs-counter": {
+          "id": "hl-uuid-vs-counter",
+          "book_id": "book-dune",
+          "cfi_range": "epubcfi(/6/14!/4/2/1:10,/4/2/1:48)",
+          "text_content": "Fear is the mind-killer.",
+          "color": {
+            "candidates": [
+              {
+                "value": "purple",
+                "author": {
+                  "writer": "80000000-0000-4000-8000-000000000003",
+                  "counter": 1
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1
+                }
+              },
+              {
+                "value": "blue",
+                "author": {
+                  "writer": "7fffffff-0000-4000-8000-000000000002",
+                  "counter": 3
+                },
+                "supersedes": {
+                  "10000000-0000-4000-8000-000000000001": 1,
+                  "7fffffff-0000-4000-8000-000000000002": 2
+                }
+              }
+            ]
+          },
+          "note": {
+            "candidates": []
+          }
+        }
+      }
+    },
+    "projected": {
+      "reading_states": {},
+      "highlights": {
+        "hl-three-writer-order": {
+          "color": "blue",
+          "note": null,
+          "note_variants": [],
+          "has_note_conflict": false
+        },
+        "hl-uuid-vs-counter": {
+          "color": "purple",
+          "note": null,
+          "note_variants": [],
+          "has_note_conflict": false
+        }
+      }
+    }
+  }
+}

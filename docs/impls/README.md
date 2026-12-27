@@ -7,3 +7,4 @@ An impl plan is tactical: the spec says *what*, the plan says how a change lands
 - [316 — Chats Infinite Scroll with Backend Pagination](316-chats-pagination.md)
 - [327 — Electron Migration](327-electron/plan.md)
 - **331 — Desktop Rebrand (Dawn & Nocturne):** [program record](331-rebrand/README.md) · [plan](331-rebrand/plan.md) · [design map](331-rebrand/design-map.md) · [implementation log](331-rebrand/impl_log.md)
+- **370 — Local-first library sync with iCloud, then Google Drive** · [Reviewed architecture](370-library-sync.md) · [Implementation tasks](370-library-sync/plan.md)

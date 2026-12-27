@@ -25,3 +25,4 @@ Specs of features in development. A feature is filed as a GitHub issue only; its
 - [355 — Ember Dark Palette](355-ember-dark-theme.md)
 - [358 — Codex Model and Effort per AI Feature](358-per-feature-ai-models.md)
 - [369 — Unified Explain & New Vocab System](369-unify-lookup-explain.md)
+- [370 — Local-first library sync](370-library-sync.md)
