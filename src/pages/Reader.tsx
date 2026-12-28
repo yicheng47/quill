@@ -9,6 +9,7 @@ import {
   Languages,
   List,
   Loader2,
+  ShieldAlert,
   Sparkles,
   Type,
 } from "lucide-react";
@@ -17,7 +18,10 @@ import IconButton from "../components/ui/IconButton";
 import WindowControls from "../components/WindowControls";
 import AiPanel, { type AiQuoteContext } from "../components/AiPanel";
 import BookmarksPanel from "../components/BookmarksPanel";
+import BookWaitingView from "../components/BookWaitingView";
 import ReaderBottomPills from "../components/ReaderBottomPills";
+import ReadingPositionPicker from "../components/ReadingPositionPicker";
+import { BookSurvivalReviewModal } from "../components/SurvivalReview";
 import ReaderSettings, {
   getFontFamily,
   getStoredReaderSettings,
@@ -33,9 +37,28 @@ import DictionaryPanel from "../components/DictionaryPanel";
 import type { SelectionClassification } from "../utils/selectionRouting";
 import TranslationPopover from "../components/TranslationPopover";
 import TableOfContents from "../components/TableOfContents";
-import { getBook, updateBookStatus, updateReadingProgress, type Book } from "../hooks/useBooks";
+import { getBook, updateReadingProgress, type Book } from "../hooks/useBooks";
 import { getAllSettings } from "../hooks/useSettings";
 import type { Highlight } from "../hooks/useBookmarks";
+import {
+  closeReadingSession,
+  extractSyncErrorCode,
+  getBookSyncStates,
+  getHighlightSyncStates,
+  getLibrarySyncStatus,
+  getReadingPositions,
+  onLibrarySyncLibraryUpdated,
+  onLibrarySyncStatusChanged,
+  openReadingSession,
+  resolveReadingPosition,
+  retryLibrarySyncBook,
+  type BookAvailability,
+  type EntitySurvivalView,
+  type OpenReadingSessionResult,
+  type ReadingPositionOptionView,
+  type ReadingPositionsStateView,
+  type SyncLibraryUpdatedPayload,
+} from "../platform/sync";
 import {
   convertFileSrc,
   emitTo,
@@ -58,6 +81,7 @@ import { extractRangeSelectionContext } from "../utils/aiStream";
 import {
   createSavedItemPageResolver,
   getPageInfoFromRelocate,
+  resolveEpubPositionChapters,
   resolvePdfPageFromCfi,
   resolveQuotedPage,
   type ResolveSavedItemPages,
@@ -459,9 +483,13 @@ export default function Reader() {
     highlightId: string;
     cfiRange: string;
     color: string;
+    note: string | null;
     text: string | null;
     sectionIndex?: number;
+    deleteStateToken: string | null;
+    deleteStateStatus: "loading" | "ready" | "route_panel";
   } | null>(null);
+  const highlightToolbarSeqRef = useRef(0);
   const [readerSettings, setReaderSettings] = useState<ReaderSettingsState>(() => ({
     theme: readInitialBookTheme(bookId),
     font: "literata",
@@ -499,6 +527,189 @@ export default function Reader() {
   const [workspaceInnerWidth, setWorkspaceInnerWidth] = useState(() =>
     typeof window !== "undefined" ? Math.max(0, window.innerWidth - WORKSPACE_PADDING_X) : 1400,
   );
+  const [waitingState, setWaitingState] = useState<{
+    availability: BookAvailability | string;
+    errorCode: string | null;
+  } | null>(null);
+  const [retryingDownload, setRetryingDownload] = useState(false);
+  const [coverVersion, setCoverVersion] = useState(0);
+  const [syncControlsEnabled, setSyncControlsEnabled] = useState(false);
+  const [readingPositions, setReadingPositions] = useState<ReadingPositionsStateView | null>(null);
+  const [epubPositionChapters, setEpubPositionChapters] = useState<Map<string, string>>(
+    () => new Map(),
+  );
+  const [positionPickerOpen, setPositionPickerOpen] = useState(false);
+  const [positionStaleNotice, setPositionStaleNotice] = useState(false);
+  const [resolvingPosition, setResolvingPosition] = useState(false);
+  const [bookSurvival, setBookSurvival] = useState<EntitySurvivalView | null>(null);
+  const [survivalModalOpen, setSurvivalModalOpen] = useState(false);
+  const sessionIdRef = useRef<string | null>(null);
+  const sessionClosedRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const activeBookIdRef = useRef<string | undefined>(bookId);
+  activeBookIdRef.current = bookId;
+  const openAttemptSeqRef = useRef(0);
+  const bookRefreshSeqRef = useRef(0);
+  const bookReadyRef = useRef(false);
+  bookReadyRef.current = bookReady;
+  const initialStartCfiRef = useRef<string | null>(null);
+  const waitingStateRef = useRef(waitingState);
+  waitingStateRef.current = waitingState;
+  const positionPickerOpenRef = useRef(positionPickerOpen);
+  positionPickerOpenRef.current = positionPickerOpen;
+  const readingPositionsRef = useRef(readingPositions);
+  readingPositionsRef.current = readingPositions;
+  const programmaticJumpRef = useRef<{
+    inFlight: boolean;
+    sawRelocateDuringJump: boolean;
+    consumeTrailingRelocate: boolean;
+    timer: number | null;
+  }>({
+    inFlight: false,
+    sawRelocateDuringJump: false,
+    consumeTrailingRelocate: false,
+    timer: null,
+  });
+  const renderedAnnotationsRef = useRef<
+    Map<string, { cfi: string; color: string; text: string | null }>
+  >(new Map());
+  const attemptOpenBookRef = useRef<
+    (targetBookId: string, opts?: { initialLoad?: boolean }) => Promise<void>
+  >(async () => {});
+  const positionTriggerRef = useRef<HTMLButtonElement>(null);
+
+  const clearProgrammaticJump = useCallback(() => {
+    const jump = programmaticJumpRef.current;
+    if (jump.timer !== null) {
+      window.clearTimeout(jump.timer);
+      jump.timer = null;
+    }
+    jump.inFlight = false;
+    jump.sawRelocateDuringJump = false;
+    jump.consumeTrailingRelocate = false;
+  }, []);
+
+  const pinHighlightToolbarDeleteToken = useCallback(
+    (highlightId: string, displayedColor: string, displayedNote: string | null, seq: number) => {
+      const normalizedDisplayedNote = displayedNote?.trim() || null;
+      const normalizedDisplayedColor = displayedColor.toLowerCase();
+      void getHighlightSyncStates([highlightId])
+        .then((states) => {
+          if (!isMountedRef.current || highlightToolbarSeqRef.current !== seq) return;
+          const match = Array.isArray(states)
+            ? (states.find((s) => s.highlightId === highlightId) ?? null)
+            : null;
+          const matchesDisplayed =
+            Boolean(match) &&
+            !match!.survival &&
+            !match!.hasNoteConflict &&
+            typeof match!.deleteStateToken === "string" &&
+            match!.deleteStateToken.length > 0 &&
+            (match!.color?.toLowerCase() ?? normalizedDisplayedColor) === normalizedDisplayedColor &&
+            ((match!.noteVariants[0]?.value?.trim() || null) === normalizedDisplayedNote);
+          setHighlightToolbar((prev) => {
+            if (!prev || prev.highlightId !== highlightId) return prev;
+            if (matchesDisplayed && match?.deleteStateToken) {
+              return {
+                ...prev,
+                deleteStateToken: match.deleteStateToken,
+                deleteStateStatus: "ready",
+              };
+            }
+            return {
+              ...prev,
+              deleteStateToken: null,
+              deleteStateStatus: "route_panel",
+            };
+          });
+        })
+        .catch(() => {
+          if (!isMountedRef.current || highlightToolbarSeqRef.current !== seq) return;
+          setHighlightToolbar((prev) =>
+            prev && prev.highlightId === highlightId
+              ? { ...prev, deleteStateToken: null, deleteStateStatus: "route_panel" }
+              : prev,
+          );
+        });
+    },
+    [],
+  );
+
+  // Automatically close the position picker whenever the conflict disappears
+  // (e.g. a peer resolved to this session's position) so arrow keys unlock.
+  useEffect(() => {
+    if (!readingPositions || !readingPositions.hasConflict || readingPositions.options.length <= 1) {
+      setPositionPickerOpen(false);
+      setPositionStaleNotice(false);
+    }
+  }, [readingPositions]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      clearProgrammaticJump();
+    };
+  }, [clearProgrammaticJump]);
+
+  const reconcileOpenViewerAnnotations = useCallback(async (targetBookId: string) => {
+    const handle = viewerHandleRef.current;
+    if (!handle || !bookReadyRef.current || waitingStateRef.current !== null) return;
+    try {
+      const hls = await invoke<Highlight[]>("list_highlights", { bookId: targetBookId });
+      if (!Array.isArray(hls)) return;
+      if (
+        !isMountedRef.current ||
+        activeBookIdRef.current !== targetBookId ||
+        viewerHandleRef.current !== handle
+      ) {
+        return;
+      }
+      const nextMap = new Map<string, { cfi: string; color: string; text: string | null }>();
+      for (const hl of hls) {
+        nextMap.set(hl.id, {
+          cfi: hl.cfi_range,
+          color: hl.color,
+          text: hl.text_content ?? null,
+        });
+      }
+      const prevMap = renderedAnnotationsRef.current;
+      for (const [id, prev] of prevMap) {
+        const next = nextMap.get(id);
+        if (!next) {
+          void handle.deleteAnnotation({ value: prev.cfi });
+        } else if (next.cfi !== prev.cfi || next.color !== prev.color) {
+          void handle.deleteAnnotation({ value: prev.cfi });
+          void handle.addAnnotation({
+            value: next.cfi,
+            color: next.color,
+            textContent: next.text,
+          });
+        }
+      }
+      for (const [id, next] of nextMap) {
+        if (!prevMap.has(id)) {
+          void handle.addAnnotation({
+            value: next.cfi,
+            color: next.color,
+            textContent: next.text,
+          });
+        }
+      }
+      renderedAnnotationsRef.current = nextMap;
+      setHighlightToolbar((prev) => {
+        if (!prev) return null;
+        const latest = nextMap.get(prev.highlightId);
+        if (!latest) return null;
+        if (latest.color !== prev.color || latest.cfi !== prev.cfiRange) {
+          return { ...prev, color: latest.color, cfiRange: latest.cfi };
+        }
+        return prev;
+      });
+    } catch {
+      // Keep current overlays on transient read failure
+    }
+  }, []);
   const tocChapters = useMemo(() => chapters.map((chapter, i) => ({
     title: chapter.title,
     page: i + 1,
@@ -652,6 +863,13 @@ export default function Reader() {
     setLoading(true);
     setBookReady(false);
     setInitError(false);
+    setWaitingState(null);
+    setReadingPositions(null);
+    setEpubPositionChapters(new Map());
+    setPositionPickerOpen(false);
+    setPositionStaleNotice(false);
+    setBookSurvival(null);
+    setSurvivalModalOpen(false);
     setResolveSavedItemPages(undefined);
     setChapters([]);
     chaptersRef.current = [];
@@ -659,43 +877,172 @@ export default function Reader() {
     setPageInfo(null);
     setPdfSpreadRange(null);
     currentCfiRef.current = null;
+    initialStartCfiRef.current = null;
     setCurrentCfi(null);
     setZoom(readInitialBookZoom(bookId));
     resetHistoryState();
 
-    getBook(bookId)
-      .then((b) => {
-        if (cancelled) return;
-        if (b && b.format === "pdf" && b.available === false) {
-          viewerHandleRef.current = null;
+    const closeActiveSession = () => {
+      sessionClosedRef.current = true;
+      const sid = sessionIdRef.current;
+      sessionIdRef.current = null;
+      if (sid) {
+        // Submit close immediately to the core's ordered FIFO write queue so all
+        // prior turns + close reach Core::shutdown() even if the renderer dies immediately.
+        void closeReadingSession(sid).catch(() => {});
+      }
+    };
+    closeActiveSession();
+    sessionClosedRef.current = false;
+    renderedAnnotationsRef.current = new Map();
+    clearProgrammaticJump();
+
+    const onPageHide = () => {
+      closeActiveSession();
+    };
+    window.addEventListener("pagehide", onPageHide);
+
+    void getLibrarySyncStatus()
+      .then((snap) => {
+        if (!cancelled && snap && typeof snap.controlsEnabled === "boolean") {
+          setSyncControlsEnabled(snap.controlsEnabled);
+        }
+      })
+      .catch(() => {});
+
+    const SYNC_WAITING_STATES = new Set([
+      "downloading",
+      "failed",
+      "offline",
+      "low_space",
+      "disconnected",
+    ]);
+
+    const applyOpenSessionResult = (b: Book, res: OpenReadingSessionResult | null) => {
+      if (!res || typeof res !== "object" || typeof res.opened !== "boolean") {
+        // Fail safely: NEVER bypass file verification or issue a sessionless Unread->Reading write.
+        viewerHandleRef.current = null;
+        setBook({ ...b, available: false });
+        setWaitingState(null);
+        setInitError(true);
+        return;
+      }
+      setBookSurvival(res.survival ?? null);
+      if (!res.opened) {
+        viewerHandleRef.current = null;
+        setBook({ ...b, available: false });
+        if (SYNC_WAITING_STATES.has(res.bookAvailability)) {
+          setWaitingState({
+            availability: res.bookAvailability,
+            errorCode: res.errorCode ?? null,
+          });
+          setInitError(false);
+        } else {
+          setWaitingState(null);
           setInitError(true);
         }
-        if (b && b.status === "unread") {
-          setBook({ ...b, status: "reading" });
-          void updateBookStatus(b.id, "reading")
-            .then(() => {
-              if (isStandaloneWindow) {
-                void emitTo("main", "book-status-changed", b.id).catch(() => {});
-              }
-            })
-            .catch(() => {
-              if (!cancelled) {
-                setBook((prev) => (prev?.id === b.id ? { ...prev, status: "unread" } : prev));
-              }
-            });
-        } else {
-          setBook(b);
+        return;
+      }
+      sessionClosedRef.current = false;
+      sessionIdRef.current = res.sessionId ?? null;
+      const pos = res.position;
+      const nextStatus = pos?.status ?? b.status;
+      const nextProgress = pos?.progress ?? b.progress;
+      const nextCfi = pos ? pos.locator : b.current_cfi;
+      bookRefreshSeqRef.current += 1;
+      initialStartCfiRef.current = nextCfi ?? null;
+      currentCfiRef.current = nextCfi ?? null;
+      setCurrentCfi(nextCfi ?? null);
+      setProgress(nextProgress);
+      setWaitingState(null);
+      setInitError(false);
+      setReadingPositions(res.positions ?? null);
+      setBook({
+        ...b,
+        available: true,
+        status: nextStatus,
+        progress: nextProgress,
+        current_cfi: nextCfi ?? null,
+      });
+      if (b.status === "unread" && nextStatus === "reading" && isStandaloneWindow) {
+        void emitTo("main", "book-status-changed", b.id).catch(() => {});
+      }
+    };
+
+    const attemptOpenBook = async (
+      targetBookId: string,
+      opts?: { initialLoad?: boolean },
+    ) => {
+      const isInitial = Boolean(opts?.initialLoad);
+      if (!isInitial && sessionIdRef.current !== null && waitingStateRef.current === null) {
+        // Already open and ready for this book: never replace an active reading session.
+        return;
+      }
+      const seq = ++openAttemptSeqRef.current;
+      try {
+        const b = await getBook(targetBookId);
+        if (
+          cancelled ||
+          !isMountedRef.current ||
+          activeBookIdRef.current !== targetBookId ||
+          seq !== openAttemptSeqRef.current
+        ) {
+          return;
         }
-        if (isStandaloneWindow && b) {
+        if (!b) {
+          if (isInitial) setBook(null);
+          return;
+        }
+        let openRes: OpenReadingSessionResult | null = null;
+        try {
+          const candidate = await openReadingSession(targetBookId);
+          if (candidate && typeof candidate === "object" && "opened" in candidate) {
+            openRes = candidate;
+          }
+        } catch {
+          openRes = null;
+        }
+        const staleOrAlreadyOpen =
+          cancelled ||
+          !isMountedRef.current ||
+          activeBookIdRef.current !== targetBookId ||
+          seq !== openAttemptSeqRef.current ||
+          (!isInitial && sessionIdRef.current !== null && waitingStateRef.current === null);
+        if (staleOrAlreadyOpen) {
+          if (openRes?.sessionId) {
+            void closeReadingSession(openRes.sessionId).catch(() => {});
+          }
+          return;
+        }
+        applyOpenSessionResult(b, openRes);
+        if (isStandaloneWindow) {
           void setWindowTitle(b.title);
         }
-      })
-      .catch(() => {
-        if (!cancelled) setBook(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+      } catch {
+        if (
+          isInitial &&
+          !cancelled &&
+          isMountedRef.current &&
+          activeBookIdRef.current === targetBookId &&
+          seq === openAttemptSeqRef.current
+        ) {
+          setBook(null);
+        }
+      } finally {
+        if (
+          isInitial &&
+          !cancelled &&
+          isMountedRef.current &&
+          activeBookIdRef.current === targetBookId &&
+          seq === openAttemptSeqRef.current
+        ) {
+          setLoading(false);
+        }
+      }
+    };
+
+    attemptOpenBookRef.current = attemptOpenBook;
+    void attemptOpenBook(bookId, { initialLoad: true });
 
     let settingsSeq = 0;
 
@@ -788,13 +1135,126 @@ export default function Reader() {
       })
       .catch(() => {});
 
+    // Subscribe to sync updates for this book:
+    // - While waiting for the book file, re-check availability and auto-open ONLY
+    //   if this reader is still mounted and waiting.
+    // - Once open, NEVER jump the reader or re-initialize the viewer; silently
+    //   refresh position choices, survival badge, book metadata/cover, and highlights.
+    let unlistenSyncLibrary: (() => void) | undefined;
+    let unlistenSyncStatus: (() => void) | undefined;
+
+    const handleBookSyncRefresh = async (payload?: SyncLibraryUpdatedPayload) => {
+      if (cancelled) return;
+      const affectsBook =
+        !payload ||
+        Boolean(payload.bookIds?.includes(bookId)) ||
+        Boolean(payload.bookFileIds?.includes(bookId)) ||
+        Boolean(payload.coverBookIds?.includes(bookId));
+      const affectsHighlights = Boolean(payload?.highlightIds?.length);
+      const affectsVocab = Boolean(payload?.vocabIds?.length);
+
+      if (payload?.coverBookIds?.includes(bookId)) {
+        setCoverVersion((v) => v + 1);
+      }
+      if (affectsVocab) {
+        setVocabVersion((v) => v + 1);
+      }
+
+      if (waitingStateRef.current !== null && affectsBook) {
+        await attemptOpenBook(bookId, { initialLoad: false });
+        return;
+      }
+
+      if (affectsBook) {
+        const refreshSeq = ++bookRefreshSeqRef.current;
+        void Promise.all([
+          getReadingPositions(bookId, sessionIdRef.current).catch(() => null),
+          getBookSyncStates([bookId]).catch(() => []),
+          getBook(bookId).catch(() => null),
+        ]).then(([nextPositions, states, freshBook]) => {
+          if (cancelled || refreshSeq !== bookRefreshSeqRef.current) return;
+          if (nextPositions && typeof nextPositions === "object" && "options" in nextPositions) {
+            const prev = readingPositionsRef.current;
+            if (
+              positionPickerOpenRef.current &&
+              nextPositions.hasConflict &&
+              nextPositions.options.length > 1 &&
+              prev &&
+              prev.stateToken !== nextPositions.stateToken
+            ) {
+              setPositionStaleNotice(true);
+            }
+            setReadingPositions(nextPositions);
+          }
+          const st = Array.isArray(states) ? states.find((s) => s.bookId === bookId) : undefined;
+          if (st) {
+            setBookSurvival(st.survival ?? null);
+          }
+          if (freshBook) {
+            setBook((prev) =>
+              prev && prev.id === freshBook.id
+                ? {
+                    ...prev,
+                    title: freshBook.title,
+                    author: freshBook.author,
+                    cover_data: freshBook.cover_data,
+                    cover_path: freshBook.cover_path,
+                    status: freshBook.status,
+                  }
+                : prev,
+            );
+            if (isStandaloneWindow) {
+              void setWindowTitle(freshBook.title);
+            }
+          }
+        });
+      }
+
+      if (affectsHighlights) {
+        setHighlightVersion((v) => v + 1);
+        void reconcileOpenViewerAnnotations(bookId);
+      }
+    };
+
+    void onLibrarySyncLibraryUpdated((payload) => {
+      void handleBookSyncRefresh(payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenSyncLibrary = fn;
+      })
+      .catch(() => {});
+
+    void onLibrarySyncStatusChanged(() => {
+      if (cancelled) return;
+      void getLibrarySyncStatus()
+        .then((snap) => {
+          if (!cancelled && snap && typeof snap.controlsEnabled === "boolean") {
+            setSyncControlsEnabled(snap.controlsEnabled);
+          }
+        })
+        .catch(() => {});
+      if (waitingStateRef.current !== null) {
+        void handleBookSyncRefresh();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenSyncStatus = fn;
+      })
+      .catch(() => {});
+
     fetchGlobalSettings(true);
 
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", onPageHide);
+      closeActiveSession();
       unlistenSettings?.();
+      unlistenSyncLibrary?.();
+      unlistenSyncStatus?.();
     };
-  }, [bookId, resetHistoryState]);
+  }, [bookId, resetHistoryState, clearProgrammaticJump, reconcileOpenViewerAnnotations]);
 
   // Persist reader settings to localStorage when they change — only after load completes
   // to avoid overwriting saved values with defaults during initialization
@@ -890,8 +1350,9 @@ export default function Reader() {
   );
 
   // Initialize foliate-js for non-PDF books (EPUB and other formats).
+  const isWaitingForBook = waitingState !== null;
   useEffect(() => {
-    if (!book || book.format === "pdf" || !viewerRef.current) return;
+    if (!book || book.format === "pdf" || isWaitingForBook || !viewerRef.current) return;
 
     const container = viewerRef.current;
     container.innerHTML = "";
@@ -1079,8 +1540,39 @@ export default function Reader() {
           if (idx !== -1) setCurrentChapterIndex(idx);
         }
 
-        if (bookId) {
-          updateReadingProgress(bookId, pct, cfi, isInitialOrLayout).catch(() => {});
+        const jump = programmaticJumpRef.current;
+        const isProgrammaticEcho =
+          jump.inFlight ||
+          (jump.consumeTrailingRelocate && effectiveReason !== "page");
+        if (jump.inFlight) {
+          jump.sawRelocateDuringJump = true;
+        } else if (jump.consumeTrailingRelocate) {
+          clearProgrammaticJump();
+        }
+
+        const sid = sessionIdRef.current;
+        if (bookId && sid && !sessionClosedRef.current && !isProgrammaticEcho) {
+          void updateReadingProgress(bookId, pct, cfi, isInitialOrLayout, sid)
+            .then(() => {
+              if (!isInitialOrLayout && readingPositionsRef.current?.hasConflict) {
+                const refreshSeq = ++bookRefreshSeqRef.current;
+                void getReadingPositions(bookId, sessionIdRef.current)
+                  .then((next) => {
+                    if (
+                      refreshSeq !== bookRefreshSeqRef.current ||
+                      !isMountedRef.current ||
+                      activeBookIdRef.current !== bookId
+                    ) {
+                      return;
+                    }
+                    if (next && typeof next === "object" && "options" in next) {
+                      setReadingPositions(next);
+                    }
+                  })
+                  .catch(() => {});
+              }
+            })
+            .catch(() => {});
         }
       }) as EventListener);
 
@@ -1180,8 +1672,13 @@ export default function Reader() {
               ? handleAppZoomShortcut(ev)
               : handleReaderZoomShortcut(ev, book.format)
           ) return;
-          else if (ev.key === "ArrowLeft") view.prev();
-          else if (ev.key === "ArrowRight") view.next();
+          else if (!positionPickerOpenRef.current && ev.key === "ArrowLeft") {
+            clearProgrammaticJump();
+            view.prev();
+          } else if (!positionPickerOpenRef.current && ev.key === "ArrowRight") {
+            clearProgrammaticJump();
+            view.next();
+          }
         });
 
         // Click to dismiss context menu and highlight toolbar
@@ -1208,7 +1705,13 @@ export default function Reader() {
         // Load highlights for this section
         if (bookId) {
           invoke<Highlight[]>("list_highlights", { bookId }).then((hls) => {
+            if (!Array.isArray(hls)) return;
             for (const hl of hls) {
+              renderedAnnotationsRef.current.set(hl.id, {
+                cfi: hl.cfi_range,
+                color: hl.color,
+                text: hl.text_content ?? null,
+              });
               try {
                 view.addAnnotation({ value: hl.cfi_range, color: hl.color });
               } catch {
@@ -1246,21 +1749,26 @@ export default function Reader() {
                 offsetX = iframeRect.left;
                 offsetY = iframeRect.top;
               }
+              const toolbarSeq = ++highlightToolbarSeqRef.current;
               setHighlightToolbar({
                 x: rect.left + offsetX + rect.width / 2,
                 y: rect.top + offsetY,
                 highlightId: hl.id,
                 cfiRange: hl.cfi_range,
                 color: hl.color,
+                note: hl.note ?? null,
                 text: hl.text_content ?? null,
                 sectionIndex: typeof index === "number" ? index : undefined,
+                deleteStateToken: null,
+                deleteStateStatus: "loading",
               });
+              pinHighlightToolbarDeleteToken(hl.id, hl.color, hl.note ?? null, toolbarSeq);
             }
           }).catch(() => {});
         }
       }) as EventListener);
 
-      const startCfi = currentCfiRef.current || book.current_cfi;
+      const startCfi = currentCfiRef.current || initialStartCfiRef.current || book.current_cfi;
       const startLocation: string | undefined = startCfi || undefined;
       try {
         await view.init({ lastLocation: startLocation, showTextStart: !startLocation });
@@ -1290,8 +1798,10 @@ export default function Reader() {
       setResolveSavedItemPages(undefined);
       disposeEffectView();
     };
+    // Key strictly on identity & file readiness so sync metadata/cover updates
+    // NEVER tear down or jump an already-open EPUB reader.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [book]);
+  }, [book?.id, book?.format, book?.file_path, book?.available, isWaitingForBook]);
 
   // Apply reader settings reactively for foliate-js books
   useEffect(() => {
@@ -1351,14 +1861,22 @@ export default function Reader() {
         const activeHandle = pdfViewerRef.current;
         invoke<Highlight[]>("list_highlights", { bookId })
           .then((hls) => {
+            if (!Array.isArray(hls)) return;
             if (!activeHandle || viewerHandleRef.current !== activeHandle) return;
+            const nextMap = new Map<string, { cfi: string; color: string; text: string | null }>();
             for (const hl of hls) {
+              nextMap.set(hl.id, {
+                cfi: hl.cfi_range,
+                color: hl.color,
+                text: hl.text_content ?? null,
+              });
               void activeHandle.addAnnotation({
                 value: hl.cfi_range,
                 color: hl.color,
                 textContent: hl.text_content,
               });
             }
+            renderedAnnotationsRef.current = nextMap;
           })
           .catch(() => {});
       }
@@ -1384,16 +1902,41 @@ export default function Reader() {
       if (typeof payload.chapterIndex === "number") {
         setCurrentChapterIndex(payload.chapterIndex);
       }
-      if (bookId && payload.cfi) {
-        updateReadingProgress(
-          bookId,
-          pct,
-          payload.cfi,
-          Boolean(payload.isInitialLayout),
-        ).catch(() => {});
+      const isInitialLayout = Boolean(payload.isInitialLayout);
+      const jump = programmaticJumpRef.current;
+      const isProgrammaticEcho = jump.inFlight || jump.consumeTrailingRelocate;
+      if (jump.inFlight) {
+        jump.sawRelocateDuringJump = true;
+      } else if (jump.consumeTrailingRelocate) {
+        clearProgrammaticJump();
+      }
+
+      const sid = sessionIdRef.current;
+      if (bookId && payload.cfi && sid && !sessionClosedRef.current && !isProgrammaticEcho) {
+        void updateReadingProgress(bookId, pct, payload.cfi, isInitialLayout, sid)
+          .then(() => {
+            if (!isInitialLayout && readingPositionsRef.current?.hasConflict) {
+              const refreshSeq = ++bookRefreshSeqRef.current;
+              void getReadingPositions(bookId, sessionIdRef.current)
+                .then((next) => {
+                  if (
+                    refreshSeq !== bookRefreshSeqRef.current ||
+                    !isMountedRef.current ||
+                    activeBookIdRef.current !== bookId
+                  ) {
+                    return;
+                  }
+                  if (next && typeof next === "object" && "options" in next) {
+                    setReadingPositions(next);
+                  }
+                })
+                .catch(() => {});
+            }
+          })
+          .catch(() => {});
       }
     },
-    [bookId],
+    [bookId, clearProgrammaticJump],
   );
 
   const handlePdfSelectionContextMenu = useCallback(
@@ -1413,19 +1956,24 @@ export default function Reader() {
         .then((hls) => {
           const hl = hls.find((h) => h.cfi_range === payload.value);
           if (!hl) return;
+          const toolbarSeq = ++highlightToolbarSeqRef.current;
           setHighlightToolbar({
             x: payload.x,
             y: payload.y,
             highlightId: hl.id,
             cfiRange: hl.cfi_range,
             color: hl.color,
+            note: hl.note ?? null,
             text: hl.text_content ?? null,
             sectionIndex: payload.sectionIndex,
+            deleteStateToken: null,
+            deleteStateStatus: "loading",
           });
+          pinHighlightToolbarDeleteToken(hl.id, hl.color, hl.note ?? null, toolbarSeq);
         })
         .catch(() => {});
     },
-    [bookId],
+    [bookId, pinHighlightToolbarDeleteToken],
   );
 
   const handlePdfHistoryChange = useCallback(
@@ -1553,12 +2101,15 @@ export default function Reader() {
       if (!isMainWindow && book?.format && handleReaderZoomShortcut(e, book.format)) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.defaultPrevented || positionPickerOpenRef.current) return;
       const handle = viewerHandleRef.current;
       if (!handle) return;
       if (e.key === "ArrowLeft") {
+        clearProgrammaticJump();
         jumpNavTokenRef.current += 1;
         void handle.prev();
       } else if (e.key === "ArrowRight") {
+        clearProgrammaticJump();
         jumpNavTokenRef.current += 1;
         void handle.next();
       }
@@ -1567,7 +2118,7 @@ export default function Reader() {
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [book?.format, goBackInHistory, goForwardInHistory, handleReaderZoomShortcut]);
+  }, [book?.format, clearProgrammaticJump, goBackInHistory, goForwardInHistory, handleReaderZoomShortcut]);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     const selection = window.getSelection();
@@ -1704,22 +2255,31 @@ export default function Reader() {
     handle.addEventListener("lostpointercapture", handleLostPointerCapture);
   }, []);
 
-  const navigateToChapter = useCallback((href: string) => {
-    jumpNavTokenRef.current += 1;
-    pendingJumpFromPageRef.current = currentPageNumRef.current;
-    void viewerHandleRef.current?.goTo(href);
-  }, []);
+  const navigateToChapter = useCallback(
+    (href: string) => {
+      clearProgrammaticJump();
+      jumpNavTokenRef.current += 1;
+      pendingJumpFromPageRef.current = currentPageNumRef.current;
+      void viewerHandleRef.current?.goTo(href);
+    },
+    [clearProgrammaticJump],
+  );
 
-  const navigateToCfi = useCallback((cfi: string) => {
-    jumpNavTokenRef.current += 1;
-    pendingJumpFromPageRef.current = currentPageNumRef.current;
-    void viewerHandleRef.current?.goTo(cfi);
-  }, []);
+  const navigateToCfi = useCallback(
+    (cfi: string) => {
+      clearProgrammaticJump();
+      jumpNavTokenRef.current += 1;
+      pendingJumpFromPageRef.current = currentPageNumRef.current;
+      void viewerHandleRef.current?.goTo(cfi);
+    },
+    [clearProgrammaticJump],
+  );
 
   const navigateAndFlash = useCallback(
     (cfi: string) => {
       const handle = viewerHandleRef.current;
       if (!handle) return;
+      clearProgrammaticJump();
       pendingJumpFromPageRef.current = currentPageNumRef.current;
       const navToken = ++jumpNavTokenRef.current;
       void handle.goTo(cfi).then((committed) => {
@@ -1728,7 +2288,7 @@ export default function Reader() {
         flashJumpLocation(handle, cfi);
       });
     },
-    [flashJumpLocation],
+    [clearProgrammaticJump, flashJumpLocation],
   );
 
   const consumedNavStartupRef = useRef<string | null>(null);
@@ -1756,12 +2316,13 @@ export default function Reader() {
       }
 
       if (cfi) {
+        clearProgrammaticJump();
         jumpNavTokenRef.current += 1;
         pendingJumpFromPageRef.current = currentPageNumRef.current;
         void viewerHandleRef.current?.goTo(cfi);
       }
     },
-    [openSidePanel, navigateAndFlash],
+    [clearProgrammaticJump, openSidePanel, navigateAndFlash],
   );
 
   // Handle deep-link navigation on reader open (Chats, Words, Highlights, Home, Cmd+K)
@@ -1800,6 +2361,205 @@ export default function Reader() {
     };
   }, [bookReady, applyNavigationOptions]);
 
+  const handleRetryWaitingDownload = useCallback(async () => {
+    if (!bookId || retryingDownload) return;
+    const retryBookId = bookId;
+    const retrySeq = ++openAttemptSeqRef.current;
+    setRetryingDownload(true);
+    setWaitingState({ availability: "downloading", errorCode: null });
+    try {
+      await retryLibrarySyncBook(retryBookId);
+      if (
+        !isMountedRef.current ||
+        activeBookIdRef.current !== retryBookId ||
+        retrySeq !== openAttemptSeqRef.current
+      ) {
+        return;
+      }
+      await attemptOpenBookRef.current(retryBookId, { initialLoad: false });
+    } catch {
+      if (
+        isMountedRef.current &&
+        activeBookIdRef.current === retryBookId &&
+        retrySeq === openAttemptSeqRef.current
+      ) {
+        setWaitingState({ availability: "failed", errorCode: "retry_required" });
+      }
+    } finally {
+      if (isMountedRef.current && activeBookIdRef.current === retryBookId) {
+        setRetryingDownload(false);
+      }
+    }
+  }, [bookId, retryingDownload]);
+
+  const handleOpenLibrarySyncSettings = useCallback(() => {
+    if (isStandaloneWindow) {
+      void invoke("open_settings_on_main", { section: "librarySync" }).catch(() => {});
+    } else {
+      navigate("/");
+      window.setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent("open-settings", { detail: { section: "librarySync" } }),
+        );
+      }, 0);
+    }
+  }, [navigate]);
+
+  // Resolve EPUB TOC chapters only for the currently visible conflict picker
+  // options, replacing the map for just those options and doing zero work
+  // during ordinary non-conflict reading or while the picker is closed.
+  const visibleConflictLocatorsKey =
+    bookReady &&
+    book &&
+    book.format !== "pdf" &&
+    positionPickerOpen &&
+    readingPositions?.hasConflict &&
+    readingPositions.options.length > 0
+      ? readingPositions.options
+          .map((o) => o.locator ?? "")
+          .filter(Boolean)
+          .join("\u0000")
+      : "";
+
+  useEffect(() => {
+    if (!visibleConflictLocatorsKey) {
+      setEpubPositionChapters((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    const view = foliateViewRef.current;
+    if (!view) return;
+    const locators = visibleConflictLocatorsKey.split("\u0000");
+    let cancelled = false;
+    void resolveEpubPositionChapters(view, locators)
+      .then((resolved) => {
+        if (cancelled) return;
+        setEpubPositionChapters(resolved);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [book?.id, visibleConflictLocatorsKey]);
+
+  const currentChapter =
+    currentChapterIndex >= 0 && currentChapterIndex < chapters.length
+      ? chapters[currentChapterIndex]
+      : undefined;
+
+  const resolvePositionOptionLocation = useCallback(
+    (opt: ReadingPositionOptionView): string | null => {
+      if (!opt.locator) return null;
+      if (book?.format === "pdf") {
+        const pageNum = resolvePdfPageFromCfi(
+          opt.locator,
+          viewerHandleRef.current?.getPageCount() ?? book.pages ?? 0,
+        );
+        if (pageNum != null) {
+          return t("bookmarks.page", { page: pageNum });
+        }
+        return null;
+      }
+      const resolved = epubPositionChapters.get(opt.locator) ?? null;
+      if (resolved) return resolved;
+      if (opt.locator === currentCfi && currentChapter?.title) {
+        return currentChapter.title;
+      }
+      return null;
+    },
+    [book?.format, book?.pages, currentChapter?.title, currentCfi, epubPositionChapters, t],
+  );
+
+  const handleClosePositionPicker = useCallback(() => {
+    setPositionPickerOpen(false);
+    setPositionStaleNotice(false);
+  }, []);
+
+  const handleConfirmReadingPosition = useCallback(
+    async (option: ReadingPositionOptionView) => {
+      if (!bookId || !readingPositions || resolvingPosition) return;
+      setResolvingPosition(true);
+      setPositionStaleNotice(false);
+      try {
+        const res = await resolveReadingPosition({
+          bookId,
+          sessionId: sessionIdRef.current,
+          status: option.status,
+          progress: option.progress,
+          locator: option.locator,
+          shownVersionTokens: readingPositions.allVersionTokens,
+          expectedStateToken: readingPositions.stateToken,
+        });
+        if (res.status === "stale") {
+          bookRefreshSeqRef.current += 1;
+          if (res.positions) setReadingPositions(res.positions);
+          setPositionStaleNotice(true);
+          return;
+        }
+        if (res.status === "resolved") {
+          bookRefreshSeqRef.current += 1;
+          setReadingPositions(res.positions ?? null);
+          setPositionPickerOpen(false);
+          setPositionStaleNotice(false);
+          const chosen = res.position;
+          if (chosen) {
+            setProgress(chosen.progress);
+            setBook((prev) =>
+              prev && prev.id === bookId
+                ? {
+                    ...prev,
+                    status: chosen.status,
+                    progress: chosen.progress,
+                    current_cfi: chosen.locator,
+                  }
+                : prev,
+            );
+            const navTarget: string | number | null =
+              chosen.locator && chosen.locator !== currentCfiRef.current
+                ? chosen.locator
+                : !chosen.locator && chosen.status === "unread"
+                  ? book?.format === "pdf"
+                    ? "pdf:v1:p1"
+                    : 0
+                  : null;
+            if (navTarget !== null && viewerHandleRef.current) {
+              // Guard the programmatic navigation itself (covering reflowed/different CFIs
+              // and delayed goTo settles) so resolving a choice never authors a phantom turn.
+              // If the viewer already emitted its synchronous relocate during goTo (e.g. PDF),
+              // clear the trailing guard immediately on settle so the very next real scroll or
+              // TOC jump is never swallowed!
+              clearProgrammaticJump();
+              programmaticJumpRef.current.inFlight = true;
+              programmaticJumpRef.current.sawRelocateDuringJump = false;
+              programmaticJumpRef.current.consumeTrailingRelocate = true;
+              currentCfiRef.current = chosen.locator ?? null;
+              setCurrentCfi(chosen.locator ?? null);
+              let committed: boolean | void = undefined;
+              try {
+                committed = await viewerHandleRef.current.goTo(navTarget);
+              } finally {
+                const jump = programmaticJumpRef.current;
+                jump.inFlight = false;
+                if (jump.sawRelocateDuringJump || committed === false) {
+                  clearProgrammaticJump();
+                } else if (jump.consumeTrailingRelocate) {
+                  jump.timer = window.setTimeout(() => {
+                    clearProgrammaticJump();
+                  }, 600);
+                }
+              }
+            }
+          }
+          if (isStandaloneWindow) {
+            void emitTo("main", "book-status-changed", bookId).catch(() => {});
+          }
+        }
+      } finally {
+        setResolvingPosition(false);
+      }
+    },
+    [book?.format, bookId, clearProgrammaticJump, readingPositions, resolvingPosition],
+  );
+
   const toggleTocPanel = () => {
     setTocOpen((open) => {
       const next = !open;
@@ -1816,10 +2576,6 @@ export default function Reader() {
 
   const paperStyles = getThemeStyles(readerSettings.theme);
   const isDarkPaper = readerSettings.theme === "dark";
-  const currentChapter =
-    currentChapterIndex >= 0 && currentChapterIndex < chapters.length
-      ? chapters[currentChapterIndex]
-      : undefined;
 
   const pdfPageRangeLabel = useMemo(() => {
     if (!pageInfo) return null;
@@ -1989,6 +2745,17 @@ export default function Reader() {
               : "flex items-center gap-2 shrink-0"
           }
         >
+          {bookSurvival && (
+            <button
+              type="button"
+              data-testid="reader-book-survival-pill"
+              onClick={() => setSurvivalModalOpen(true)}
+              className="h-7 px-2.5 rounded-full bg-accent-tint border border-accent/30 text-accent-on-tint text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:bg-accent-tint-hover transition-colors shrink-0"
+            >
+              <ShieldAlert size={12} className="shrink-0" />
+              <span>{t("syncConflict.survival.pill")}</span>
+            </button>
+          )}
           <IconButton
             ref={settingsAnchorRef}
             active={settingsOpen}
@@ -2091,12 +2858,12 @@ export default function Reader() {
                   backgroundColor: pdfAppearance.gutterBg,
                 }}
               >
-                {book.available !== false && !initError && (
+                {book.available !== false && !initError && !waitingState && (
                   <PdfViewer
                     key={book.id}
                     ref={pdfViewerRef}
                     fileUrl={convertFileSrc(book.file_path)}
-                    initialCfi={book.current_cfi}
+                    initialCfi={initialStartCfiRef.current ?? book.current_cfi}
                     initialProgress={book.progress}
                     readingMode={readerSettings.readingMode}
                     pageColumns={readerSettings.pageColumns}
@@ -2123,7 +2890,22 @@ export default function Reader() {
             )}
           </div>
 
-          {initError && (
+          {waitingState && (
+            <BookWaitingView
+              book={book}
+              availability={waitingState.availability}
+              errorCode={waitingState.errorCode}
+              coverVersion={coverVersion}
+              retrying={retryingDownload}
+              syncControlsEnabled={syncControlsEnabled}
+              isDarkPaper={isDarkPaper}
+              onBackToLibrary={handleBackToLibrary}
+              onRetryDownload={() => void handleRetryWaitingDownload()}
+              onOpenLibrarySync={handleOpenLibrarySyncSettings}
+            />
+          )}
+
+          {initError && !waitingState && (
             <div className="absolute inset-0 z-20 flex items-center justify-center bg-paper/95">
               <div className="flex flex-col items-center gap-3 max-w-[420px] px-8 text-center">
                 <AlertCircle size={24} className="text-danger" />
@@ -2138,7 +2920,7 @@ export default function Reader() {
             </div>
           )}
 
-              {!bookReady && !initError && (
+              {!bookReady && !initError && !waitingState && (
                 <div
                   className="absolute inset-0 z-20 flex items-center justify-center"
                   style={{ backgroundColor: paperSurfaceStyle.backgroundColor }}
@@ -2153,7 +2935,7 @@ export default function Reader() {
               )}
 
               {/* Bottom floating pills */}
-              {bookReady && !initError && (
+              {bookReady && !initError && !waitingState && (
                 <ReaderBottomPills
                   bookFormat={book.format}
                   isDarkPaper={isDarkPaper}
@@ -2168,13 +2950,52 @@ export default function Reader() {
                   onZoom={handleZoom}
                   onResetPdfZoom={resetPdfZoom}
                   onPrev={() => {
+                    clearProgrammaticJump();
                     jumpNavTokenRef.current += 1;
                     void viewerHandleRef.current?.prev();
                   }}
                   onNext={() => {
+                    clearProgrammaticJump();
                     jumpNavTokenRef.current += 1;
                     void viewerHandleRef.current?.next();
                   }}
+                  readingPositions={readingPositions}
+                  positionPickerOpen={positionPickerOpen}
+                  onTogglePositionPicker={() => {
+                    setPositionPickerOpen((prev) => {
+                      const next = !prev;
+                      if (next && bookId) {
+                        setPositionStaleNotice(false);
+                        const refreshSeq = ++bookRefreshSeqRef.current;
+                        void getReadingPositions(bookId, sessionIdRef.current)
+                          .then((fresh) => {
+                            if (refreshSeq !== bookRefreshSeqRef.current) return;
+                            if (fresh && typeof fresh === "object" && "options" in fresh) {
+                              setReadingPositions(fresh);
+                            }
+                          })
+                          .catch(() => {});
+                      }
+                      return next;
+                    });
+                  }}
+                  positionTriggerRef={positionTriggerRef}
+                  positionPickerElement={
+                    readingPositions?.hasConflict ? (
+                      <ReadingPositionPicker
+                        open={positionPickerOpen}
+                        positions={readingPositions}
+                        bookFormat={book.format}
+                        isDarkPaper={isDarkPaper}
+                        staleNotice={positionStaleNotice}
+                        saving={resolvingPosition}
+                        triggerRef={positionTriggerRef}
+                        resolveOptionLocation={resolvePositionOptionLocation}
+                        onClose={handleClosePositionPicker}
+                        onConfirm={handleConfirmReadingPosition}
+                      />
+                    ) : null
+                  }
                 />
               )}
             </main>
@@ -2257,6 +3078,34 @@ export default function Reader() {
             </div>
       </div>
 
+      <BookSurvivalReviewModal
+        open={survivalModalOpen}
+        book={book}
+        survival={bookSurvival}
+        onClose={() => setSurvivalModalOpen(false)}
+        onResolved={() => {
+          setSurvivalModalOpen(false);
+          if (!bookId) return;
+          void getBook(bookId)
+            .then((fresh) => {
+              if (!fresh) {
+                handleBackToLibrary();
+                return;
+              }
+              void getBookSyncStates([bookId])
+                .then((states) => {
+                  const st = states.find((s) => s.bookId === bookId);
+                  setBookSurvival(st?.survival ?? null);
+                })
+                .catch(() => {});
+            })
+            .catch(() => {
+              // Book was explicitly deleted
+              handleBackToLibrary();
+            });
+        }}
+      />
+
       {/* Context Menu */}
       {contextMenu && (
         <ReaderContextMenu
@@ -2320,6 +3169,11 @@ export default function Reader() {
                 color,
                 textContent: contextMenu.text,
               }).then((hl) => {
+                renderedAnnotationsRef.current.set(hl.id, {
+                  cfi: hl.cfi_range,
+                  color: hl.color,
+                  text: hl.text_content ?? null,
+                });
                 void viewerHandleRef.current?.addAnnotation({
                   value: hl.cfi_range,
                   color: hl.color,
@@ -2384,20 +3238,43 @@ export default function Reader() {
           x={highlightToolbar.x}
           y={highlightToolbar.y}
           currentColor={highlightToolbar.color}
+          deleteDisabled={highlightToolbar.deleteStateStatus === "loading"}
           onChangeColor={(color) => {
-            invoke("update_highlight_color", { id: highlightToolbar.highlightId, color })
+            const hlId = highlightToolbar.highlightId;
+            const cfi = highlightToolbar.cfiRange;
+            const note = highlightToolbar.note;
+            const text = highlightToolbar.text;
+            const recolorSeq = ++highlightToolbarSeqRef.current;
+            setHighlightToolbar((prev) =>
+              prev && prev.highlightId === hlId
+                ? { ...prev, color, deleteStateToken: null, deleteStateStatus: "loading" }
+                : prev,
+            );
+            invoke("update_highlight_color", { id: hlId, color })
               .then(() => {
-                // Remove old annotation and add with new color
-                void viewerHandleRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
-                void viewerHandleRef.current?.addAnnotation({
-                  value: highlightToolbar.cfiRange,
+                renderedAnnotationsRef.current.set(hlId, {
+                  cfi,
                   color,
-                  textContent: highlightToolbar.text,
+                  text,
                 });
-                setHighlightToolbar((prev) => prev ? { ...prev, color } : null);
+                // Remove old annotation and add with new color
+                void viewerHandleRef.current?.deleteAnnotation({ value: cfi });
+                void viewerHandleRef.current?.addAnnotation({
+                  value: cfi,
+                  color,
+                  textContent: text,
+                });
                 setHighlightVersion((v) => v + 1);
+                pinHighlightToolbarDeleteToken(hlId, color, note, recolorSeq);
               })
-              .catch((err) => console.error("Failed to update highlight color:", err));
+              .catch((err) => {
+                console.error("Failed to update highlight color:", err);
+                setHighlightToolbar((prev) =>
+                  prev && prev.highlightId === hlId
+                    ? { ...prev, deleteStateToken: null, deleteStateStatus: "route_panel" }
+                    : prev,
+                );
+              });
           }}
           onAsk={
             highlightToolbar.text
@@ -2419,15 +3296,42 @@ export default function Reader() {
               : undefined
           }
           onDelete={() => {
-            invoke("remove_highlight", { id: highlightToolbar.highlightId })
+            if (highlightToolbar.deleteStateStatus === "loading") return;
+            const hlId = highlightToolbar.highlightId;
+            const cfi = highlightToolbar.cfiRange;
+            const pinnedToken = highlightToolbar.deleteStateToken;
+            // Never fetch a fresh unseen token on click or submit without a verified
+            // display-time token; route unverified/conflicted/surviving items to the panel.
+            if (highlightToolbar.deleteStateStatus !== "ready" || !pinnedToken) {
+              setHighlightToolbar(null);
+              openSidePanel("bookmarks");
+              return;
+            }
+            void invoke("remove_highlight", { id: hlId, expectedDeleteToken: pinnedToken })
               .then(() => {
-                void viewerHandleRef.current?.deleteAnnotation({ value: highlightToolbar.cfiRange });
+                renderedAnnotationsRef.current.delete(hlId);
+                void viewerHandleRef.current?.deleteAnnotation({ value: cfi });
                 setHighlightToolbar(null);
                 setHighlightVersion((v) => v + 1);
               })
-              .catch((err) => console.error("Failed to remove highlight:", err));
+              .catch((err) => {
+                const code = extractSyncErrorCode(err);
+                if (code === "survival_review_required" || code === "delete_stale") {
+                  setHighlightToolbar(null);
+                  setHighlightVersion((v) => v + 1);
+                  if (bookId) void reconcileOpenViewerAnnotations(bookId);
+                  openSidePanel("bookmarks");
+                  return;
+                }
+                console.error("Failed to remove highlight:", err);
+                setHighlightToolbar(null);
+                openSidePanel("bookmarks");
+              });
           }}
-          onClose={() => setHighlightToolbar(null)}
+          onClose={() => {
+            highlightToolbarSeqRef.current += 1;
+            setHighlightToolbar(null);
+          }}
         />
       )}
     </div>

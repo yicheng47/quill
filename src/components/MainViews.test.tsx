@@ -472,6 +472,33 @@ describe("Main Views (Home, Highlights, Words, Chats)", () => {
             !q || (h.text_content ?? "").toLowerCase().includes(q),
           );
         }
+        if (cmd === "sync_get_highlight_states") {
+          const ids = (args?.highlightIds as string[]) ?? [];
+          return list
+            .filter((h) => ids.includes(h.id))
+            .map((h) => ({
+              highlightId: h.id,
+              bookId: h.book_id,
+              noteStateToken: `st1.${h.id}.${h.note ?? "empty"}`,
+              deleteStateToken: `dt1.${h.id}`,
+              hasNoteConflict: false,
+              noteVariants: [
+                {
+                  value: h.note && h.note.trim().length > 0 ? h.note : null,
+                  versionTokens: [],
+                  origin: "this_device",
+                },
+              ],
+              allNoteVersionTokens: [],
+              color: h.color,
+              survival: null,
+            }));
+        }
+        if (cmd === "sync_resolve_highlight_note") {
+          const nextNote = (args?.note as string | null) ?? null;
+          list = list.map((h) => (h.id === args?.highlightId ? { ...h, note: nextNote } : h));
+          return { status: "resolved", note: nextNote, highlightState: null };
+        }
         if (cmd === "update_highlight_note") {
           list = list.map((h) => (h.id === args?.id ? { ...h, note: String(args?.note) } : h));
           return null;
@@ -561,9 +588,11 @@ describe("Main Views (Home, Highlights, Words, Chats)", () => {
         saveBtn?.click();
       });
       await flushMicrotasks();
-      expect(mocks.invoke).toHaveBeenCalledWith("update_highlight_note", {
-        id: "h-earlier-ch",
+      expect(mocks.invoke).toHaveBeenCalledWith("sync_resolve_highlight_note", {
+        highlightId: "h-earlier-ch",
         note: "Updated margin note",
+        shownVersionTokens: [],
+        expectedStateToken: "st1.h-earlier-ch.empty",
       });
       expect(firstCard.textContent).toContain("Updated margin note");
 
@@ -602,6 +631,7 @@ describe("Main Views (Home, Highlights, Words, Chats)", () => {
       await act(async () => {
         delBtn?.click();
       });
+      await flushMicrotasks();
       expect(firstCard.textContent).toContain("Remove this highlight & note?");
       const removeBtn = Array.from(firstCard.querySelectorAll("button")).find(
         (b) => b.textContent === "Remove",
@@ -610,7 +640,10 @@ describe("Main Views (Home, Highlights, Words, Chats)", () => {
         removeBtn?.click();
       });
       await flushMicrotasks();
-      expect(mocks.invoke).toHaveBeenCalledWith("remove_highlight", { id: "h-earlier-ch" });
+      expect(mocks.invoke).toHaveBeenCalledWith("remove_highlight", {
+        id: "h-earlier-ch",
+        expectedDeleteToken: "dt1.h-earlier-ch",
+      });
       expect(container.querySelectorAll("article[data-highlight-id]")).toHaveLength(2);
     });
   });

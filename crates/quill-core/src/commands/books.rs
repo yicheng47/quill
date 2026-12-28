@@ -195,10 +195,11 @@ fn default_true() -> bool {
 }
 
 /// Resolve relative paths in a Book to absolute using data_dir,
-/// and check whether the book file exists locally on disk.
+/// and check real local availability (including synced length and download queue).
 fn resolve_book_paths(book: &mut Book, db: &Db) {
     resolve_paths(book, db);
-    book.available = Path::new(&book.file_path).exists();
+    book.available =
+        crate::sync::reader_state::is_book_file_fast_available(db, &book.id, Path::new(&book.file_path));
 }
 
 fn resolve_paths(book: &mut Book, db: &Db) {
@@ -773,13 +774,54 @@ pub fn get_book(core: &Core, id: String) -> AppResult<Book> {
     Ok(book)
 }
 
-pub(crate) fn do_delete_book(id: &str, db: &Db) -> AppResult<()> {
-    let file_path: String = with_synced_tx(db, |tx, ctx| {
+pub(crate) fn do_delete_book_checked_with_prune(
+    id: &str,
+    expected_delete_token: Option<&str>,
+    db: &Db,
+) -> AppResult<(String, Vec<String>, crate::sync::reader_state::PrunedAncestors)> {
+    with_synced_tx(db, |tx, ctx| {
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "book", id)?;
+        if let Some(expected_token) = expected_delete_token {
+            let current_token =
+                crate::sync::reader_state::compute_book_delete_token_on(tx, id)?;
+            if current_token != expected_token {
+                return Err(AppError::Other("sync_error:delete_stale".to_string()));
+            }
+        }
         let file_path: String = tx.query_row(
             "SELECT file_path FROM books WHERE id = ?1",
             params![id],
             |row| row.get(0),
         )?;
+        let mut collection_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT collection_id FROM collection_books WHERE book_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_collection_memberships')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT collection_id FROM sync_collection_memberships WHERE book_id = ?1",
+            )?;
+            let sync_cols = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for col_id in sync_cols {
+                if !collection_ids.contains(&col_id) {
+                    collection_ids.push(col_id);
+                }
+            }
+        }
         ctx.record_book_deleted(tx, id)?;
         tx.execute(
             "DELETE FROM chat_messages WHERE chat_id IN (SELECT id FROM chats WHERE book_id = ?1)",
@@ -792,19 +834,64 @@ pub(crate) fn do_delete_book(id: &str, db: &Db) -> AppResult<()> {
         tx.execute("DELETE FROM vocab_words WHERE book_id = ?1", params![id])?;
         tx.execute("DELETE FROM book_settings WHERE book_id = ?1", params![id])?;
         tx.execute("DELETE FROM books WHERE id = ?1", params![id])?;
-        Ok(file_path)
-    })?;
 
-    let abs_file = db.resolve_path(&file_path);
-    let _ = fs::remove_file(&abs_file);
-    let cover_file = db.resolve_path(&format!("covers/{id}.img"));
-    let _ = fs::remove_file(&cover_file);
+        let mut pruned = crate::sync::reader_state::PrunedAncestors::default();
+        for col_id in &collection_ids {
+            let step = crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                None,
+                Some(col_id),
+                None,
+            )?;
+            pruned.affected.merge_from(&step.affected);
+            pruned.deleted_book_files.extend(step.deleted_book_files);
+        }
+        Ok((file_path, collection_ids, pruned))
+    })
+}
 
+pub(crate) fn do_delete_book_checked(
+    id: &str,
+    expected_delete_token: Option<&str>,
+    db: &Db,
+) -> AppResult<()> {
+    let (file_path, _collection_ids, pruned) =
+        do_delete_book_checked_with_prune(id, expected_delete_token, db)?;
+    let mut files = vec![(id.to_string(), file_path)];
+    files.extend(pruned.deleted_book_files);
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &files);
     Ok(())
 }
 
+pub(crate) fn do_delete_book(id: &str, db: &Db) -> AppResult<()> {
+    do_delete_book_checked(id, None, db)
+}
+
+pub fn delete_book_checked(
+    core: &Core,
+    id: String,
+    expected_delete_token: Option<String>,
+) -> AppResult<()> {
+    let (file_path, collection_ids, pruned) =
+        do_delete_book_checked_with_prune(&id, expected_delete_token.as_deref(), &core.db)?;
+    crate::sync::reader_state::remove_open_sessions_for_book(core, &id);
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(
+        &core.db,
+        &[(id.clone(), file_path)],
+    );
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.book_ids.insert(id);
+    affected.collection_ids.extend(collection_ids);
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn delete_book(core: &Core, id: String) -> AppResult<()> {
-    do_delete_book(&id, &core.db)
+    delete_book_checked(core, id, None)
 }
 
 pub(crate) fn do_update_reading_progress_with_options(
@@ -871,7 +958,30 @@ pub fn update_reading_progress(
     cfi: Option<String>,
     initial_layout: bool,
 ) -> AppResult<()> {
-    do_update_reading_progress_with_options(&id, progress, cfi.as_deref(), initial_layout, &core.db)
+    update_reading_progress_with_session(core, id, progress, cfi, initial_layout, None)
+}
+
+pub fn update_reading_progress_with_session(
+    core: &Core,
+    id: String,
+    progress: i32,
+    cfi: Option<String>,
+    initial_layout: bool,
+    session_id: Option<String>,
+) -> AppResult<()> {
+    if let Some(sid) = session_id {
+        return crate::sync::reader_state::update_reading_progress_in_session(
+            core,
+            &id,
+            &sid,
+            progress,
+            cfi.as_deref(),
+            initial_layout,
+        );
+    }
+    do_update_reading_progress_with_options(&id, progress, cfi.as_deref(), initial_layout, &core.db)?;
+    crate::sync::reader_state::emit_single_book_affected(core, &id);
+    Ok(())
 }
 
 pub fn update_book_pages(core: &Core, id: String, pages: i32) -> AppResult<()> {
@@ -883,7 +993,17 @@ pub fn update_book_pages(core: &Core, id: String, pages: i32) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn do_mark_finished(id: &str, db: &Db) -> AppResult<()> {
+    let _ = do_mark_finished_with_candidate(id, db)?;
+    Ok(())
+}
+
+fn do_mark_finished_with_candidate(
+    id: &str,
+    db: &Db,
+) -> AppResult<Option<(ReadingPosition, Option<crate::sync::merge::FieldCandidate<ReadingPosition>>)>>
+{
     let now = chrono::Utc::now().timestamp_millis();
     with_synced_tx(db, |tx, ctx| {
         let current_row: Option<(String, i32, Option<String>)> = tx
@@ -894,10 +1014,10 @@ pub(crate) fn do_mark_finished(id: &str, db: &Db) -> AppResult<()> {
             )
             .optional()?;
         let Some((status_raw, cur_progress, cur_cfi)) = current_row else {
-            return Ok(());
+            return Ok(None);
         };
         if status_raw == "finished" && cur_progress == 100 {
-            return Ok(());
+            return Ok(None);
         }
         let next = ReadingPosition::new(ReadingStatus::Finished, 100, cur_cfi)
             .map_err(|e| AppError::Other(e.to_string()))?;
@@ -905,13 +1025,22 @@ pub(crate) fn do_mark_finished(id: &str, db: &Db) -> AppResult<()> {
             "UPDATE books SET status = 'finished', progress = 100, updated_at = ?1 WHERE id = ?2",
             params![now, id],
         )?;
-        ctx.record_reading_position(tx, id, next)?;
-        Ok(())
+        let cand = ctx.record_reading_position_returning_candidate(tx, id, next.clone())?;
+        Ok(Some((next, cand)))
     })
 }
 
 pub fn mark_finished(core: &Core, id: String) -> AppResult<()> {
-    do_mark_finished(&id, &core.db)
+    if let Some((next, cand)) = do_mark_finished_with_candidate(&id, &core.db)? {
+        crate::sync::reader_state::update_open_sessions_for_book(
+            core,
+            &id,
+            &next,
+            cand.as_ref(),
+        );
+        crate::sync::reader_state::emit_single_book_affected(core, &id);
+    }
+    Ok(())
 }
 
 pub(crate) fn do_update_book(
@@ -922,12 +1051,31 @@ pub(crate) fn do_update_book(
     status: Option<&str>,
     db: &Db,
 ) -> AppResult<Book> {
+    let (book, _) = do_update_book_with_pos(id, title, author, genre, status, db)?;
+    Ok(book)
+}
+
+#[allow(clippy::type_complexity)]
+fn do_update_book_with_pos(
+    id: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    genre: Option<&str>,
+    status: Option<&str>,
+    db: &Db,
+) -> AppResult<(
+    Book,
+    Option<(
+        ReadingPosition,
+        Option<crate::sync::merge::FieldCandidate<ReadingPosition>>,
+    )>,
+)> {
     let parsed_status = match status {
         Some(s) => Some(parse_reading_status(s)?),
         None => None,
     };
     let now = chrono::Utc::now().timestamp_millis();
-    with_synced_tx(db, |tx, ctx| {
+    let updated_pos = with_synced_tx(db, |tx, ctx| {
         let (cur_title, cur_author, cur_genre, cur_status, cur_progress, cur_cfi): (
             String,
             String,
@@ -977,6 +1125,7 @@ pub(crate) fn do_update_book(
                 ctx.record_book_genre(tx, id, Some(g.to_string()))?;
             }
         }
+        let mut pos_update = None;
         if let Some(target_status) = parsed_status {
             let current_pos = normalize_reading_position(&cur_status, cur_progress, cur_cfi)?;
             let next_pos = match target_status {
@@ -989,22 +1138,34 @@ pub(crate) fn do_update_book(
                     "UPDATE books SET status = ?1, progress = ?2, updated_at = ?3 WHERE id = ?4",
                     params![next.status.as_str(), i32::from(next.progress), now, id],
                 )?;
-                ctx.record_reading_position(tx, id, next)?;
+                let cand = ctx.record_reading_position_returning_candidate(tx, id, next.clone())?;
+                pos_update = Some((next, cand));
             } else if target_status == ReadingStatus::Finished && cur_progress != 100 {
                 tx.execute(
                     "UPDATE books SET status = 'finished', progress = 100, updated_at = ?1 WHERE id = ?2",
                     params![now, id],
                 )?;
-                ctx.record_reading_position(tx, id, current_pos)?;
+                let cand =
+                    ctx.record_reading_position_returning_candidate(tx, id, current_pos.clone())?;
+                pos_update = Some((current_pos, cand));
             }
         }
-        Ok(())
+        Ok(pos_update)
     })?;
-    query_book(db, id)
+    Ok((query_book(db, id)?, updated_pos))
 }
 
 pub fn update_book_status(core: &Core, id: String, status: String) -> AppResult<()> {
-    do_update_book(&id, None, None, None, Some(&status), &core.db)?;
+    let (_, pos_update) = do_update_book_with_pos(&id, None, None, None, Some(&status), &core.db)?;
+    if let Some((next, cand)) = pos_update {
+        crate::sync::reader_state::update_open_sessions_for_book(
+            core,
+            &id,
+            &next,
+            cand.as_ref(),
+        );
+    }
+    crate::sync::reader_state::emit_single_book_affected(core, &id);
     Ok(())
 }
 
@@ -1015,6 +1176,7 @@ pub fn update_book_metadata(
     author: String,
 ) -> AppResult<()> {
     do_update_book(&id, Some(&title), Some(&author), None, None, &core.db)?;
+    crate::sync::reader_state::emit_single_book_affected(core, &id);
     Ok(())
 }
 

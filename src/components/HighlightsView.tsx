@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  AlertCircle,
   ArrowUpDown,
   BookOpen,
   Check,
@@ -15,6 +16,12 @@ import {
 } from "lucide-react";
 import type { Book } from "../hooks/useBooks";
 import { useAllHighlights, type Highlight } from "../hooks/useBookmarks";
+import {
+  extractSyncErrorCode,
+  getHighlightSyncStates,
+  resolveHighlightNote,
+  type HighlightSyncStateView,
+} from "../platform/sync";
 import { shortcutModSymbol } from "../lib/platformEnv";
 import {
   getHighlightColorMeta,
@@ -26,6 +33,8 @@ import { openReaderWindow } from "../utils/openReaderWindow";
 import { shouldSuppressSelectionClick } from "../utils/selection";
 import { formatShortDate } from "../utils/vocabParse";
 import BookCover from "./ui/BookCover";
+import HighlightNoteConflictEditor from "./HighlightNoteConflictEditor";
+import { EntitySurvivalBanner } from "./SurvivalReview";
 import { Menu, MenuItem } from "./ui/Menu";
 import SearchField from "./ui/SearchField";
 
@@ -34,8 +43,29 @@ interface HighlightsViewProps {
   initialBookId?: string | null;
   initialHighlightId?: string | null;
   navigationSeq?: number;
+  syncRefreshVersion?: number;
   searchInputRef?: RefObject<HTMLInputElement | null>;
   onNavigateToLibrary: () => void;
+}
+
+function normalizeNoteValue(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function matchesDisplayedSingleNote(
+  state: HighlightSyncStateView,
+  displayedNote: string | null,
+): boolean {
+  if (
+    state.hasNoteConflict ||
+    state.noteVariants.length > 1 ||
+    typeof state.noteStateToken !== "string" ||
+    state.noteStateToken.length === 0
+  ) {
+    return false;
+  }
+  return normalizeNoteValue(state.noteVariants[0]?.value) === displayedNote;
 }
 
 export default function HighlightsView({
@@ -43,6 +73,7 @@ export default function HighlightsView({
   initialBookId,
   initialHighlightId,
   navigationSeq,
+  syncRefreshVersion = 0,
   searchInputRef,
   onNavigateToLibrary,
 }: HighlightsViewProps) {
@@ -57,9 +88,30 @@ export default function HighlightsView({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editNoteValue, setEditNoteValue] = useState("");
+  const [editPinnedSyncState, setEditPinnedSyncState] = useState<HighlightSyncStateView | null>(
+    null,
+  );
+  const [editStaleLatest, setEditStaleLatest] = useState<HighlightSyncStateView | null>(null);
+  const [editLoadingState, setEditLoadingState] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const [savingNote, setSavingNote] = useState(false);
+  const [syncStates, setSyncStates] = useState<Map<string, HighlightSyncStateView>>(
+    () => new Map(),
+  );
+  const [expandedConflictId, setExpandedConflictId] = useState<string | null>(null);
+  const [pinnedConflictSyncState, setPinnedConflictSyncState] =
+    useState<HighlightSyncStateView | null>(null);
+  const syncStatesRequestIdRef = useRef(0);
+  const editRequestSeqRef = useRef(0);
+  const editDisplayedNoteRef = useRef<string | null>(null);
+  const lastEditPropTokenRef = useRef<string | null>(null);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletePinnedToken, setDeletePinnedToken] = useState<string | null>(null);
+  const [deleteLoadingState, setDeleteLoadingState] = useState(false);
+  const [deleteLoadError, setDeleteLoadError] = useState(false);
+  const [deleteStaleNotice, setDeleteStaleNotice] = useState(false);
+  const deleteRequestSeqRef = useRef(0);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeHighlightId, setActiveHighlightId] = useState<string | null>(
@@ -115,15 +167,24 @@ export default function HighlightsView({
     };
   }, [sortMenuOpen]);
 
+  const closeDeletePopover = useCallback(() => {
+    deleteRequestSeqRef.current += 1;
+    setConfirmDeleteId(null);
+    setDeletePinnedToken(null);
+    setDeleteLoadingState(false);
+    setDeleteLoadError(false);
+    setDeleteStaleNotice(false);
+  }, []);
+
   useEffect(() => {
     if (!confirmDeleteId) return;
     const onPointerDown = (e: MouseEvent) => {
       if (deletePopoverRef.current && !deletePopoverRef.current.contains(e.target as Node)) {
-        setConfirmDeleteId(null);
+        closeDeletePopover();
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmDeleteId(null);
+      if (e.key === "Escape") closeDeletePopover();
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -131,12 +192,80 @@ export default function HighlightsView({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [confirmDeleteId]);
+  }, [confirmDeleteId, closeDeletePopover]);
 
-  const { highlights, counts, loading, remove, updateNote, updateColor } = useAllHighlights(
-    selectedBookId,
-    searchQuery.trim() || undefined,
+  const { highlights, counts, loading, refresh, remove, updateColor } =
+    useAllHighlights(selectedBookId, searchQuery.trim() || undefined);
+
+  const highlightIdsKey = useMemo(
+    () => highlights.map((h) => h.id).join(","),
+    [highlights],
   );
+
+  const refreshHighlightSyncStates = useCallback(async () => {
+    const ids = highlights.map((h) => h.id);
+    if (ids.length === 0) {
+      setSyncStates(new Map());
+      return;
+    }
+    const reqId = ++syncStatesRequestIdRef.current;
+    try {
+      const rows = await getHighlightSyncStates(ids);
+      if (reqId !== syncStatesRequestIdRef.current || !Array.isArray(rows)) return;
+      const map = new Map<string, HighlightSyncStateView>();
+      for (const row of rows) {
+        if (row && typeof row.highlightId === "string") {
+          map.set(row.highlightId, row);
+        }
+      }
+      setSyncStates(map);
+    } catch {
+      // Keep previous state on transient errors or unstubbed test mocks
+    }
+  }, [highlights]);
+
+  useEffect(() => {
+    void refreshHighlightSyncStates();
+  }, [highlightIdsKey, syncRefreshVersion, refreshHighlightSyncStates]);
+
+  // Keep open inline note draft protected if a remote note edit or 1->2 conflict arrives mid-edit.
+  useEffect(() => {
+    if (!editingId) return;
+    const latest = syncStates.get(editingId);
+    if (!latest) return;
+    const propChanged = latest.noteStateToken !== lastEditPropTokenRef.current;
+    if (!propChanged) return;
+    lastEditPropTokenRef.current = latest.noteStateToken;
+    if (editPinnedSyncState) {
+      if (latest.noteStateToken !== editPinnedSyncState.noteStateToken) {
+        setEditStaleLatest(latest);
+      }
+    } else if (!editLoadingState) {
+      if (matchesDisplayedSingleNote(latest, editDisplayedNoteRef.current)) {
+        setEditPinnedSyncState(latest);
+        setEditStaleLatest(null);
+      } else {
+        setEditStaleLatest(latest);
+      }
+    }
+  }, [editingId, editPinnedSyncState, editLoadingState, syncStates]);
+
+  // Keep pinnedConflictSyncState aligned with latest sync state while expanded
+  // (never unmounting the conflict editor on a 2-to-1 refresh!).
+  useEffect(() => {
+    if (!expandedConflictId) return;
+    const latest = syncStates.get(expandedConflictId);
+    if (latest) {
+      setPinnedConflictSyncState(latest);
+    }
+  }, [expandedConflictId, syncStates]);
+
+  const prevSyncRefreshRef = useRef(syncRefreshVersion);
+  useEffect(() => {
+    if (syncRefreshVersion === prevSyncRefreshRef.current) return;
+    prevSyncRefreshRef.current = syncRefreshVersion;
+    void refresh();
+  }, [syncRefreshVersion, refresh]);
 
   const countBookMap = useMemo(() => {
     const map = new Map<string, NonNullable<typeof counts>["books"][number]>();
@@ -185,31 +314,227 @@ export default function HighlightsView({
     }
   }, [activeHighlightId, filteredHighlights, revealSeq]);
 
-  const startEdit = useCallback((h: Highlight) => {
-    setConfirmDeleteId(null);
-    setEditingId(h.id);
-    setEditNoteValue(h.note ?? "");
-  }, []);
+  const loadEditSnapshot = useCallback(
+    (highlightId: string, displayedNote: string | null) => {
+      const reqSeq = ++editRequestSeqRef.current;
+      setEditPinnedSyncState(null);
+      setEditLoadingState(true);
+      setEditError(null);
+      void getHighlightSyncStates([highlightId])
+        .then((rows) => {
+          if (reqSeq !== editRequestSeqRef.current) return;
+          const match = Array.isArray(rows)
+            ? (rows.find((r) => r.highlightId === highlightId) ?? null)
+            : null;
+          if (
+            !match ||
+            typeof match.noteStateToken !== "string" ||
+            match.noteStateToken.length === 0
+          ) {
+            setEditPinnedSyncState(null);
+            setEditLoadingState(false);
+            setEditError(
+              match === null
+                ? t("syncConflict.notes.notFound")
+                : t("syncConflict.notes.saveFailed"),
+            );
+            return;
+          }
+          lastEditPropTokenRef.current = match.noteStateToken;
+          setSyncStates((prev) => {
+            const next = new Map(prev);
+            next.set(highlightId, match);
+            return next;
+          });
+          if (matchesDisplayedSingleNote(match, displayedNote)) {
+            setEditPinnedSyncState(match);
+            setEditStaleLatest(null);
+          } else {
+            setEditPinnedSyncState(null);
+            setEditStaleLatest(match);
+          }
+          setEditLoadingState(false);
+        })
+        .catch(() => {
+          if (reqSeq !== editRequestSeqRef.current) return;
+          setEditPinnedSyncState(null);
+          setEditLoadingState(false);
+          setEditError(t("syncConflict.notes.saveFailed"));
+        });
+    },
+    [t],
+  );
+
+  const startEdit = useCallback(
+    (h: Highlight) => {
+      closeDeletePopover();
+      setExpandedConflictId(null);
+      setPinnedConflictSyncState(null);
+      const displayedNote = normalizeNoteValue(h.note);
+      editDisplayedNoteRef.current = displayedNote;
+      setEditingId(h.id);
+      setEditNoteValue(h.note ?? "");
+      setEditStaleLatest(null);
+      setEditError(null);
+      const cached = syncStates.get(h.id) ?? null;
+      if (cached && typeof cached.noteStateToken === "string" && cached.noteStateToken.length > 0) {
+        lastEditPropTokenRef.current = cached.noteStateToken;
+        setEditLoadingState(false);
+        if (matchesDisplayedSingleNote(cached, displayedNote)) {
+          setEditPinnedSyncState(cached);
+        } else {
+          setEditPinnedSyncState(null);
+          setEditStaleLatest(cached);
+        }
+      } else {
+        lastEditPropTokenRef.current = null;
+        loadEditSnapshot(h.id, displayedNote);
+      }
+    },
+    [closeDeletePopover, loadEditSnapshot, syncStates],
+  );
 
   const cancelEdit = useCallback(() => {
+    editRequestSeqRef.current += 1;
+    editDisplayedNoteRef.current = null;
+    lastEditPropTokenRef.current = null;
     setEditingId(null);
     setEditNoteValue("");
+    setEditPinnedSyncState(null);
+    setEditStaleLatest(null);
+    setEditLoadingState(false);
+    setEditError(null);
   }, []);
 
   const saveEdit = useCallback(
     async (id: string) => {
-      if (savingNote) return;
+      if (savingNote || editLoadingState || editStaleLatest || !editPinnedSyncState) return;
       setSavingNote(true);
+      setEditError(null);
       try {
-        await updateNote(id, editNoteValue.trim());
+        const trimmed = editNoteValue.trim();
+        const res = await resolveHighlightNote({
+          highlightId: id,
+          note: trimmed.length > 0 ? trimmed : null,
+          shownVersionTokens: editPinnedSyncState.allNoteVersionTokens,
+          expectedStateToken: editPinnedSyncState.noteStateToken,
+        });
+        if (res.status === "stale") {
+          if (res.highlightState) {
+            lastEditPropTokenRef.current = res.highlightState.noteStateToken;
+            setEditStaleLatest(res.highlightState);
+            setSyncStates((prev) => {
+              const next = new Map(prev);
+              next.set(id, res.highlightState!);
+              return next;
+            });
+          } else {
+            setEditError(t("syncConflict.notes.saveFailed"));
+          }
+          return;
+        }
+        if (res.status === "not_found") {
+          setEditError(t("syncConflict.notes.notFound"));
+          return;
+        }
+        editDisplayedNoteRef.current = null;
+        lastEditPropTokenRef.current = null;
         setEditingId(null);
+        setEditPinnedSyncState(null);
+        setEditStaleLatest(null);
+        setEditError(null);
+        void refresh();
+        void refreshHighlightSyncStates();
       } catch (err) {
         console.error("Failed to save highlight note:", err);
+        setEditError(t("syncConflict.notes.saveFailed"));
       } finally {
         setSavingNote(false);
       }
     },
-    [editNoteValue, savingNote, updateNote],
+    [
+      editLoadingState,
+      editNoteValue,
+      editPinnedSyncState,
+      editStaleLatest,
+      refresh,
+      refreshHighlightSyncStates,
+      savingNote,
+      t,
+    ],
+  );
+
+  const loadDeleteSnapshot = useCallback(
+    (h: Highlight) => {
+      const reqSeq = ++deleteRequestSeqRef.current;
+      setDeletePinnedToken(null);
+      setDeleteLoadingState(true);
+      setDeleteLoadError(false);
+      setDeleteStaleNotice(false);
+      const displayedNote = normalizeNoteValue(h.note);
+      const displayedColor = h.color.toLowerCase();
+      void getHighlightSyncStates([h.id])
+        .then((rows) => {
+          if (reqSeq !== deleteRequestSeqRef.current) return;
+          const match = Array.isArray(rows)
+            ? (rows.find((r) => r.highlightId === h.id) ?? null)
+            : null;
+          if (!match) {
+            closeDeletePopover();
+            void refresh();
+            return;
+          }
+          setSyncStates((prev) => {
+            const next = new Map(prev);
+            next.set(h.id, match);
+            return next;
+          });
+          if (match.survival || match.hasNoteConflict || match.noteVariants.length > 1) {
+            closeDeletePopover();
+            if (match.hasNoteConflict || match.noteVariants.length > 1) {
+              void refresh();
+            }
+            return;
+          }
+          if (typeof match.deleteStateToken === "string" && match.deleteStateToken.length > 0) {
+            const matchesDisplayed =
+              normalizeNoteValue(match.noteVariants[0]?.value) === displayedNote &&
+              (match.color?.toLowerCase() ?? displayedColor) === displayedColor;
+            if (!matchesDisplayed) {
+              setDeletePinnedToken(null);
+              setDeleteStaleNotice(true);
+              setDeleteLoadingState(false);
+              void refresh();
+              return;
+            }
+            setDeletePinnedToken(match.deleteStateToken);
+            setDeleteLoadingState(false);
+            return;
+          }
+          setDeletePinnedToken(null);
+          setDeleteLoadError(true);
+          setDeleteLoadingState(false);
+        })
+        .catch(() => {
+          if (reqSeq !== deleteRequestSeqRef.current) return;
+          setDeletePinnedToken(null);
+          setDeleteLoadError(true);
+          setDeleteLoadingState(false);
+        });
+    },
+    [closeDeletePopover, refresh],
+  );
+
+  const openDeletePopover = useCallback(
+    (h: Highlight) => {
+      if (confirmDeleteId === h.id) {
+        closeDeletePopover();
+        return;
+      }
+      setConfirmDeleteId(h.id);
+      loadDeleteSnapshot(h);
+    },
+    [closeDeletePopover, confirmDeleteId, loadDeleteSnapshot],
   );
 
   const handleCopy = useCallback(async (h: Highlight) => {
@@ -235,22 +560,75 @@ export default function HighlightsView({
 
   const handleConfirmDelete = useCallback(
     async (id: string) => {
-      if (deletingId) return;
+      if (deletingId || deleteLoadingState || deleteLoadError || !deletePinnedToken) return;
       setDeletingId(id);
+      setDeleteStaleNotice(false);
       try {
-        await remove(id);
-        setConfirmDeleteId(null);
-        if (editingId === id) setEditingId(null);
+        await remove(id, deletePinnedToken);
+        closeDeletePopover();
+        if (editingId === id) cancelEdit();
         if (selectedBookId && highlights.length <= 1) {
           setSelectedBookId(null);
         }
       } catch (err) {
+        const code = extractSyncErrorCode(err);
+        if (code === "survival_review_required") {
+          closeDeletePopover();
+          void refreshHighlightSyncStates();
+          return;
+        }
+        if (code === "delete_stale") {
+          try {
+            const rows = await getHighlightSyncStates([id]);
+            const match = Array.isArray(rows)
+              ? (rows.find((r) => r.highlightId === id) ?? null)
+              : null;
+            if (!match) {
+              closeDeletePopover();
+              void refresh();
+              return;
+            }
+            setSyncStates((prev) => {
+              const next = new Map(prev);
+              next.set(id, match);
+              return next;
+            });
+            if (match.survival || match.hasNoteConflict || match.noteVariants.length > 1) {
+              closeDeletePopover();
+              void refresh();
+              return;
+            }
+            // Never silently arm a new unseen token after a stale refusal; refresh
+            // the card and require an explicit re-verify before re-enabling Remove.
+            setDeletePinnedToken(null);
+            setDeleteStaleNotice(true);
+            void refresh();
+            return;
+          } catch {
+            setDeletePinnedToken(null);
+            setDeleteLoadError(true);
+          }
+          return;
+        }
         console.error("Failed to remove highlight:", err);
       } finally {
         setDeletingId(null);
       }
     },
-    [deletingId, editingId, highlights.length, remove, selectedBookId],
+    [
+      cancelEdit,
+      closeDeletePopover,
+      deleteLoadError,
+      deleteLoadingState,
+      deletePinnedToken,
+      deletingId,
+      editingId,
+      highlights.length,
+      refresh,
+      refreshHighlightSyncStates,
+      remove,
+      selectedBookId,
+    ],
   );
 
   const handleRecolor = useCallback(
@@ -588,8 +966,19 @@ export default function HighlightsView({
               <div className="flex flex-col gap-3">
                 {filteredHighlights.map((h) => {
                   const colorMeta = getHighlightColorMeta(h.color);
+                  const hSync = syncStates.get(h.id);
+                  const isConflictEditorOpen = expandedConflictId === h.id;
+                  const conflictSyncState =
+                    hSync ?? (isConflictEditorOpen ? pinnedConflictSyncState : null);
+                  const hasNoteConflict = Boolean(hSync?.hasNoteConflict);
                   const isEditing = editingId === h.id;
-                  const isConfirmingDelete = confirmDeleteId === h.id;
+                  const showConflictEditor = Boolean(
+                    !isEditing && conflictSyncState && (hasNoteConflict || isConflictEditorOpen),
+                  );
+                  const hSurvival = hSync?.survival ?? null;
+                  const canShowOrdinaryDelete =
+                    !hSurvival && !isEditing && !isConflictEditorOpen && !hasNoteConflict;
+                  const isConfirmingDelete = canShowOrdinaryDelete && confirmDeleteId === h.id;
                   const isActiveTarget = activeHighlightId === h.id;
                   const bookMeta = booksById.get(h.book_id);
                   const bookSummary = countBookMap.get(h.book_id);
@@ -670,7 +1059,16 @@ export default function HighlightsView({
 
                           <button
                             type="button"
-                            onClick={() => startEdit(h)}
+                            onClick={() => {
+                              if (hasNoteConflict && hSync) {
+                                closeDeletePopover();
+                                setEditingId(null);
+                                setPinnedConflictSyncState(hSync);
+                                setExpandedConflictId(h.id);
+                              } else {
+                                startEdit(h);
+                              }
+                            }}
                             aria-label={t("highlights.editNote")}
                             className="px-2 py-0.5 rounded-full text-[11.5px] font-medium text-text-secondary hover:text-text-primary hover:bg-surface-hover inline-flex items-center gap-1 cursor-pointer"
                           >
@@ -720,16 +1118,16 @@ export default function HighlightsView({
                             <span>{t("highlights.open")}</span>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setConfirmDeleteId((prev) => (prev === h.id ? null : h.id))
-                            }
-                            aria-label={t("highlights.delete")}
-                            className="p-1 rounded-full text-danger hover:bg-danger-tint cursor-pointer"
-                          >
-                            <Trash2 size={12} />
-                          </button>
+                          {canShowOrdinaryDelete && (
+                            <button
+                              type="button"
+                              onClick={() => openDeletePopover(h)}
+                              aria-label={t("highlights.delete")}
+                              className="p-1 rounded-full text-danger hover:bg-danger-tint cursor-pointer"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -740,9 +1138,114 @@ export default function HighlightsView({
                         </p>
                       </div>
 
-                      {/* Inline Note Editor or Saved Note */}
-                      {isEditing ? (
-                        <div className="mt-3 rounded-[6px] border border-accent/60 bg-surface-solid p-3">
+                      {/* Inline Note Editor, Conflict Resolver, or Saved Note */}
+                      {showConflictEditor && conflictSyncState ? (
+                        <HighlightNoteConflictEditor
+                          syncState={conflictSyncState}
+                          expanded={isConflictEditorOpen}
+                          onExpand={() => {
+                            closeDeletePopover();
+                            setEditingId(null);
+                            setPinnedConflictSyncState(conflictSyncState);
+                            setExpandedConflictId(h.id);
+                          }}
+                          onCancel={() => {
+                            setExpandedConflictId(null);
+                            setPinnedConflictSyncState(null);
+                          }}
+                          onResolved={() => {
+                            setExpandedConflictId(null);
+                            setPinnedConflictSyncState(null);
+                            void refresh();
+                            void refreshHighlightSyncStates();
+                          }}
+                        />
+                      ) : isEditing ? (
+                        <div className="mt-3 rounded-[6px] border border-accent/60 bg-surface-solid p-3 flex flex-col gap-2">
+                          {editStaleLatest && (
+                            <div
+                              role="alert"
+                              data-testid="regular-note-stale-banner"
+                              className="rounded-[8px] p-2.5 bg-warning-tint border border-warning/35 flex flex-col gap-2"
+                            >
+                              <div className="flex items-start gap-2">
+                                <AlertCircle size={14} className="text-warning shrink-0 mt-0.5" />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[12px] font-semibold text-text-primary">
+                                    {t("syncConflict.notes.newerArrivedTitle")}
+                                  </p>
+                                  <p className="text-[11.5px] text-text-secondary leading-snug">
+                                    {t("syncConflict.notes.newerArrivedBody")}
+                                  </p>
+                                  {editStaleLatest.noteVariants.map((v, idx) => (
+                                    <p
+                                      key={idx}
+                                      className="mt-1 text-[12px] text-text-primary bg-surface-solid/80 rounded-[6px] px-2 py-1 border border-border-subtle whitespace-pre-wrap break-words"
+                                    >
+                                      {v.value ?? t("syncConflict.notes.clearedValue")}
+                                    </p>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditPinnedSyncState(editStaleLatest);
+                                    setEditStaleLatest(null);
+                                    setEditError(null);
+                                  }}
+                                  className="h-7 px-2.5 rounded-control bg-surface-solid border border-border-default hover:bg-surface-hover text-[11.5px] font-semibold text-text-primary cursor-pointer"
+                                >
+                                  {t("syncConflict.notes.reviewChanges")}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {!editStaleLatest && editPinnedSyncState?.hasNoteConflict && (
+                            <div className="rounded-[8px] border border-border-subtle divide-y divide-border-subtle overflow-hidden bg-surface-inset">
+                              {editPinnedSyncState.noteVariants.map((variant, idx) => (
+                                <div key={idx} className="p-2 flex flex-col gap-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-semibold text-text-tertiary">
+                                      {t("syncConflict.notes.versionLabel", { index: idx + 1 })}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditNoteValue(variant.value ?? "")}
+                                      className="text-[11.5px] font-semibold text-accent-fg hover:underline cursor-pointer shrink-0"
+                                    >
+                                      {variant.value == null
+                                        ? t("syncConflict.notes.useCleared")
+                                        : t("syncConflict.notes.useThisText")}
+                                    </button>
+                                  </div>
+                                  <p className="text-[12px] text-text-primary whitespace-pre-wrap break-words">
+                                    {variant.value ?? t("syncConflict.notes.clearedValue")}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {editError && (
+                            <div
+                              role="alert"
+                              className="rounded-[8px] px-2.5 py-2 bg-danger-tint border border-danger/35 flex items-center justify-between gap-2 text-[12px] text-danger"
+                            >
+                              <span>{editError}</span>
+                              {!editPinnedSyncState && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    loadEditSnapshot(h.id, editDisplayedNoteRef.current)
+                                  }
+                                  className="shrink-0 px-2 py-0.5 rounded-control bg-surface-solid border border-border-default text-[11.5px] font-semibold text-text-primary hover:bg-surface-hover cursor-pointer"
+                                >
+                                  {t("settings.librarySync.actions.retry")}
+                                </button>
+                              )}
+                            </div>
+                          )}
                           <textarea
                             autoFocus
                             rows={3}
@@ -761,7 +1264,7 @@ export default function HighlightsView({
                             aria-label={t("highlights.notePlaceholder")}
                             className="w-full resize-none bg-transparent text-[13.5px] leading-[1.5] text-text-primary placeholder:text-text-tertiary outline-none"
                           />
-                          <div className="mt-2 pt-2 border-t border-border-subtle flex items-center justify-between gap-2">
+                          <div className="pt-2 border-t border-border-subtle flex items-center justify-between gap-2">
                             <span className="font-mono text-[11px] text-text-tertiary">
                               {t("highlights.noteShortcuts", { mod })}
                             </span>
@@ -775,7 +1278,12 @@ export default function HighlightsView({
                               </button>
                               <button
                                 type="button"
-                                disabled={savingNote}
+                                disabled={
+                                  savingNote ||
+                                  editLoadingState ||
+                                  Boolean(editStaleLatest) ||
+                                  !editPinnedSyncState
+                                }
                                 onClick={() => saveEdit(h.id)}
                                 className="h-8 px-4 rounded-control bg-accent hover:bg-accent-hover text-text-on-accent text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                               >
@@ -803,6 +1311,19 @@ export default function HighlightsView({
                         )
                       )}
 
+                      {hSurvival && (
+                        <div className="mt-2.5">
+                          <EntitySurvivalBanner
+                            survival={hSurvival}
+                            itemLabel={h.text_content?.trim() || hBookTitle}
+                            onUpdated={() => {
+                              void refresh();
+                              void refreshHighlightSyncStates();
+                            }}
+                          />
+                        </div>
+                      )}
+
                       {/* Delete Confirmation Popover */}
                       {isConfirmingDelete && (
                         <div
@@ -817,20 +1338,60 @@ export default function HighlightsView({
                               {t("highlights.deleteTitle")}
                             </h3>
                           </div>
-                          <p className="text-[12.5px] leading-[1.45] text-text-secondary mb-3.5">
+                          <p className="text-[12.5px] leading-[1.45] text-text-secondary mb-3">
                             {t("highlights.deleteBody", { title: hBookTitle })}
                           </p>
+                          {deleteStaleNotice && (
+                            <div
+                              role="alert"
+                              className="mb-3 rounded-[8px] px-2.5 py-2 bg-warning-tint border border-warning/35 flex items-start justify-between gap-2 text-[12px] text-warning"
+                            >
+                              <div className="flex items-start gap-2 min-w-0">
+                                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                                <span>{t("syncConflict.survival.staleNotice")}</span>
+                              </div>
+                              {!deletePinnedToken && (
+                                <button
+                                  type="button"
+                                  onClick={() => loadDeleteSnapshot(h)}
+                                  className="shrink-0 px-2 py-0.5 rounded-control bg-surface-solid border border-border-default text-[11.5px] font-semibold text-text-primary hover:bg-surface-hover cursor-pointer"
+                                >
+                                  {t("syncConflict.notes.reviewChanges")}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          {deleteLoadError && (
+                            <div
+                              role="alert"
+                              className="mb-3 rounded-[8px] px-2.5 py-2 bg-danger-tint border border-danger/35 flex items-start justify-between gap-2 text-[12px] text-danger"
+                            >
+                              <span>{t("highlights.deleteLoadFailed")}</span>
+                              <button
+                                type="button"
+                                onClick={() => loadDeleteSnapshot(h)}
+                                className="shrink-0 px-2 py-0.5 rounded-control bg-surface-solid border border-border-default text-[11.5px] font-semibold text-text-primary hover:bg-surface-hover cursor-pointer"
+                              >
+                                {t("settings.librarySync.actions.retry")}
+                              </button>
+                            </div>
+                          )}
                           <div className="flex items-center justify-end gap-2">
                             <button
                               type="button"
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={closeDeletePopover}
                               className="h-8 px-3.5 rounded-control bg-surface-chip border border-border-default hover:bg-surface-solid text-[12.5px] font-medium text-text-primary cursor-pointer"
                             >
                               {t("common.cancel")}
                             </button>
                             <button
                               type="button"
-                              disabled={deletingId === h.id}
+                              disabled={
+                                deletingId === h.id ||
+                                deleteLoadingState ||
+                                deleteLoadError ||
+                                !deletePinnedToken
+                              }
                               onClick={() => handleConfirmDelete(h.id)}
                               className="h-8 px-3.5 rounded-control bg-danger hover:bg-danger-hover text-text-on-accent text-[12.5px] font-semibold cursor-pointer disabled:opacity-60"
                             >

@@ -17,6 +17,7 @@ interface HighlightToolbarProps {
   onChangeColor: (color: string) => void;
   onAsk?: () => void;
   onDelete: () => void;
+  deleteDisabled?: boolean;
   onClose: () => void;
 }
 
@@ -27,6 +28,7 @@ export default function HighlightToolbar({
   onChangeColor,
   onAsk,
   onDelete,
+  deleteDisabled = false,
   onClose,
 }: HighlightToolbarProps) {
   const { t } = useTranslation();
@@ -104,9 +106,10 @@ export default function HighlightToolbar({
       <div className="w-px h-4 bg-border-subtle" />
       <button
         type="button"
+        disabled={deleteDisabled}
         onClick={onDelete}
         aria-label={t("common.delete")}
-        className="size-6 rounded-control flex items-center justify-center text-text-tertiary hover:text-danger hover:bg-danger-tint cursor-pointer transition-colors"
+        className="size-6 rounded-control flex items-center justify-center text-text-tertiary hover:text-danger hover:bg-danger-tint cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
       >
         <Trash2 size={13.5} />
       </button>

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { FolderX } from "lucide-react";
+import { AlertCircle, FolderX } from "lucide-react";
 import type { Collection } from "../hooks/useCollections";
+import { extractSyncErrorCode } from "../platform/sync";
 
 interface DeleteCollectionModalProps {
   collection: Collection | null;
@@ -16,30 +17,43 @@ export default function DeleteCollectionModal({
 }: DeleteCollectionModalProps) {
   const { t } = useTranslation();
   const [deleting, setDeleting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const collectionId = collection?.id ?? null;
 
   useEffect(() => {
-    if (!collection) return;
+    if (!collectionId) {
+      setErrorMsg(null);
+      return;
+    }
+    setErrorMsg(null);
     cancelRef.current?.focus();
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [collection, onClose]);
+  }, [collectionId]);
 
   if (!collection) return null;
 
   const handleConfirm = async () => {
     if (deleting) return;
     setDeleting(true);
+    setErrorMsg(null);
     try {
       await onConfirm(collection.id);
-      onClose();
+      onCloseRef.current();
     } catch (err) {
+      if (extractSyncErrorCode(err) === "book_survival_review_required") {
+        setErrorMsg(t("syncConflict.survival.bookReviewRequiredFirst"));
+        return;
+      }
       console.error("Failed to delete collection:", err);
     } finally {
       setDeleting(false);
@@ -74,6 +88,16 @@ export default function DeleteCollectionModal({
         <p className="text-[13px] text-text-secondary leading-[1.5]">
           {t("collections.deleteBody", { count: collection.book_count })}
         </p>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="rounded-[8px] px-3 py-2 bg-warning-tint border border-warning/35 flex items-start gap-2 text-[12px] text-warning"
+          >
+            <AlertCircle size={14} className="shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2">
           <button

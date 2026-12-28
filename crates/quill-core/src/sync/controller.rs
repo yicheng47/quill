@@ -4343,6 +4343,7 @@ impl LibrarySyncController {
                 book_id,
                 AssetKind::Cover,
             );
+            self.emit_single_book_refresh(book_id);
             if self.sync_worker.is_active() {
                 self.sync_worker.trigger_manual_retry();
                 let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
@@ -4374,6 +4375,7 @@ impl LibrarySyncController {
                 book_id,
                 AssetKind::Cover,
             );
+            self.emit_single_book_refresh(book_id);
         }
         self.try_attach_or_resume_active_destination(true)?;
         self.invalidate_evidence_cache();
@@ -5291,6 +5293,20 @@ impl LibrarySyncController {
             chat_meta,
             chat_msg_chat,
         }
+    }
+
+    fn emit_single_book_refresh(&self, book_id: &str) {
+        let payload = AffectedIdsEventPayload {
+            book_ids: vec![book_id.to_string()],
+            highlight_ids: Vec::new(),
+            bookmark_ids: Vec::new(),
+            vocab_ids: Vec::new(),
+            collection_ids: Vec::new(),
+            chat_ids: Vec::new(),
+            cover_book_ids: Vec::new(),
+            book_file_ids: Vec::new(),
+        };
+        self.host.emit_json(SYNC_LIBRARY_UPDATED_EVENT, &payload);
     }
 
     fn emit_library_refresh_all_books(&self) {

@@ -7,11 +7,13 @@ import {
   FolderPlus,
   FolderMinus,
   Pencil,
+  ShieldAlert,
   Trash2,
   ChevronRight,
   Check,
 } from "lucide-react";
 import { useCollections } from "../hooks/useCollections";
+import { extractSyncErrorCode } from "../platform/sync";
 import { useTranslation } from "react-i18next";
 
 interface BookContextMenuProps {
@@ -21,12 +23,15 @@ interface BookContextMenuProps {
   bookStatus: string;
   bookProgress: number;
   activeCollectionId?: string;
+  hasSurvival?: boolean;
   onClose: () => void;
   onOpenBook: () => void;
   onMarkFinished: () => void;
   onMarkReading: () => void;
   onMarkUnread: () => void;
   onEditInfo: () => void;
+  onReviewSurvival?: () => void;
+  onBookSurvivalRequired?: () => void;
   onDelete: () => void;
   onBooksChanged?: () => void;
 }
@@ -38,12 +43,15 @@ export default function BookContextMenu({
   bookStatus,
   bookProgress,
   activeCollectionId,
+  hasSurvival = false,
   onClose,
   onOpenBook,
   onMarkFinished,
   onMarkReading,
   onMarkUnread,
   onEditInfo,
+  onReviewSurvival,
+  onBookSurvivalRequired,
   onDelete,
   onBooksChanged,
 }: BookContextMenuProps) {
@@ -150,13 +158,18 @@ export default function BookContextMenu({
       }
       onBooksChanged?.();
     } catch (err) {
-      console.error("Failed to toggle book collection:", err);
       setMemberIds((prev) => {
         const reverted = new Set(prev);
         if (isMember) reverted.add(collectionId);
         else reverted.delete(collectionId);
         return reverted;
       });
+      if (extractSyncErrorCode(err) === "book_survival_review_required") {
+        onClose();
+        (onBookSurvivalRequired ?? onReviewSurvival)?.();
+        return;
+      }
+      console.error("Failed to toggle book collection:", err);
     }
   };
 
@@ -310,9 +323,18 @@ export default function BookContextMenu({
           <button
             type="button"
             onClick={async () => {
-              await removeBook(activeCollectionId, bookId);
-              onBooksChanged?.();
-              onClose();
+              try {
+                await removeBook(activeCollectionId, bookId);
+                onBooksChanged?.();
+                onClose();
+              } catch (err) {
+                if (extractSyncErrorCode(err) === "book_survival_review_required") {
+                  onClose();
+                  (onBookSurvivalRequired ?? onReviewSurvival)?.();
+                  return;
+                }
+                console.error("Failed to remove book from collection:", err);
+              }
             }}
             className="flex items-center gap-2.5 w-full h-8 px-2.5 rounded-[8px] text-left cursor-pointer hover:bg-surface-hover transition-colors"
           >
@@ -324,6 +346,19 @@ export default function BookContextMenu({
         )}
 
         <div className="my-0.5 h-px bg-border-subtle" />
+
+        {hasSurvival && onReviewSurvival && (
+          <button
+            type="button"
+            onClick={onReviewSurvival}
+            className="flex items-center gap-2.5 w-full h-8 px-2.5 rounded-[8px] text-left cursor-pointer hover:bg-accent-tint transition-colors"
+          >
+            <ShieldAlert size={15} className="text-accent-fg shrink-0" />
+            <span className="flex-1 text-[13px] font-medium text-accent-on-tint truncate">
+              {t("bookMenu.reviewDeletionConflict")}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

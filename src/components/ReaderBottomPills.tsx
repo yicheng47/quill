@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, ChevronLeft, ChevronRight, Minus, Plus } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, GitBranch, Minus, Plus } from "lucide-react";
+import type { ReadingPositionsStateView } from "../platform/sync";
 
 interface ReaderBottomPillsProps {
   bookFormat: "epub" | "pdf";
@@ -16,6 +17,11 @@ interface ReaderBottomPillsProps {
   onResetPdfZoom: () => void;
   onPrev: () => void;
   onNext: () => void;
+  readingPositions?: ReadingPositionsStateView | null;
+  positionPickerOpen?: boolean;
+  onTogglePositionPicker?: () => void;
+  positionTriggerRef?: React.RefObject<HTMLButtonElement | null>;
+  positionPickerElement?: React.ReactNode;
 }
 
 export default function ReaderBottomPills({
@@ -33,6 +39,11 @@ export default function ReaderBottomPills({
   onResetPdfZoom,
   onPrev,
   onNext,
+  readingPositions,
+  positionPickerOpen = false,
+  onTogglePositionPicker,
+  positionTriggerRef,
+  positionPickerElement,
 }: ReaderBottomPillsProps) {
   const { t } = useTranslation();
 
@@ -72,6 +83,7 @@ export default function ReaderBottomPills({
         </div>
       )}
 
+      {positionPickerElement}
       <div
         onClick={(e) => e.stopPropagation()}
         className="pointer-events-auto max-w-full min-w-0 h-[42px] px-1 @[320px]/paper:px-1.5 @[480px]/paper:px-2 py-1.5 rounded-full reader-pill flex items-center gap-1 @[320px]/paper:gap-1.5 @[480px]/paper:gap-3"
@@ -179,6 +191,34 @@ export default function ReaderBottomPills({
             )}
           </span>
         )}
+
+        {readingPositions?.hasConflict &&
+          readingPositions.options.length > 1 &&
+          onTogglePositionPicker && (
+            <button
+              ref={positionTriggerRef}
+              type="button"
+              data-testid="reader-positions-trigger"
+              aria-haspopup="dialog"
+              aria-expanded={positionPickerOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePositionPicker();
+              }}
+              className={`h-7 px-2.5 rounded-full border inline-flex items-center gap-1.5 text-[11.5px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-focus-ring ${
+                positionPickerOpen
+                  ? "bg-accent text-text-on-accent border-accent"
+                  : "bg-accent-tint text-accent-on-tint border-accent/25 hover:bg-accent-tint-hover"
+              }`}
+            >
+              <GitBranch size={12} className="shrink-0" />
+              <span>
+                {t("syncConflict.positions.pillCount", {
+                  count: readingPositions.options.length,
+                })}
+              </span>
+            </button>
+          )}
 
         <button
           type="button"

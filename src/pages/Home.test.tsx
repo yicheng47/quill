@@ -863,4 +863,516 @@ describe("Home integration flows (R1, R2, R3, R6)", () => {
       });
     }
   });
+
+  it("refreshes only the affected book and its sync state on a single-book turn without reloading the whole library", async () => {
+    const b1 = makeBook("b1", { title: "Book One", status: "reading", progress: 20, updated_at: 100 });
+    const b2 = makeBook("b2", { title: "Book Two", status: "reading", progress: 50, updated_at: 90 });
+    const b3 = makeBook("b3", { title: "Book Three", status: "unread", progress: 0, updated_at: 80 });
+    let b1Current = b1;
+
+    mocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_collections") return [];
+      if (cmd === "get_book_counts") return { all: 3, reading: 2, finished: 0, unread: 1 };
+      if (cmd === "list_books") return { books: [b1Current, b2, b3], next_cursor: null, total: 3 };
+      if (cmd === "get_book") {
+        const id = String(args?.id);
+        return id === "b1" ? b1Current : id === "b2" ? b2 : b3;
+      }
+      if (cmd === "sync_get_book_states") {
+        const ids = (args?.bookIds as string[]) ?? [];
+        return ids.map((bookId) => ({
+          bookId,
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          positionVariantCount: 1,
+          hasPositionConflict: false,
+          survival: null,
+          deleteStateToken: `dt1.${bookId}`,
+        }));
+      }
+      if (cmd === "list_all_highlights") return [];
+      if (cmd === "list_all_vocab_words") return [];
+      if (cmd === "list_all_chats") return { chats: [], next_cursor: null, total: 0 };
+      return [];
+    });
+
+    await act(async () => {
+      root.render(<Home />);
+    });
+    await flushMicrotasks();
+
+    mocks.invoke.mockClear();
+
+    // Emit a single-book page turn notification for b1 (status still "reading", progress 20 -> 28)
+    b1Current = { ...b1, progress: 28, updated_at: 200 };
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:library-updated") ?? []) {
+        cb({ payload: { bookIds: ["b1"] } });
+      }
+    });
+    await flushMicrotasks();
+
+    const calledCmds = mocks.invoke.mock.calls.map(([cmd]) => cmd);
+    expect(calledCmds).toContain("get_book");
+    expect(calledCmds).not.toContain("list_books");
+    expect(calledCmds).not.toContain("list_collections");
+    expect(calledCmds).not.toContain("get_book_counts");
+
+    const bookStateCalls = mocks.invoke.mock.calls.filter(([cmd]) => cmd === "sync_get_book_states");
+    expect(bookStateCalls).toHaveLength(1);
+    expect(bookStateCalls[0][1]).toEqual({ bookIds: ["b1"] });
+    expect(container.textContent).toContain("28%");
+  });
+
+  it("ignores stale out-of-order full and targeted book row and sync state replies for the same book ID", async () => {
+    const b1Initial = makeBook("b1", {
+      title: "Race Book",
+      status: "reading",
+      progress: 20,
+      updated_at: 100,
+    });
+    const b2 = makeBook("b2", {
+      title: "Other Book",
+      status: "reading",
+      progress: 50,
+      updated_at: 90,
+    });
+
+    const pendingBookStateResolvers: Array<() => void> = [];
+    const pendingGetBookResolvers: Array<(book: Book) => void> = [];
+    let syncStateCallCount = 0;
+
+    mocks.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_collections") return Promise.resolve([]);
+      if (cmd === "get_book_counts") {
+        return Promise.resolve({ all: 2, reading: 2, finished: 0, unread: 0 });
+      }
+      if (cmd === "list_books") {
+        return Promise.resolve({ books: [b1Initial, b2], next_cursor: null, total: 2 });
+      }
+      if (cmd === "get_book") {
+        return new Promise<Book>((resolve) => {
+          pendingGetBookResolvers.push(resolve);
+        });
+      }
+      if (cmd === "sync_get_book_states") {
+        const ids = (args?.bookIds as string[]) ?? [];
+        const callIndex = ++syncStateCallCount;
+        // Initial mount full read resolves immediately as downloading;
+        // subsequent full read (#2) is deferred while targeted read (#3) finishes first as ready!
+        if (callIndex === 1) {
+          return Promise.resolve(
+            ids.map((bookId) => ({
+              bookId,
+              bookAvailability: bookId === "b1" ? "downloading" : "ready",
+              coverAvailability: "ready",
+              errorCode: null,
+              positionVariantCount: 1,
+              hasPositionConflict: false,
+              survival: null,
+            })),
+          );
+        }
+        if (callIndex === 2) {
+          return new Promise((resolve) => {
+            pendingBookStateResolvers.push(() =>
+              resolve(
+                ids.map((bookId) => ({
+                  bookId,
+                  bookAvailability: bookId === "b1" ? "downloading" : "ready",
+                  coverAvailability: "ready",
+                  errorCode: null,
+                  positionVariantCount: 1,
+                  hasPositionConflict: false,
+                  survival: null,
+                })),
+              ),
+            );
+          });
+        }
+        return Promise.resolve(
+          ids.map((bookId) => ({
+            bookId,
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: 1,
+            hasPositionConflict: false,
+            survival: null,
+          })),
+        );
+      }
+      if (cmd === "list_all_highlights") return Promise.resolve([]);
+      if (cmd === "list_all_vocab_words") return Promise.resolve([]);
+      if (cmd === "list_all_chats") return Promise.resolve({ chats: [], next_cursor: null, total: 0 });
+      return Promise.resolve([]);
+    });
+
+    await act(async () => {
+      root.render(<Home />);
+    });
+    await flushMicrotasks();
+
+    // Switch to Library so card availability pill & progress are directly visible
+    const libraryTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("nav button"),
+    ).find((b) => b.textContent === "Library");
+    await act(async () => {
+      libraryTab?.click();
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain("Downloading");
+
+    // Start a slow full sync state refresh via sync:status-changed (call #2, deferred)
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:status-changed") ?? []) {
+        cb({ payload: {} });
+      }
+    });
+    expect(pendingBookStateResolvers).toHaveLength(1);
+
+    // Emit TWO back-to-back targeted book updates for b1:
+    // req #1 will resolve LATE with stale progress 35%; req #2 resolves FIRST with 75% and ready!
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:library-updated") ?? []) {
+        cb({ payload: { bookIds: ["b1"] } });
+        cb({ payload: { bookIds: ["b1"] } });
+      }
+    });
+    expect(pendingGetBookResolvers).toHaveLength(2);
+
+    // Resolve NEWER get_book (#2) first -> updates b1 to 75% and fires targeted sync state (#3 -> ready)!
+    await act(async () => {
+      pendingGetBookResolvers[1]({ ...b1Initial, progress: 75, updated_at: 300 });
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain("75%");
+    expect(container.textContent).not.toContain("Downloading");
+
+    // Now resolve OLDER get_book (#1 -> 35%) AND OLDER full sync state (#2 -> downloading) LATE!
+    await act(async () => {
+      pendingGetBookResolvers[0]({ ...b1Initial, progress: 35, updated_at: 200 });
+      pendingBookStateResolvers[0]();
+    });
+    await flushMicrotasks();
+
+    // Neither stale read may regress b1's card progress or availability!
+    expect(container.textContent).toContain("75%");
+    expect(container.textContent).not.toContain("35%");
+    expect(container.textContent).not.toContain("Downloading");
+  });
+
+  it("finishes an in-flight filtered list_books after a concurrent patchBook and rejects older targeted rows after a newer full refresh", async () => {
+    const b1 = makeBook("b1", {
+      title: "Filtered Book",
+      status: "reading",
+      progress: 20,
+      updated_at: 100,
+    });
+    const b2 = makeBook("b2", {
+      title: "Finished Book",
+      status: "finished",
+      progress: 100,
+      updated_at: 90,
+    });
+
+    let deferFilteredList = false;
+    const pendingFilteredListResolvers: Array<(books: Book[]) => void> = [];
+    const pendingGetBookResolvers: Array<(book: Book) => void> = [];
+    let fullBooksProgress = 20;
+
+    mocks.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_collections") return Promise.resolve([]);
+      if (cmd === "get_book_counts") {
+        return Promise.resolve({ all: 2, reading: 1, finished: 1, unread: 0 });
+      }
+      if (cmd === "list_books") {
+        if (args?.filter === "reading" && deferFilteredList) {
+          return new Promise((resolve) => {
+            pendingFilteredListResolvers.push((books) =>
+              resolve({ books, next_cursor: null, total: books.length }),
+            );
+          });
+        }
+        const b1Now = { ...b1, progress: fullBooksProgress };
+        if (args?.filter === "reading") {
+          return Promise.resolve({ books: [b1Now], next_cursor: null, total: 1 });
+        }
+        return Promise.resolve({ books: [b1Now, b2], next_cursor: null, total: 2 });
+      }
+      if (cmd === "get_book") {
+        return new Promise<Book>((resolve) => {
+          pendingGetBookResolvers.push(resolve);
+        });
+      }
+      if (cmd === "sync_get_book_states") {
+        const ids = (args?.bookIds as string[]) ?? [];
+        return Promise.resolve(
+          ids.map((bookId) => ({
+            bookId,
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: 1,
+            hasPositionConflict: false,
+            survival: null,
+          })),
+        );
+      }
+      if (cmd === "list_all_highlights") return Promise.resolve([]);
+      if (cmd === "list_all_vocab_words") return Promise.resolve([]);
+      if (cmd === "list_all_chats") return Promise.resolve({ chats: [], next_cursor: null, total: 0 });
+      return Promise.resolve([]);
+    });
+
+    await act(async () => {
+      root.render(<Home />);
+    });
+    await flushMicrotasks();
+
+    // Switch to Library
+    const libraryTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("nav button"),
+    ).find((b) => b.textContent === "Library");
+    await act(async () => {
+      libraryTab?.click();
+    });
+    await flushMicrotasks();
+
+    // Part 1: Switch filter to Reading while list_books is deferred -> shows Loading…
+    deferFilteredList = true;
+    const readingFilterBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Reading"),
+    )!;
+    await act(async () => {
+      readingFilterBtn.click();
+    });
+    expect(pendingFilteredListResolvers).toHaveLength(1);
+    expect(container.textContent).toContain("Loading");
+
+    // While filtered list_books is in flight, a turn arrives for b1 -> patchBook runs (65%)!
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:library-updated") ?? []) {
+        cb({ payload: { bookIds: ["b1"] } });
+      }
+    });
+    expect(pendingGetBookResolvers).toHaveLength(1);
+    await act(async () => {
+      pendingGetBookResolvers.shift()?.({ ...b1, progress: 65, updated_at: 200 });
+    });
+    await flushMicrotasks();
+
+    // Now the in-flight filtered list_books resolves with older snapshot (20%):
+    // MUST clear Loading…, render the filtered list, AND preserve merged newer patch (65%)!
+    await act(async () => {
+      pendingFilteredListResolvers.shift()?.([b1]);
+    });
+    await flushMicrotasks();
+    expect(container.textContent).not.toContain("Loading");
+    expect(container.textContent).toContain("Filtered Book");
+    expect(container.textContent).not.toContain("Finished Book");
+    expect(container.textContent).toContain("65%");
+
+    // Part 2: Reverse targeted/full completion:
+    // Start a slow targeted get_book("b1") (progress 30%), THEN trigger a newer full refresh
+    // (progress 85%) which completes FIRST, THEN resolve the older targeted get_book LAST!
+    deferFilteredList = false;
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:library-updated") ?? []) {
+        cb({ payload: { bookIds: ["b1"] } });
+      }
+    });
+    expect(pendingGetBookResolvers).toHaveLength(1);
+
+    fullBooksProgress = 85;
+    await act(async () => {
+      for (const cb of mocks.genericListeners.get("sync:library-updated") ?? []) {
+        cb({ payload: { collectionIds: ["col-1"] } });
+      }
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain("85%");
+
+    // Now resolve the older targeted get_book with stale 30% -> MUST be discarded!
+    await act(async () => {
+      pendingGetBookResolvers.shift()?.({ ...b1, progress: 30, updated_at: 150 });
+    });
+    await flushMicrotasks();
+    expect(container.textContent).toContain("85%");
+    expect(container.textContent).not.toContain("30%");
+  });
+
+  it("opens BookSurvivalReviewModal on the book kept solely by the collection (skipping unrelated survivors) and keeps refusal visible if none match", async () => {
+    const unrelatedSurvivor = makeBook("b-unrelated", {
+      title: "Highlight-Kept Survivor",
+      status: "reading",
+      progress: 55,
+    });
+    const soleMemberSurvivor = makeBook("b-surv", {
+      title: "Membership Survivor",
+      status: "reading",
+      progress: 40,
+    });
+    const col: Collection = {
+      id: "c-sole",
+      name: "Sole Anchor",
+      book_count: 2,
+      sort_order: 0,
+      created_at: 10,
+      updated_at: 10,
+    };
+    const unrelatedSurvival = {
+      entityKind: "book",
+      entityId: unrelatedSurvivor.id,
+      bookId: unrelatedSurvivor.id,
+      stateToken: "st1.book-unrelated",
+      deletionVersionTokens: ["v1.del-u"],
+      causes: [
+        {
+          kind: "surviving_descendant",
+          field: null,
+          descendantKind: "highlight",
+          descendantId: "hl-keeps-a",
+          reviewCount: null,
+        },
+        {
+          kind: "surviving_descendant",
+          field: null,
+          descendantKind: "collection_membership",
+          descendantId: `${col.id}:${unrelatedSurvivor.id}`,
+          reviewCount: null,
+        },
+      ],
+      highlightCount: 1,
+      bookmarkCount: 0,
+      vocabCount: 0,
+      chatCount: 0,
+      collectionMembershipCount: 1,
+    };
+    const soleSurvival = {
+      entityKind: "book",
+      entityId: soleMemberSurvivor.id,
+      bookId: soleMemberSurvivor.id,
+      stateToken: "st1.book-surv",
+      deletionVersionTokens: ["v1.del"],
+      causes: [
+        {
+          kind: "surviving_descendant",
+          field: null,
+          descendantKind: "collection_membership",
+          descendantId: `${col.id}:${soleMemberSurvivor.id}`,
+          reviewCount: null,
+        },
+      ],
+      highlightCount: 0,
+      bookmarkCount: 0,
+      vocabCount: 0,
+      chatCount: 0,
+      collectionMembershipCount: 1,
+    };
+
+    let currentSurvivals = [unrelatedSurvival, soleSurvival];
+    mocks.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_collections") return [col];
+      if (cmd === "list_books_in_collection") {
+        return [unrelatedSurvivor.id, soleMemberSurvivor.id];
+      }
+      if (cmd === "get_book_counts") return { all: 2, reading: 2, finished: 0, unread: 0 };
+      if (cmd === "list_books") {
+        return { books: [unrelatedSurvivor, soleMemberSurvivor], next_cursor: null, total: 2 };
+      }
+      if (cmd === "sync_get_book_states") {
+        return [
+          {
+            bookId: unrelatedSurvivor.id,
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: 1,
+            hasPositionConflict: false,
+            survival: unrelatedSurvival,
+          },
+          {
+            bookId: soleMemberSurvivor.id,
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: 1,
+            hasPositionConflict: false,
+            survival: soleSurvival,
+          },
+        ];
+      }
+      if (cmd === "sync_get_entity_survivals") {
+        if (args?.entityKind === "book") return currentSurvivals;
+        return [];
+      }
+      if (cmd === "delete_collection") {
+        throw new Error("sync_error:book_survival_review_required");
+      }
+      if (cmd === "list_all_highlights") return [];
+      if (cmd === "list_all_vocab_words") return [];
+      if (cmd === "list_all_chats") return { chats: [], next_cursor: null, total: 0 };
+      return [];
+    });
+
+    await act(async () => {
+      root.render(<Home />);
+    });
+    await flushMicrotasks();
+
+    const libraryTab = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("nav button"),
+    ).find((b) => b.textContent === "Library");
+    await act(async () => {
+      libraryTab?.click();
+    });
+    await flushMicrotasks();
+
+    const openDeleteCollection = async () => {
+      const triggerBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("All collections"),
+      )!;
+      await act(async () => {
+        triggerBtn.click();
+      });
+      await flushMicrotasks();
+      const delColBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Delete Sole Anchor"]',
+      )!;
+      await act(async () => {
+        delColBtn.click();
+      });
+      const confirmDelete = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Delete Collection"),
+      )!;
+      await act(async () => {
+        confirmDelete.click();
+      });
+      await flushMicrotasks();
+    };
+
+    // Part 1: Unrelated survivor A appears FIRST, sole-membership survivor B appears SECOND ->
+    // MUST skip A and open BookSurvivalReviewModal for B!
+    await openDeleteCollection();
+    const bookSurvivalModal = container.querySelector('[data-testid="book-survival-review-modal"]');
+    expect(bookSurvivalModal).not.toBeNull();
+    expect(bookSurvivalModal?.textContent).toContain("Membership Survivor");
+    expect(bookSurvivalModal?.textContent).not.toContain("Highlight-Kept Survivor");
+
+    // Close modal, then test Part 2: if ONLY unrelated survivor A exists (no sole-collection match),
+    // MUST NOT open modal on A and MUST keep refusal alert visible in DeleteCollectionModal!
+    const closeBtn = Array.from(bookSurvivalModal!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Cancel"),
+    )!;
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(container.querySelector('[data-testid="book-survival-review-modal"]')).toBeNull();
+    currentSurvivals = [unrelatedSurvival];
+    await openDeleteCollection();
+    expect(container.querySelector('[data-testid="book-survival-review-modal"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("keeping a deleted book");
+  });
 });

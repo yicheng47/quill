@@ -116,10 +116,15 @@ export function useHighlights(bookId: string) {
     [bookId]
   );
 
-  const remove = useCallback(async (id: string) => {
-    await invoke("remove_highlight", { id });
-    setHighlights((prev) => prev.filter((h) => h.id !== id));
-  }, []);
+  const remove = useCallback(
+    async (id: string, expectedDeleteToken?: string | null) => {
+      await (expectedDeleteToken
+        ? invoke("remove_highlight", { id, expectedDeleteToken })
+        : invoke("remove_highlight", { id }));
+      setHighlights((prev) => prev.filter((h) => h.id !== id));
+    },
+    [],
+  );
 
   const updateNote = useCallback(async (id: string, note: string) => {
     await invoke("update_highlight_note", { id, note });
@@ -196,8 +201,10 @@ export function useAllHighlights(bookId?: string | null, search?: string) {
   }, [refreshList]);
 
   const remove = useCallback(
-    async (id: string) => {
-      await invoke("remove_highlight", { id });
+    async (id: string, expectedDeleteToken?: string | null) => {
+      await (expectedDeleteToken
+        ? invoke("remove_highlight", { id, expectedDeleteToken })
+        : invoke("remove_highlight", { id }));
       setHighlights((prev) => prev.filter((h) => h.id !== id));
       await refreshCounts();
     },

@@ -18,12 +18,14 @@ import type { DictionaryWord } from "../hooks/useDictionary";
 import type { ChatSummary } from "../hooks/useChats";
 import type { MainNavigateOptions, MainRoute } from "./TopBar";
 import { invoke } from "../platform";
+import type { BookSyncStateView, EntitySurvivalView } from "../platform/sync";
 import { openReaderWindow } from "../utils/openReaderWindow";
 import { getHighlightColorMeta } from "../utils/highlightColors";
 import { shouldSuppressSelectionClick } from "../utils/selection";
 import { shortcutModSymbol } from "../lib/platformEnv";
 import QuillLogo from "./QuillLogo";
 import BookCover from "./ui/BookCover";
+import { BookSyncBadges } from "./BookViewSupport";
 import Chip from "./ui/Chip";
 
 interface ChatPage {
@@ -37,6 +39,17 @@ interface HomeViewProps {
   totalBooksCount: number;
   booksLoading: boolean;
   collections: Collection[];
+  bookSyncStates?: ReadonlyMap<string, BookSyncStateView>;
+  coverVersions?: ReadonlyMap<string, number>;
+  syncControlsEnabled?: boolean;
+  retryingBookIds?: ReadonlySet<string>;
+  syncRefreshVersion?: number;
+  onRetryBook?: (bookId: string) => void;
+  onReviewSurvival?: (
+    book: Book,
+    survival: EntitySurvivalView,
+    startInDeleteConfirm?: boolean,
+  ) => void;
   onNavigate: (route: MainRoute, options?: MainNavigateOptions) => void;
   onImport: () => void;
 }
@@ -70,6 +83,13 @@ export default function HomeView({
   totalBooksCount,
   booksLoading,
   collections,
+  bookSyncStates,
+  coverVersions,
+  syncControlsEnabled = false,
+  retryingBookIds,
+  syncRefreshVersion = 0,
+  onRetryBook,
+  onReviewSurvival,
   onNavigate,
   onImport,
 }: HomeViewProps) {
@@ -168,7 +188,7 @@ export default function HomeView({
 
   useEffect(() => {
     void fetchBentoDetails();
-  }, [fetchBentoDetails]);
+  }, [fetchBentoDetails, syncRefreshVersion]);
 
   useEffect(() => {
     const onFocus = () => {
@@ -414,6 +434,7 @@ export default function HomeView({
                     author={nowReadingBook.author}
                     coverData={nowReadingBook.cover_data}
                     coverPath={nowReadingBook.cover_path}
+                    coverVersion={coverVersions?.get(nowReadingBook.id)}
                     className="size-full transition-shadow duration-200 group-hover:shadow-[var(--shadow-cover-hover)]"
                   />
                 </button>
@@ -438,6 +459,14 @@ export default function HomeView({
                         ? ` · ${t("library.pages", { count: nowReadingBook.pages })}`
                         : ""}
                     </p>
+                    <BookSyncBadges
+                      book={nowReadingBook}
+                      syncState={bookSyncStates?.get(nowReadingBook.id)}
+                      syncControlsEnabled={syncControlsEnabled}
+                      retrying={retryingBookIds?.has(nowReadingBook.id) ?? false}
+                      onRetryBook={onRetryBook}
+                      onReviewSurvival={onReviewSurvival}
+                    />
                   </div>
 
                   <div className="flex flex-col gap-2.5">
@@ -637,21 +666,35 @@ export default function HomeView({
                 .join(" ")} gap-3.5`}
             >
               {shelfBooks.map((book, index) => (
-                <button
+                <div
                   key={book.id}
-                  type="button"
-                  onClick={() => void openReaderWindow(book.id)}
-                  aria-label={book.title}
-                  className={`${WIDE_SHELF_STEPS[index - SHELF_BASE_COUNT]?.book ?? ""} text-left cursor-pointer group focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-focus-ring rounded-[6px]`}
+                  className={`${WIDE_SHELF_STEPS[index - SHELF_BASE_COUNT]?.book ?? ""} flex flex-col gap-1.5 min-w-0`}
                 >
-                  <BookCover
-                    title={book.title}
-                    author={book.author}
-                    coverData={book.cover_data}
-                    coverPath={book.cover_path}
-                    className="w-full aspect-[169/238] transition-shadow duration-200 group-hover:shadow-[var(--shadow-cover-hover)]"
+                  <button
+                    type="button"
+                    onClick={() => void openReaderWindow(book.id)}
+                    aria-label={book.title}
+                    className="w-full text-left cursor-pointer group focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-focus-ring rounded-[6px]"
+                  >
+                    <BookCover
+                      title={book.title}
+                      author={book.author}
+                      coverData={book.cover_data}
+                      coverPath={book.cover_path}
+                      coverVersion={coverVersions?.get(book.id)}
+                      className="w-full aspect-[169/238] transition-shadow duration-200 group-hover:shadow-[var(--shadow-cover-hover)]"
+                    />
+                  </button>
+                  <BookSyncBadges
+                    book={book}
+                    syncState={bookSyncStates?.get(book.id)}
+                    syncControlsEnabled={syncControlsEnabled}
+                    retrying={retryingBookIds?.has(book.id) ?? false}
+                    compact
+                    onRetryBook={onRetryBook}
+                    onReviewSurvival={onReviewSurvival}
                   />
-                </button>
+                </div>
               ))}
             </div>
           </section>
@@ -679,39 +722,50 @@ export default function HomeView({
                   {alsoReadingBooks.map((book) => {
                     const pct = Math.max(0, Math.min(100, book.progress));
                     return (
-                      <button
-                        key={book.id}
-                        type="button"
-                        onClick={() => void openReaderWindow(book.id)}
-                        className="w-full flex items-center gap-3.5 text-left rounded-[6px] p-1 -m-1 hover:bg-surface-hover cursor-pointer transition-colors"
-                      >
-                        <BookCover
-                          title={book.title}
-                          author={book.author}
-                          coverData={book.cover_data}
-                          coverPath={book.cover_path}
-                          radius="xs"
-                          shadow={false}
-                          className="w-10 h-[58px] shrink-0"
-                        />
-                        <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-                          <span className="text-[14.5px] font-medium text-text-primary truncate">
-                            {book.title}
-                          </span>
-                          <span className="text-[12px] text-text-tertiary truncate">
-                            {book.author}
-                          </span>
-                          <div className="h-1 w-full rounded-[2px] bg-track overflow-hidden">
-                            <div
-                              className="h-full rounded-[2px] bg-progress"
-                              style={{ width: `${pct}%` }}
-                            />
+                      <div key={book.id} className="flex flex-col gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void openReaderWindow(book.id)}
+                          className="w-full flex items-center gap-3.5 text-left rounded-[6px] p-1 -m-1 hover:bg-surface-hover cursor-pointer transition-colors"
+                        >
+                          <BookCover
+                            title={book.title}
+                            author={book.author}
+                            coverData={book.cover_data}
+                            coverPath={book.cover_path}
+                            coverVersion={coverVersions?.get(book.id)}
+                            radius="xs"
+                            shadow={false}
+                            className="w-10 h-[58px] shrink-0"
+                          />
+                          <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                            <span className="text-[14.5px] font-medium text-text-primary truncate">
+                              {book.title}
+                            </span>
+                            <span className="text-[12px] text-text-tertiary truncate">
+                              {book.author}
+                            </span>
+                            <div className="h-1 w-full rounded-[2px] bg-track overflow-hidden">
+                              <div
+                                className="h-full rounded-[2px] bg-progress"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
                           </div>
-                        </div>
-                        <span className="font-mono text-[12px] text-text-tertiary shrink-0">
-                          {pct}%
-                        </span>
-                      </button>
+                          <span className="font-mono text-[12px] text-text-tertiary shrink-0">
+                            {pct}%
+                          </span>
+                        </button>
+                        <BookSyncBadges
+                          book={book}
+                          syncState={bookSyncStates?.get(book.id)}
+                          syncControlsEnabled={syncControlsEnabled}
+                          retrying={retryingBookIds?.has(book.id) ?? false}
+                          compact
+                          onRetryBook={onRetryBook}
+                          onReviewSurvival={onReviewSurvival}
+                        />
+                      </div>
                     );
                   })}
                 </div>

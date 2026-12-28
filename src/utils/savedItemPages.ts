@@ -260,3 +260,107 @@ export function createSavedItemPageResolver(
     return result;
   };
 }
+
+export interface EpubChapterResolverView {
+  book?: {
+    sections?: SavedItemPageSection[] | null;
+  } | null;
+  resolveCFI?: (
+    cfi: string,
+  ) => SavedItemPageResolvedCfi | Promise<SavedItemPageResolvedCfi | null | undefined> | null | undefined;
+  getProgressOf?: (
+    index: number,
+    range?: Range | null,
+  ) => { tocItem?: { label?: string | null } | null } | null | undefined;
+}
+
+/**
+ * Resolve EPUB TOC chapter labels for visible saved-position CFIs via
+ * foliate-js's `getProgressOf(index, range)` without navigating or logging raw locators.
+ */
+export async function resolveEpubPositionChapters(
+  view: EpubChapterResolverView | null,
+  cfis: Iterable<string>,
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const sections = view?.book?.sections;
+  if (
+    !view ||
+    !Array.isArray(sections) ||
+    typeof view.resolveCFI !== "function" ||
+    typeof view.getProgressOf !== "function"
+  ) {
+    return result;
+  }
+
+  const bySection = new Map<
+    number,
+    Array<{ cfi: string; anchor?: (doc: Document) => Range | Node | null | undefined }>
+  >();
+  const seen = new Set<string>();
+
+  for (const cfi of cfis) {
+    if (!cfi || seen.has(cfi)) continue;
+    seen.add(cfi);
+    let resolved: SavedItemPageResolvedCfi | null | undefined;
+    try {
+      resolved = await view.resolveCFI(cfi);
+    } catch {
+      continue;
+    }
+    if (!resolved) continue;
+    const { index, anchor } = resolved;
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= sections.length
+    ) {
+      continue;
+    }
+    const list = bySection.get(index);
+    if (list) list.push({ cfi, anchor });
+    else bySection.set(index, [{ cfi, anchor }]);
+  }
+
+  await Promise.all(
+    Array.from(bySection.entries()).map(async ([index, entries]) => {
+      const section = sections[index];
+      const needsDoc = entries.some((entry) => typeof entry.anchor === "function");
+      let doc: Document | null = null;
+      if (needsDoc) {
+        if (typeof section?.createDocument !== "function") return;
+        try {
+          doc = (await section.createDocument()) ?? null;
+        } catch {
+          return;
+        }
+        if (!doc) return;
+      }
+
+      for (const { cfi, anchor } of entries) {
+        try {
+          let range: Range | undefined;
+          if (typeof anchor === "function") {
+            const anchored = anchor(doc!);
+            if (!anchored || (!isRange(anchored) && !isNode(anchored))) continue;
+            if (isRange(anchored)) {
+              range = anchored;
+            } else {
+              range = doc!.createRange();
+              range.selectNodeContents(anchored);
+            }
+          }
+          const label = view.getProgressOf?.(index, range)?.tocItem?.label?.trim();
+          if (label) {
+            result.set(cfi, label);
+          }
+        } catch {
+          // Unresolvable CFI or bad anchor — omit cleanly
+        }
+      }
+    }),
+  );
+
+  return result;
+}

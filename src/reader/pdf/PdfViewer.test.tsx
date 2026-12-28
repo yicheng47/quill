@@ -1569,4 +1569,231 @@ describe("PdfViewer", () => {
     );
     expect(lastCall?.isInitialLayout).toBeUndefined();
   });
+
+  it("resumes iOS pdf:page positions without echo, renders/clicks/recolors/deletes iOS pdf:page highlight overlays under raw identity, and navigates cleanly", async () => {
+    const mock = createMockPdf({ numPages: 20, pageSize: () => ({ width: 600, height: 800 }) });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      initialCfi: "pdf:page:12",
+      initialProgress: 58,
+      readingMode: "paginated",
+      zoom: 100,
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+    const phoneHighlight = "pdf:page:12:10.0,20.0,100.0,20.0";
+
+    await act(async () => {
+      root.render(<PdfViewer ref={viewerRef} {...props} />);
+    });
+    await flushAsync();
+
+    // Resumes on page 12 with isInitialLayout: true (no echo revision on initial open)
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p12",
+        pageInfo: { current: 12, total: 20 },
+        isInitialLayout: true,
+      }),
+    );
+
+    // Add iOS phone highlight -> renders SVG rect on page 12 converted from [10,20,w=100,h=20] to [10,20,110,40]
+    await act(async () => {
+      await viewerRef.current!.addAnnotation({
+        value: phoneHighlight,
+        color: "yellow",
+        textContent: "Phone highlight text",
+      });
+    });
+
+    const page12Slot = host.querySelector<HTMLDivElement>('.quill-pdf-page[data-page-number="12"]')!;
+    const rectEl = page12Slot.querySelector<SVGRectElement>(".quill-pdf-highlights g rect")!;
+    const groupEl = page12Slot.querySelector<SVGGElement>(".quill-pdf-highlights g")!;
+    expect(rectEl).not.toBeNull();
+    expect(groupEl.dataset.annotationValue).toBe(phoneHighlight);
+    expect(Number(rectEl.getAttribute("x"))).toBeCloseTo(10, 1);
+    expect(Number(rectEl.getAttribute("y"))).toBeCloseTo(759, 1); // (800 - 40) - 1px pad
+    expect(Number(rectEl.getAttribute("width"))).toBeCloseTo(100, 1);
+    expect(Number(rectEl.getAttribute("height"))).toBeCloseTo(22, 1); // 20 + 2px pad
+    expect(groupEl.getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.yellow);
+
+    // Clicking the rendered overlay preserves exact raw phone locator value
+    page12Slot.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 800,
+        width: 600,
+        height: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    await act(async () => {
+      page12Slot.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, clientX: 50, clientY: 770 }),
+      );
+    });
+    expect(props.onShowAnnotation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        value: phoneHighlight,
+        sectionIndex: 11,
+      }),
+    );
+
+    // Recoloring replaces the overlay in place under the raw locator identity
+    await act(async () => {
+      await viewerRef.current!.deleteAnnotation({ value: phoneHighlight });
+      await viewerRef.current!.addAnnotation({
+        value: phoneHighlight,
+        color: "green",
+        textContent: "Phone highlight text",
+      });
+    });
+    const greenGroup = page12Slot.querySelector<SVGGElement>(".quill-pdf-highlights g")!;
+    expect(greenGroup.getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.green);
+
+    // Deleting removes the overlay cleanly
+    await act(async () => {
+      await viewerRef.current!.deleteAnnotation({ value: phoneHighlight });
+    });
+    expect(page12Slot.querySelector(".quill-pdf-highlights g")).toBeNull();
+
+    // Same-page goTo to a phone highlight stays marked isInitialLayout: true (no needless rewrite)
+    await act(async () => {
+      const ok = await viewerRef.current!.goTo(phoneHighlight);
+      expect(ok).toBe(true);
+    });
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p12",
+        pageInfo: { current: 12, total: 20 },
+        isInitialLayout: true,
+      }),
+    );
+
+    // Malformed iOS locator returns false without relocating
+    const callsBeforeBad = vi.mocked(props.onRelocate).mock.calls.length;
+    await act(async () => {
+      const ok = await viewerRef.current!.goTo("pdf:page:12:10,20,0,20");
+      expect(ok).toBe(false);
+    });
+    expect(vi.mocked(props.onRelocate).mock.calls.length).toBe(callsBeforeBad);
+
+    // Deliberate cross-page goTo to an iOS pdf:page locator navigates and writes desktop pdf:v1:p5
+    await act(async () => {
+      const ok = await viewerRef.current!.goTo("pdf:page:5");
+      expect(ok).toBe(true);
+    });
+    const relocateCalls = vi.mocked(props.onRelocate).mock.calls;
+    const lastCall = relocateCalls[relocateCalls.length - 1]?.[0];
+    expect(lastCall).toEqual(
+      expect.objectContaining({
+        cfi: "pdf:v1:p5",
+        pageInfo: { current: 5, total: 20 },
+      }),
+    );
+    expect(lastCall?.isInitialLayout).toBeUndefined();
+  });
+
+  it("skips clamped boundary prev/next steps without emitting a writable relocation or cancelling a pending boundary step, then allows a real turn", async () => {
+    const mock = createMockPdf({
+      numPages: 3,
+      pageSize: () => ({ width: 600, height: 800 }),
+      deferGetPages: [3],
+    });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      initialCfi: "pdf:page:1",
+      initialProgress: 100,
+      readingMode: "paginated",
+      zoom: "fit",
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+
+    await act(async () => {
+      root.render(<PdfViewer ref={viewerRef} {...props} />);
+    });
+    await flushAsync();
+
+    // Initial open on page 1 is marked isInitialLayout: true.
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p1",
+        pageInfo: { current: 1, total: 3 },
+        isInitialLayout: true,
+      }),
+    );
+
+    // Clamped prev() at page 1 must emit ZERO relocations (no phantom rewrite of pdf:page:1).
+    vi.mocked(props.onRelocate).mockClear();
+    await act(async () => {
+      await viewerRef.current!.prev();
+    });
+    await flushAsync();
+    expect(props.onRelocate).not.toHaveBeenCalled();
+
+    const lastRelocatePayload = () => {
+      const calls = vi.mocked(props.onRelocate).mock.calls;
+      return calls[calls.length - 1]?.[0];
+    };
+
+    // Real next() from page 1 -> page 2 succeeds as a normal writable turn.
+    await act(async () => {
+      await viewerRef.current!.next();
+    });
+    await flushAsync();
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p2",
+        pageInfo: { current: 2, total: 3 },
+      }),
+    );
+    expect(lastRelocatePayload()?.isInitialLayout).toBeUndefined();
+
+    // Start a real next() to the last boundary (page 3, deferred probe), then press next() again
+    // while in flight: the clamped extra next() must NOT cancel the pending step to page 3!
+    vi.mocked(props.onRelocate).mockClear();
+    let stepTo3!: Promise<void>;
+    await act(async () => {
+      stepTo3 = viewerRef.current!.next();
+      await viewerRef.current!.next();
+    });
+    expect(props.onRelocate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      mock.pendingGetPages.get(3)!.resolve();
+      await stepTo3;
+    });
+    await flushAsync();
+    expect(props.onRelocate).toHaveBeenCalledTimes(1);
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p3",
+        pageInfo: { current: 3, total: 3 },
+      }),
+    );
+    expect(lastRelocatePayload()?.isInitialLayout).toBeUndefined();
+
+    // Clamped next() on the last page (page 3) emits ZERO relocations.
+    vi.mocked(props.onRelocate).mockClear();
+    await act(async () => {
+      await viewerRef.current!.next();
+    });
+    await flushAsync();
+    expect(props.onRelocate).not.toHaveBeenCalled();
+
+    // Real prev() back from page 3 -> page 2 still emits a normal writable turn.
+    await act(async () => {
+      await viewerRef.current!.prev();
+    });
+    await flushAsync();
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p2",
+        pageInfo: { current: 2, total: 3 },
+      }),
+    );
+    expect(lastRelocatePayload()?.isInitialLayout).toBeUndefined();
+  });
 });

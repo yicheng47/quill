@@ -37,11 +37,22 @@ export interface ViewportPointConverter {
 }
 
 const PDF_V1_PREFIX = "pdf:v1:";
+const PDF_IOS_PAGE_PREFIX = "pdf:page:";
 const PDF_PAGE_RE = /^pdf:v1:p([1-9]\d*)$/;
 const PDF_RANGE_RE = /^pdf:v1:p([1-9]\d*)(?:-([1-9]\d*))?;r=(.+)$/;
+const PDF_IOS_PAGE_RE = /^pdf:page:([1-9]\d*)$/;
+const PDF_IOS_RECT_RE = /^pdf:page:([1-9]\d*):(.+)$/;
 const LEGACY_EPUBCFI_RE = /^epubcfi\(\/6\/(\d+)(?:\[[^\]]*\])?(?:!\/.+)?\)$/;
 const LEGACY_PAGE_RE = /^(?:page:)?(\d+)$/i;
 const COORD_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function isSafeCoord(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+}
+
+function normalizeZero(value: number): number {
+  return Object.is(value, -0) ? 0 : value;
+}
 
 function roundCoord(value: number): number {
   const rounded = Math.round(value * 100) / 100;
@@ -331,16 +342,16 @@ export function parsePdfLocator(raw: string): ParsedPdfLocator | null {
         if (!parts.every((part) => COORD_RE.test(part))) return null;
         const [x1, y1, x2, y2] = parts.map(Number);
         if (
-          !Number.isFinite(x1) ||
-          !Number.isFinite(y1) ||
-          !Number.isFinite(x2) ||
-          !Number.isFinite(y2) ||
+          !isSafeCoord(x1) ||
+          !isSafeCoord(y1) ||
+          !isSafeCoord(x2) ||
+          !isSafeCoord(y2) ||
           x2 <= x1 ||
           y2 <= y1
         ) {
           return null;
         }
-        rects.push([x1, y1, x2, y2]);
+        rects.push([normalizeZero(x1), normalizeZero(y1), normalizeZero(x2), normalizeZero(y2)]);
       }
 
       if (rects.length === 0) return null;
@@ -353,6 +364,52 @@ export function parsePdfLocator(raw: string): ParsedPdfLocator | null {
       return null;
     }
     return { kind: "range", startPage, endPage, pages };
+  }
+
+  // Read-side interop for iOS PDF locators (`pdf:page:<1-based-page>` and
+  // `pdf:page:<1-based-page>:<x>,<y>,<width>,<height>` in PDF user space).
+  if (raw.startsWith(PDF_IOS_PAGE_PREFIX)) {
+    const pageMatch = PDF_IOS_PAGE_RE.exec(raw);
+    if (pageMatch) {
+      const page = Number.parseInt(pageMatch[1], 10);
+      if (!Number.isSafeInteger(page) || page < 1) return null;
+      return { kind: "page", page };
+    }
+
+    const rectMatch = PDF_IOS_RECT_RE.exec(raw);
+    if (!rectMatch) return null;
+
+    const page = Number.parseInt(rectMatch[1], 10);
+    if (!Number.isSafeInteger(page) || page < 1) return null;
+
+    const parts = rectMatch[2].split(",");
+    if (parts.length !== 4 || !parts.every((part) => COORD_RE.test(part))) {
+      return null;
+    }
+    const [rawX, rawY, rawWidth, rawHeight] = parts.map(Number);
+    if (
+      !isSafeCoord(rawX) ||
+      !isSafeCoord(rawY) ||
+      !isSafeCoord(rawWidth) ||
+      !isSafeCoord(rawHeight) ||
+      rawWidth <= 0 ||
+      rawHeight <= 0
+    ) {
+      return null;
+    }
+    const x1 = normalizeZero(rawX);
+    const y1 = normalizeZero(rawY);
+    const x2 = normalizeZero(x1 + rawWidth);
+    const y2 = normalizeZero(y1 + rawHeight);
+    if (!isSafeCoord(x2) || !isSafeCoord(y2) || x2 <= x1 || y2 <= y1) {
+      return null;
+    }
+    return {
+      kind: "range",
+      startPage: page,
+      endPage: page,
+      pages: [{ page, rects: [[x1, y1, x2, y2]] }],
+    };
   }
 
   const cfiMatch = LEGACY_EPUBCFI_RE.exec(raw);
@@ -385,15 +442,19 @@ export function getPdfLocatorRectsForPage(
   return entry ? entry.rects : [];
 }
 
+function isExplicitPdfLocator(raw: string): boolean {
+  return raw.startsWith(PDF_V1_PREFIX) || raw.startsWith(PDF_IOS_PAGE_PREFIX);
+}
+
 /**
  * Compare two saved bookmark/location identifiers: exact string equality for all
- * formats, plus page-level equivalence whenever either locator uses `pdf:v1:`
- * (so legacy PDF bookmarks like `epubcfi(/6/10)` or `page:4` match `pdf:v1:p5`
- * without altering exact EPUB CFI matching).
+ * formats, plus page-level equivalence whenever either locator is an explicit
+ * PDF locator (`pdf:v1:` or iOS `pdf:page:`), so phone and legacy PDF bookmarks
+ * match desktop `pdf:v1:p<n>` without altering exact EPUB CFI matching.
  */
 export function isSamePdfPageLocator(a: string, b: string): boolean {
   if (a === b) return true;
-  if (!isPdfV1Locator(a) && !isPdfV1Locator(b)) return false;
+  if (!isExplicitPdfLocator(a) && !isExplicitPdfLocator(b)) return false;
   const parsedA = parsePdfLocator(a);
   const parsedB = parsePdfLocator(b);
   if (!parsedA || !parsedB) return false;

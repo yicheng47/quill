@@ -1786,6 +1786,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                         let retired = delete_staged_rows_in_tx(tx, &token.destination)
                             .map_err(|e| AppError::Other(e.to_string()))?;
 
+                        let before_snapshot = load_replica_state_on(tx)?;
                         for branch in &direct_branches {
                             merge_remote_branch_in_tx(tx, &token.destination, branch, tx_now)
                                 .map_err(|e| AppError::Other(e.to_string()))?;
@@ -1829,9 +1830,14 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                         }
 
                         let projection = current_local.project();
-                        let apply_res =
+                        let mut apply_res =
                             apply_projection_in_tx(tx, &current_local, &projection, tx_now)
                                 .map_err(|e| AppError::Other(e.to_string()))?;
+                        collect_causal_diff_affected(
+                            &before_snapshot,
+                            &current_local,
+                            &mut apply_res.affected,
+                        );
                         persist_peer_decisions_receipts_in_tx(
                             tx,
                             &token.destination,
@@ -2071,6 +2077,7 @@ fn commit_receive_in_tx(
 
     // Merge prior-writer branches first (preserving their verified remote
     // blobs, receipts, and receive identity inside this same transaction).
+    let before_snapshot = current_local_initial.clone();
     for branch in prior_writer_branches {
         merge_remote_branch_in_tx(&tx, &token.destination, branch, now)?;
         persist_verified_branch_receive_state_in_tx(&tx, &token.destination, branch, now)?;
@@ -2095,7 +2102,8 @@ fn commit_receive_in_tx(
     }
 
     let projection = current_local.project();
-    let apply_res = apply_projection_in_tx(&tx, &current_local, &projection, now)?;
+    let mut apply_res = apply_projection_in_tx(&tx, &current_local, &projection, now)?;
+    collect_causal_diff_affected(&before_snapshot, &current_local, &mut apply_res.affected);
     persist_peer_decisions_receipts_in_tx(&tx, &token.destination, decisions, now)?;
 
     let adjusted_assets = adjust_assets_for_racing_local_imports(&projection, local_assets);
@@ -2135,6 +2143,113 @@ fn commit_receive_in_tx(
     check_not_aborted(abort_flag)?;
     tx.commit()?;
     Ok((apply_res, queued, retired_downloads))
+}
+
+/// Record entity IDs whose causal sync record changed during merge even when
+/// the projected scalar winner in visible SQLite tables stayed identical (e.g.
+/// an alternate reading position, competing note text, or deletion-survival
+/// conflict arrived or resolved).
+fn collect_causal_diff_affected(
+    before: &ReplicaState,
+    after: &ReplicaState,
+    affected: &mut AffectedIds,
+) {
+    for id in before.books.keys().chain(after.books.keys()) {
+        if before.books.get(id) != after.books.get(id) {
+            affected.book_ids.insert(id.clone());
+        }
+    }
+    for book_id in before
+        .reading_states
+        .keys()
+        .chain(after.reading_states.keys())
+    {
+        if before.reading_states.get(book_id) != after.reading_states.get(book_id) {
+            affected.book_ids.insert(book_id.clone());
+        }
+    }
+    for id in before.highlights.keys().chain(after.highlights.keys()) {
+        if before.highlights.get(id) != after.highlights.get(id) {
+            affected.highlight_ids.insert(id.clone());
+            if let Some(hl) = after.highlights.get(id).or_else(|| before.highlights.get(id)) {
+                affected.book_ids.insert(hl.book_id.clone());
+            }
+        }
+    }
+    for id in before.bookmarks.keys().chain(after.bookmarks.keys()) {
+        if before.bookmarks.get(id) != after.bookmarks.get(id) {
+            affected.bookmark_ids.insert(id.clone());
+            if let Some(bm) = after.bookmarks.get(id).or_else(|| before.bookmarks.get(id)) {
+                affected.book_ids.insert(bm.book_id.clone());
+            }
+        }
+    }
+    for id in before.vocab_words.keys().chain(after.vocab_words.keys()) {
+        if before.vocab_words.get(id) != after.vocab_words.get(id) {
+            affected.vocab_ids.insert(id.clone());
+            if let Some(vw) = after
+                .vocab_words
+                .get(id)
+                .or_else(|| before.vocab_words.get(id))
+            {
+                affected.book_ids.insert(vw.book_id.clone());
+            }
+        }
+    }
+    for id in before.collections.keys().chain(after.collections.keys()) {
+        if before.collections.get(id) != after.collections.get(id) {
+            affected.collection_ids.insert(id.clone());
+        }
+    }
+    for cid in before
+        .collection_memberships
+        .keys()
+        .chain(after.collection_memberships.keys())
+    {
+        let before_map = before.collection_memberships.get(cid);
+        let after_map = after.collection_memberships.get(cid);
+        if before_map != after_map {
+            affected.collection_ids.insert(cid.clone());
+            let empty = BTreeMap::new();
+            let bm = before_map.unwrap_or(&empty);
+            let am = after_map.unwrap_or(&empty);
+            for bid in bm.keys().chain(am.keys()) {
+                if bm.get(bid) != am.get(bid) {
+                    affected.book_ids.insert(bid.clone());
+                }
+            }
+        }
+    }
+    for id in before.chats.keys().chain(after.chats.keys()) {
+        if before.chats.get(id) != after.chats.get(id) {
+            affected.chat_ids.insert(id.clone());
+            if let Some(chat) = after.chats.get(id).or_else(|| before.chats.get(id)) {
+                affected.book_ids.insert(chat.book_id.clone());
+            }
+        }
+    }
+    for id in before
+        .chat_messages
+        .keys()
+        .chain(after.chat_messages.keys())
+    {
+        if before.chat_messages.get(id) != after.chat_messages.get(id) {
+            if let Some(msg) = after
+                .chat_messages
+                .get(id)
+                .or_else(|| before.chat_messages.get(id))
+            {
+                affected.chat_ids.insert(msg.chat_id.clone());
+                if let Some(chat) = after
+                    .chats
+                    .get(&msg.chat_id)
+                    .or_else(|| before.chats.get(&msg.chat_id))
+                {
+                    affected.book_ids.insert(chat.book_id.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Also record verified remote blob metadata in `sync_known_remote_blobs` inside
