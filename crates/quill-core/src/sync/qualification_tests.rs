@@ -2810,3 +2810,2638 @@ async fn m6_reader_locator_interop_epub_pdf_multipage_bookmarks_recolor_missing_
     core_a2.shutdown();
     core_b2.shutdown();
 }
+
+// =============================================================================
+// 6. SYN-08 Regression: Synthetic Harness One-Click Retry Flow (with possible
+//    250ms harness.json observer wakeup; strict zero-callback worker timer
+//    proof is in test 6b below)
+// =============================================================================
+
+#[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+#[tokio::test]
+async fn m6_syn08_synthetic_one_click_retry_and_still_open_reader() {
+    use crate::sync::reconcile::{load_download_queue, AssetKind, DownloadStatus};
+    use crate::sync::test_harness::{
+        SYNTHETIC_HARNESS_AUDIT_FILE, SYNTHETIC_HARNESS_CONFIG_FILE,
+        SYNTHETIC_HARNESS_CONTAINER_DIR, SYNTHETIC_HARNESS_DIR_NAME, SYNTHETIC_HARNESS_MARKER,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let profile_a = tmp.path().join("syn08-mac-a");
+    let profile_b = tmp.path().join("syn08-mac-b");
+    let harness_a = profile_a.join("appdata").join(SYNTHETIC_HARNESS_DIR_NAME);
+    let harness_b = profile_b.join("appdata").join(SYNTHETIC_HARNESS_DIR_NAME);
+    let docs_a = harness_a.join(SYNTHETIC_HARNESS_CONTAINER_DIR).join("Documents");
+    let docs_b = harness_b.join(SYNTHETIC_HARNESS_CONTAINER_DIR).join("Documents");
+    fs::create_dir_all(&docs_a).unwrap();
+    fs::create_dir_all(&docs_b).unwrap();
+
+    let write_cfg = |harness: &Path, val: serde_json::Value| {
+        let cfg_path = harness.join(SYNTHETIC_HARNESS_CONFIG_FILE);
+        let tmp_path = harness.join(format!("{SYNTHETIC_HARNESS_CONFIG_FILE}.tmp"));
+        fs::write(&tmp_path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+        fs::rename(&tmp_path, &cfg_path).unwrap();
+    };
+
+    write_cfg(
+        &harness_a,
+        json!({
+            "marker": SYNTHETIC_HARNESS_MARKER,
+            "accountId": "synth-syn08-acct",
+            "autoConfirmUploads": true,
+            "autoMaterializeOnDownload": true,
+            "listingComplete": true
+        }),
+    );
+
+    // Mac A imports a PDF with an explicit cover and saves page 12 position.
+    let (_ha, core_a) = boot_disposable_core(&profile_a);
+    core_a
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    // First connect Mac A and Mac B on a shared library with one seed EPUB so
+    // Mac B's worker is active (matching live SYN-08 where an active device
+    // receives a new interrupted PDF under low-space + evicted-hold faults).
+    let seed_epub = tmp.path().join("syn08-seed.epub");
+    fs::write(
+        &seed_epub,
+        make_valid_epub_bytes("SYN08 Seed Book", "Seed Author", false),
+    )
+    .unwrap();
+    let _seed_book =
+        commands::books::import_book(&core_a, seed_epub.to_string_lossy().into_owned()).unwrap();
+
+    let check_a: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_a), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let prev_a = check_a.preview.unwrap();
+    let lib_id = prev_a.library_id.clone().unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_a),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_a.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = sync_now_settled(Arc::clone(&core_a)).await;
+    let st_a0 = wait_settled_status(Arc::clone(&core_a), "up_to_date").await;
+    assert_eq!(st_a0.state, "up_to_date");
+
+    copy_dir_recursive(&docs_a, &docs_b);
+    write_cfg(
+        &harness_b,
+        json!({
+            "marker": SYNTHETIC_HARNESS_MARKER,
+            "accountId": "synth-syn08-acct",
+            "autoConfirmUploads": true,
+            "autoMaterializeOnDownload": true,
+            "listingComplete": true
+        }),
+    );
+
+    let (hb, core_b) = boot_disposable_core(&profile_b);
+    core_b
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let check_b: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let prev_b = check_b.preview.unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_b.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = sync_now_settled(Arc::clone(&core_b)).await;
+    let st_b0 = wait_settled_status(Arc::clone(&core_b), "up_to_date").await;
+    assert_eq!(st_b0.state, "up_to_date");
+
+    // Now Mac A imports a PDF (PDFium renders its cover automatically), saves
+    // page 12, and syncs.
+    let pdf_bytes = make_valid_pdf_bytes("SYN08 Interrupted PDF", 15);
+    let pdf_digest = Sha256Digest::from_bytes(&pdf_bytes);
+    let pdf_src = tmp.path().join("syn08-source.pdf");
+    fs::write(&pdf_src, &pdf_bytes).unwrap();
+    let pdf_book =
+        commands::books::import_book(&core_a, pdf_src.to_string_lossy().into_owned()).unwrap();
+    let cover_bytes: Vec<u8> = core_a
+        .db
+        .reader()
+        .query_row(
+            "SELECT cover_data FROM books WHERE id = ?1",
+            params![pdf_book.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!cover_bytes.is_empty(), "imported PDF must have cover bytes");
+    let cover_digest = Sha256Digest::from_bytes(&cover_bytes);
+    commands::books::update_reading_progress(
+        &core_a,
+        pdf_book.id.clone(),
+        42,
+        Some("pdf:v1:p12".into()),
+        false,
+    )
+    .unwrap();
+    let _ = sync_now_settled(Arc::clone(&core_a)).await;
+    let st_a = wait_settled_status(Arc::clone(&core_a), "up_to_date").await;
+    assert_eq!(st_a.state, "up_to_date");
+
+    // Copy A's updated container to B, evict BOTH PDF and cover, enforce
+    // 1-byte disk space and hold downloads (`autoMaterializeOnDownload: false`).
+    copy_dir_recursive(&docs_a, &docs_b);
+    let lib_parsed = LibraryId::parse(&lib_id).unwrap();
+    let pdf_blob_rel = format!(
+        "Documents/{}",
+        ObjectKey::blob(lib_parsed.clone(), pdf_digest.clone()).as_str()
+    );
+    let cover_blob_rel = format!("Documents/{}", ObjectKey::blob(lib_parsed, cover_digest).as_str());
+    write_cfg(
+        &harness_b,
+        json!({
+            "marker": SYNTHETIC_HARNESS_MARKER,
+            "accountId": "synth-syn08-acct",
+            "autoConfirmUploads": true,
+            "autoMaterializeOnDownload": false,
+            "listingComplete": true,
+            "availableDiskBytes": 1,
+            "evictedPaths": [pdf_blob_rel, cover_blob_rel]
+        }),
+    );
+    let _ = sync_now_settled(Arc::clone(&core_b)).await;
+
+    // 1. Low disk space surfaces honestly as `low_space` (never `unavailable` or `downloading`).
+    let open_low: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!open_low.opened);
+    assert_eq!(open_low.book_availability, "low_space");
+    assert_eq!(open_low.error_code.as_deref(), Some("low_disk_space"));
+
+    // 2. Lift disk limit and unhold ONLY cover while PDF stays evicted + held:
+    //    independent cover installs while PDF remains visibly `downloading`.
+    write_cfg(
+        &harness_b,
+        json!({
+            "marker": SYNTHETIC_HARNESS_MARKER,
+            "accountId": "synth-syn08-acct",
+            "autoConfirmUploads": true,
+            "autoMaterializeOnDownload": false,
+            "listingComplete": true,
+            "evictedPaths": [pdf_blob_rel]
+        }),
+    );
+    let _ = dispatch(
+        Arc::clone(&core_b),
+        "library_sync_retry",
+        "{}",
+    )
+    .await
+    .unwrap();
+    let open_cover_ready: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!open_cover_ready.opened);
+    assert_eq!(
+        open_cover_ready.cover_availability, "ready",
+        "independent cover must recover while PDF stays held"
+    );
+    assert_eq!(
+        open_cover_ready.book_availability, "downloading",
+        "acknowledged held placeholder must stay visibly pending (not Download failed)"
+    );
+    assert!(open_cover_ready.error_code.is_none());
+
+    // 3. Release the PDF hold (`autoMaterializeOnDownload: true` — NO file event!).
+    //    Issue ONE single `library_sync_retry_book` click.
+    write_cfg(
+        &harness_b,
+        json!({
+            "marker": SYNTHETIC_HARNESS_MARKER,
+            "accountId": "synth-syn08-acct",
+            "autoConfirmUploads": true,
+            "autoMaterializeOnDownload": true,
+            "listingComplete": true,
+            "evictedPaths": [pdf_blob_rel]
+        }),
+    );
+    hb.events.lock().unwrap().clear();
+
+    let st_after_one_click: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_retry_book",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Immediately after the single Retry click (before the ~500ms bounded re-check
+    // completes, or if it already installed), the book MUST NEVER be shown as
+    // `failed` / Download failed!
+    assert!(
+        st_after_one_click
+            .connected_library
+            .as_ref()
+            .unwrap()
+            .failed_downloads
+            .is_empty(),
+        "single Retry must not classify acknowledged placeholder wait as failed_downloads: {:?}",
+        st_after_one_click.connected_library
+    );
+    let open_after_click: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        open_after_click.book_availability == "downloading"
+            || open_after_click.book_availability == "ready",
+        "immediately after 1 Retry, reader must stay visibly pending or ready, got {:?}",
+        open_after_click
+    );
+    if !open_after_click.opened {
+        let active_b = crate::sync::publish::load_active_destination(&core_b.db)
+            .unwrap()
+            .unwrap();
+        let queue_after_click = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        // If still queued (has not drained yet on a fast observer/timer wakeup),
+        // it may be `Pending` or `InProgress`, NEVER `Failed`. Strict
+        // zero-callback `Pending` observation is tested in test 6b below.
+        if let Some(pdf_row) = queue_after_click
+            .iter()
+            .find(|e| e.book_id == pdf_book.id && e.asset_kind == AssetKind::BookFile)
+        {
+            assert_ne!(
+                pdf_row.status,
+                DownloadStatus::Failed,
+                "post-Retry row must not fail during acknowledged wait: {pdf_row:?}"
+            );
+            if pdf_row.status == DownloadStatus::Pending {
+                assert!(pdf_row.next_retry_at.is_some());
+            }
+        }
+    }
+
+    // With one Retry click (no second click; either bounded worker re-check or
+    // synthetic harness.json observer wakeup may run), wait until BOTH status is
+    // `up_to_date` with 0 pending downloads AND `sync:library-updated`
+    // (`bookFileIds`) has been observed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_file_updated_event = false;
+    loop {
+        {
+            let evs = hb.events.lock().unwrap();
+            if evs.iter().any(|(name, payload)| {
+                name == "sync:library-updated"
+                    && payload
+                        .get("bookFileIds")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(&pdf_book.id)))
+            }) {
+                saw_file_updated_event = true;
+            }
+        }
+        let st_poll: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if st_poll.state == "up_to_date"
+            && st_poll
+                .connected_library
+                .as_ref()
+                .is_some_and(|c| c.pending_downloads == 0)
+            && saw_file_updated_event
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "one-click Retry did not finish installing PDF and emit bookFileIds; last status={st_poll:?} saw_event={saw_file_updated_event}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Reuse `open_after_click` if it already opened on a fast wakeup so we
+    // never leave a duplicate reading session UUID open!
+    let open_resumed: OpenReadingSessionResult = if open_after_click.opened {
+        open_after_click
+    } else {
+        serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_b),
+                "sync_open_reading_session",
+                &json!({ "bookId": pdf_book.id }).to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(open_resumed.opened);
+    assert_eq!(open_resumed.book_availability, "ready");
+    assert_eq!(open_resumed.cover_availability, "ready");
+    assert_eq!(
+        open_resumed
+            .position
+            .as_ref()
+            .and_then(|p| p.locator.as_deref()),
+        Some("pdf:v1:p12")
+    );
+    let installed_pdf_path = core_b
+        .local_dir
+        .join(commands::books::get_book(&core_b, pdf_book.id.clone()).unwrap().file_path);
+    assert_eq!(
+        Sha256Digest::from_bytes(&fs::read(&installed_pdf_path).unwrap()),
+        pdf_digest
+    );
+
+    // Audit check: bounded start_downloading count (no busy loop).
+    let audit_text = fs::read_to_string(harness_b.join(SYNTHETIC_HARNESS_AUDIT_FILE)).unwrap();
+    let pdf_start_downloads = audit_text
+        .lines()
+        .filter(|l| l.contains("\"op\":\"start_downloading\"") && l.contains(&pdf_blob_rel))
+        .count();
+    assert!(
+        (1..=3).contains(&pdf_start_downloads),
+        "bounded placeholder wait must not busy-loop start_downloading (got {pdf_start_downloads})"
+    );
+
+    // 4. Closed-reader safety: close the reading session cleanly and assert
+    //    zero active reading sessions remain on background arrival of a second
+    //    book (frontend unmount/unsubscribe is also verified in Reader.test.tsx).
+    let session_id = open_resumed.session_id.expect("opened session id");
+    let _ = dispatch(
+        Arc::clone(&core_b),
+        "sync_close_reading_session",
+        &json!({ "sessionId": session_id }).to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        core_b.reading_sessions.lock().unwrap().is_empty(),
+        "closing the reading session must leave zero active sessions"
+    );
+    let second_pdf = tmp.path().join("syn08-second.pdf");
+    fs::write(&second_pdf, make_valid_pdf_bytes("SYN08 Closed Reader Second", 3)).unwrap();
+    let book2 =
+        commands::books::import_book(&core_a, second_pdf.to_string_lossy().into_owned()).unwrap();
+    let _ = sync_now_settled(Arc::clone(&core_a)).await;
+    let _ = wait_settled_status(Arc::clone(&core_a), "up_to_date").await;
+    copy_dir_recursive(&docs_a, &docs_b);
+    let _ = sync_now_settled(Arc::clone(&core_b)).await;
+    let st_b2 = wait_settled_status(Arc::clone(&core_b), "up_to_date").await;
+    assert_eq!(st_b2.state, "up_to_date");
+    assert!(commands::books::get_book(&core_b, book2.id).is_ok());
+    assert!(
+        core_b.reading_sessions.lock().unwrap().is_empty(),
+        "background download arrival must NOT reopen a closed reading session"
+    );
+
+    core_a.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 6b. SYN-08 Regression: Deterministic Worker Bounded Placeholder Re-check
+//     Without Any Observer Callback, File Event, or Second Retry Click
+// =============================================================================
+
+#[tokio::test]
+async fn m6_syn08_worker_bounded_placeholder_recheck_without_callback_or_second_retry() {
+    use crate::sync::publish::load_active_destination;
+    use crate::sync::reconcile::{load_download_queue, AssetKind, DownloadStatus};
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-syn08-worker")).unwrap();
+    let backend_a = container.device_backend(Some(SimulatedAccountToken::new("acct-w08", 1)));
+    let backend_b = container.device_backend(Some(SimulatedAccountToken::new("acct-w08", 2)));
+
+    let (_ha, core_a) = boot_disposable_core(&tmp.path().join("dev-w-a"));
+    let (hb, core_b) = boot_disposable_core(&tmp.path().join("dev-w-b"));
+    core_a
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_a), Some(false));
+    core_b
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_b), Some(false));
+    // Long 60s ordinary periodic sweep proves the install happens on the
+    // bounded ~500ms placeholder timer, NOT the 60s ordinary periodic sweep!
+    core_a
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    core_b
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+
+    let seed_epub = tmp.path().join("w08-seed.epub");
+    fs::write(
+        &seed_epub,
+        make_valid_epub_bytes("W08 Seed", "Author", false),
+    )
+    .unwrap();
+    let _ = commands::books::import_book(&core_a, seed_epub.to_string_lossy().into_owned()).unwrap();
+
+    let chk_a: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_a), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let prev_a = chk_a.preview.unwrap();
+    let lib_id = prev_a.library_id.clone().unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_a),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_a.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&core_a)).await;
+    publish_and_confirm_all(&core_a, &container);
+
+    let chk_b: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk_b.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&core_b)).await;
+    publish_and_confirm_all(&core_b, &container);
+
+    // Mac A imports PDF + saves page 12 and publishes.
+    let pdf_bytes = make_valid_pdf_bytes("W08 Timer PDF", 15);
+    let pdf_digest = Sha256Digest::from_bytes(&pdf_bytes);
+    let pdf_src = tmp.path().join("w08.pdf");
+    fs::write(&pdf_src, &pdf_bytes).unwrap();
+    let pdf_book =
+        commands::books::import_book(&core_a, pdf_src.to_string_lossy().into_owned()).unwrap();
+    commands::books::update_reading_progress(
+        &core_a,
+        pdf_book.id.clone(),
+        55,
+        Some("pdf:v1:p12".into()),
+        false,
+    )
+    .unwrap();
+    publish_and_confirm_all(&core_a, &container);
+
+    // Evict and hold the PDF on Mac B (no observer callback will fire!).
+    let lib_parsed = LibraryId::parse(&lib_id).unwrap();
+    let pdf_key = ObjectKey::blob(lib_parsed, pdf_digest.clone());
+    backend_b.set_auto_materialize_on_download(false);
+    backend_b.mark_evicted(&pdf_key);
+
+    // Single pass discovers metadata, requests download, and keeps the book
+    // visibly Pending (`downloading`) with a scheduled bounded re-check.
+    let _ = assert_flush_completed(
+        core_b.sync_worker.flush_now(Duration::from_secs(10), false),
+        "held PDF initial pass",
+    );
+    let active_b = load_active_destination(&core_b.db).unwrap().unwrap();
+    let q_held = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+    let pdf_row = q_held
+        .iter()
+        .find(|e| e.book_id == pdf_book.id && e.asset_kind == AssetKind::BookFile)
+        .expect("held PDF must remain queued");
+    assert_eq!(pdf_row.status, DownloadStatus::Pending);
+    assert!(pdf_row.next_retry_at.is_some());
+
+    let open_waiting: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!open_waiting.opened);
+    assert_eq!(open_waiting.book_availability, "downloading");
+    assert!(open_waiting.error_code.is_none());
+
+    // Materialize the blob directly WITHOUT emitting any observer callback,
+    // WITHOUT calling `flush_now`, and WITHOUT a second Retry!
+    hb.events.lock().unwrap().clear();
+    let released_at = Instant::now();
+    backend_b.materialize_download(&pdf_key);
+
+    // The worker's own bounded placeholder re-check timer must wake well
+    // ahead of the 60s `periodic_interval`, verify SHA-256, install the PDF,
+    // and emit `sync:library-updated` with `bookFileIds`!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_file_event = false;
+    loop {
+        {
+            let evs = hb.events.lock().unwrap();
+            if evs.iter().any(|(name, payload)| {
+                name == "sync:library-updated"
+                    && payload
+                        .get("bookFileIds")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(&pdf_book.id)))
+            }) {
+                saw_file_event = true;
+            }
+        }
+        let q_now = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        if saw_file_event
+            && q_now
+                .iter()
+                .all(|e| !(e.book_id == pdf_book.id && e.asset_kind == AssetKind::BookFile))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker bounded placeholder re-check timer did not install materialized PDF without a callback"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        released_at.elapsed() < Duration::from_secs(5),
+        "must complete via bounded placeholder timer, not 60s periodic sweep"
+    );
+    assert_eq!(
+        core_b.sync_worker.status().last_trigger.as_deref(),
+        Some("periodic"),
+        "bounded placeholder re-check runs on the worker's Periodic trigger"
+    );
+
+    let open_ready: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(open_ready.opened);
+    assert_eq!(open_ready.book_availability, "ready");
+    assert_eq!(
+        open_ready
+            .position
+            .as_ref()
+            .and_then(|p| p.locator.as_deref()),
+        Some("pdf:v1:p12")
+    );
+    let installed_path = core_b
+        .local_dir
+        .join(commands::books::get_book(&core_b, pdf_book.id.clone()).unwrap().file_path);
+    assert_eq!(
+        Sha256Digest::from_bytes(&fs::read(&installed_path).unwrap()),
+        pdf_digest
+    );
+
+    core_a.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 7. SYN-08 Regression: Deterministic Bounded Backoff, Persistent Failure,
+//    Real Errors (Low Disk, Offline, Quota), Corrupt Bytes, Cancel, & Cover
+// =============================================================================
+
+#[tokio::test]
+async fn m6_syn08_placeholder_backoff_bounds_persistent_failure_real_errors_corrupt_and_cancel() {
+    use crate::sync::publish::load_active_destination;
+    use crate::sync::reconcile::{
+        cancel_download, load_download_queue, retry_download, AssetKind, DownloadStatus,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-syn08")).unwrap();
+    let lib = LibraryId::parse("lib-syn08-det").unwrap();
+    let tok_a = SimulatedAccountToken::new("acct-syn08", 1);
+    let tok_b = SimulatedAccountToken::new("acct-syn08", 2);
+    let backend_a = container.device_backend(Some(tok_a.clone()));
+    let backend_b = container.device_backend(Some(tok_b.clone()));
+
+    let (_ha, core_a) = boot_disposable_core(&tmp.path().join("dev-a"));
+    let (_hb, core_b) = boot_disposable_core(&tmp.path().join("dev-b"));
+    core_a
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_a), Some(false));
+    core_b
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_b), Some(false));
+
+    let pdf_bytes = make_valid_pdf_bytes("SYN08 Deterministic PDF", 15);
+    let pdf_digest = Sha256Digest::from_bytes(&pdf_bytes);
+    let cover_bytes = make_valid_png_bytes(60, 140, 220);
+    let cover_digest = Sha256Digest::from_bytes(&cover_bytes);
+    let pdf_src = tmp.path().join("det.pdf");
+    fs::write(&pdf_src, &pdf_bytes).unwrap();
+    let pdf_book =
+        commands::books::import_book(&core_a, pdf_src.to_string_lossy().into_owned()).unwrap();
+    core_a
+        .db
+        .with_tx(|tx| {
+            tx.execute(
+                "UPDATE books SET cover_data = ?1, cover_path = NULL WHERE id = ?2",
+                params![cover_bytes.as_slice(), pdf_book.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Publish from A directly via IcloudProvider.
+    let consent =
+        IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    capture_initial_library(&core_a.db).unwrap();
+    capture_initial_library(&core_b.db).unwrap();
+    let (token_a, bound_a, resolved_a) = bind_icloud_destination(
+        &core_a.db,
+        &core_a.secrets,
+        backend_a.as_ref(),
+        false,
+        &consent,
+        lib.clone(),
+    )
+    .unwrap();
+    let (token_b, bound_b, resolved_b) = bind_icloud_destination(
+        &core_b.db,
+        &core_b.secrets,
+        backend_b.as_ref(),
+        false,
+        &consent,
+        lib.clone(),
+    )
+    .unwrap();
+    let acct_a_id = token_a.destination.account_id.clone();
+    let acct_b_id = token_b.destination.account_id.clone();
+
+    let mut prov_a = IcloudProvider::new(
+        Arc::clone(&backend_a),
+        resolved_a,
+        lib.clone(),
+        bound_a,
+        tmp.path().join("stage-a"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_a_id.clone()),
+            now_ms: Some(2_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let rep_a_done = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_a_id),
+            now_ms: Some(3_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_a_done.verified_complete);
+
+    let pdf_key = ObjectKey::blob(lib.clone(), pdf_digest);
+    let cover_key = ObjectKey::blob(lib.clone(), cover_digest);
+
+    // Evict ONLY the PDF on B (cover stays materialized) and keep it permanently held.
+    backend_b.set_auto_materialize_on_download(false);
+    backend_b.mark_evicted(&pdf_key);
+
+    let mut prov_b = IcloudProvider::new(
+        Arc::clone(&backend_b),
+        resolved_b,
+        lib.clone(),
+        bound_b,
+        tmp.path().join("stage-b"),
+        IcloudProviderConfig {
+            min_free_space_bytes: 1_024,
+            ..IcloudProviderConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Pass 1 (t = 10_000): cover installs independently; PDF enters bounded pending wait (+500ms).
+    let r1 = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(10_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.downloads.installed_covers, 1);
+    assert_eq!(r1.downloads.installed_books, 0);
+    assert_eq!(r1.downloads.failed, 0);
+    assert_eq!(r1.downloads.pending_placeholders, 1);
+    assert_eq!(r1.downloads.earliest_placeholder_recheck_at, Some(10_500));
+
+    let active_b = load_active_destination(&core_b.db).unwrap().unwrap();
+    let q1 = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+    assert_eq!(q1.len(), 1);
+    assert_eq!(q1[0].status, DownloadStatus::Pending);
+    assert_eq!(q1[0].attempt_count, 1);
+    assert_eq!(q1[0].next_retry_at, Some(10_500));
+    let open1: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open1.book_availability, "downloading");
+    assert_eq!(open1.cover_availability, "ready");
+    assert!(open1.error_code.is_none());
+    let st1: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(st1.connected_library.unwrap().failed_downloads.is_empty());
+
+    // Early RemoteNotification burst (6 unrelated notifications BEFORE
+    // next_retry_at = 10_500): MUST preserve attempt_count = 1 and
+    // next_retry_at = 10_500 instead of burning timeout budget early!
+    for notif_ts in [10_050, 10_100, 10_150, 10_200, 10_250, 10_300] {
+        let r_notif = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut prov_b,
+            ReconcileTrigger::RemoteNotification,
+            &ReconcileOptions {
+                observed_account_id: Some(acct_b_id.clone()),
+                now_ms: Some(notif_ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_notif.downloads.failed, 0);
+        assert_eq!(r_notif.downloads.pending_placeholders, 1);
+        assert_eq!(r_notif.downloads.earliest_placeholder_recheck_at, Some(10_500));
+        let q_n = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        assert_eq!(q_n[0].status, DownloadStatus::Pending);
+        assert_eq!(q_n[0].attempt_count, 1);
+        assert_eq!(q_n[0].next_retry_at, Some(10_500));
+    }
+
+    // Early Periodic pass before next_retry_at (t = 10_350): MUST NOT busy-loop!
+    backend_b.clear_download_requests();
+    let r_early = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(10_350),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_early.downloads.pending_placeholders, 1);
+    assert_eq!(r_early.downloads.earliest_placeholder_recheck_at, Some(10_500));
+    assert!(backend_b.download_requests().is_empty());
+
+    // Passes 2..=5 follow exact exponential bounds [1_000, 2_000, 4_000, 8_000] ms
+    // without issuing duplicate start_downloading calls while AlreadyInFlight.
+    let expected_steps: [(i64, u64, i64); 4] = [
+        (10_500, 2, 11_500),
+        (11_500, 3, 13_500),
+        (13_500, 4, 17_500),
+        (17_500, 5, 25_500),
+    ];
+    for (ts, exp_attempts, exp_next) in expected_steps {
+        let rep = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut prov_b,
+            ReconcileTrigger::Periodic,
+            &ReconcileOptions {
+                observed_account_id: Some(acct_b_id.clone()),
+                now_ms: Some(ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.downloads.failed, 0);
+        assert_eq!(rep.downloads.pending_placeholders, 1);
+        assert_eq!(rep.downloads.earliest_placeholder_recheck_at, Some(exp_next));
+        let q = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        assert_eq!(q[0].status, DownloadStatus::Pending);
+        assert_eq!(q[0].attempt_count, exp_attempts);
+        assert_eq!(q[0].next_retry_at, Some(exp_next));
+    }
+
+    // Pass 6 (t = 25_500): bounded wait exhausted -> promotes honestly to `Failed`!
+    let r_timeout = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(25_500),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_timeout.downloads.failed, 1);
+    assert_eq!(r_timeout.downloads.pending_placeholders, 0);
+    assert_eq!(r_timeout.downloads.earliest_placeholder_recheck_at, None);
+    let q_timeout = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+    assert_eq!(q_timeout[0].status, DownloadStatus::Failed);
+    assert!(q_timeout[0]
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("placeholder_pending_timeout")));
+    let open_timeout: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_timeout.book_availability, "failed");
+    assert_eq!(open_timeout.error_code.as_deref(), Some("unavailable"));
+    let st_timeout: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_timeout.connected_library.unwrap().failed_downloads.len(), 1);
+
+    // Real error 1: Low disk space -> immediate `low_space` (never `downloading`).
+    retry_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap();
+    backend_b.set_available_disk_bytes(Some(100));
+    prov_b.set_force_download_retry(true);
+    let r_low = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(30_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    prov_b.set_force_download_retry(false);
+    assert_eq!(r_low.downloads.failed, 1);
+    assert_eq!(r_low.downloads.pending_placeholders, 0);
+    let open_low: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_low.book_availability, "low_space");
+    assert_eq!(open_low.error_code.as_deref(), Some("low_disk_space"));
+    backend_b.set_available_disk_bytes(Some(100 * 1024 * 1024));
+
+    // Real error 2: Offline -> immediate `offline`.
+    retry_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap();
+    backend_b.set_download_error(&pdf_key, IcloudTransferErrorKind::Offline, "offline");
+    let r_off = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(35_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_off.downloads.failed, 1);
+    let open_off: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_off.book_availability, "offline");
+    assert_eq!(open_off.error_code.as_deref(), Some("offline"));
+
+    // Real error 3: Quota exceeded -> immediate `failed` with `quota_exceeded`.
+    retry_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap();
+    backend_b.set_download_error(
+        &pdf_key,
+        IcloudTransferErrorKind::QuotaExceeded,
+        "quota_exceeded",
+    );
+    let r_quota = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(40_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_quota.downloads.failed, 1);
+    let open_quota: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_quota.book_availability, "failed");
+    assert_eq!(open_quota.error_code.as_deref(), Some("quota_exceeded"));
+    backend_b.clear_download_error(&pdf_key);
+
+    // Real error 4: Corrupt materialized bytes -> verification rejects without installing!
+    let blob_path = container
+        .container_root()
+        .join("Documents")
+        .join(pdf_key.as_str());
+    let mut corrupt_bytes = pdf_bytes.clone();
+    corrupt_bytes[0] ^= 0xFF;
+    fs::write(&blob_path, &corrupt_bytes).unwrap();
+    backend_b.materialize_download(&pdf_key);
+    retry_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap();
+    let r_corrupt = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(45_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_corrupt.downloads.failed, 1);
+    assert_eq!(r_corrupt.downloads.installed_books, 0);
+    let open_corrupt: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_corrupt.book_availability, "failed");
+    assert_eq!(
+        open_corrupt.error_code.as_deref(),
+        Some("verification_failed")
+    );
+
+    // Real cancellation: cancels cleanly and never schedules placeholder re-check.
+    fs::write(&blob_path, &pdf_bytes).unwrap();
+    assert!(cancel_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap());
+    let r_cancel = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(50_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_cancel.downloads.skipped_cancelled, 1);
+    assert_eq!(r_cancel.downloads.earliest_placeholder_recheck_at, None);
+    let open_cancel: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(open_cancel.book_availability, "disconnected");
+
+    // Clean recovery after restoring valid bytes and retrying; also verify
+    // independent evicted cover stays `downloading` without blocking a valid book.
+    retry_download(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &pdf_book.id,
+        AssetKind::BookFile,
+    )
+    .unwrap();
+    let r_ok = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id.clone()),
+            now_ms: Some(55_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_ok.downloads.installed_books, 1);
+    assert!(r_ok.verified_complete);
+
+    // Clear local cover and evict cover blob -> book remains `ready` & openable
+    // while cover waits independently as `downloading`.
+    core_b
+        .db
+        .with_tx(|tx| {
+            tx.execute(
+                "UPDATE books SET cover_data = NULL, cover_path = NULL WHERE id = ?1",
+                params![pdf_book.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    backend_b.set_auto_materialize_on_download(false);
+    backend_b.mark_evicted(&cover_key);
+    let r_cov_wait = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Repair,
+        &ReconcileOptions {
+            observed_account_id: Some(acct_b_id),
+            now_ms: Some(60_000),
+            force_retry_failed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r_cov_wait.downloads.pending_placeholders, 1);
+    assert_eq!(r_cov_wait.downloads.failed, 0);
+    let open_cov_wait: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": pdf_book.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(open_cov_wait.opened);
+    assert_eq!(open_cov_wait.book_availability, "ready");
+    assert_eq!(open_cov_wait.cover_availability, "downloading");
+
+    // Acknowledged-but-not-yet-downloading startup grace: a backend whose
+    // `start_downloading` returns `Ok(())` without immediately flipping
+    // `is_downloading = true` (and with `downloading_error = None`) stays
+    // `AlreadyInFlight` during the 3s startup grace window, then reaps honestly
+    // once the grace expires!
+    {
+        use crate::sync::icloud::{
+            resolve_icloud_container, DownloadScheduleDecision, IcloudError, IcloudSystemBackend,
+            ListingResult, UbiquitousItemState,
+        };
+        use std::sync::atomic::AtomicI64;
+
+        struct LaggingStartBackend {
+            inner: Arc<crate::sync::icloud::simulated_backend::InjectedIcloudBackend>,
+        }
+        impl IcloudSystemBackend for LaggingStartBackend {
+            fn resolve_container_root(
+                &self,
+                is_dev: bool,
+                consent: &IcloudConsent,
+                timeout: Duration,
+            ) -> Result<std::path::PathBuf, IcloudError> {
+                self.inner.resolve_container_root(is_dev, consent, timeout)
+            }
+            fn current_account_token(
+                &self,
+            ) -> Result<Option<Arc<dyn crate::sync::icloud::OpaqueAccountToken>>, IcloudError>
+            {
+                self.inner.current_account_token()
+            }
+            fn unarchive_account_token(
+                &self,
+                archived_bytes: &[u8],
+            ) -> Result<Arc<dyn crate::sync::icloud::OpaqueAccountToken>, IcloudError> {
+                self.inner.unarchive_account_token(archived_bytes)
+            }
+            fn list_tree(
+                &self,
+                container_root: &Path,
+                dir: &Path,
+            ) -> Result<ListingResult, IcloudError> {
+                self.inner.list_tree(container_root, dir)
+            }
+            fn item_state(&self, path: &Path) -> Result<UbiquitousItemState, IcloudError> {
+                let mut st = self.inner.item_state(path)?;
+                st.is_downloading = false;
+                Ok(st)
+            }
+            fn start_downloading(&self, path: &Path) -> Result<(), IcloudError> {
+                self.inner.start_downloading(path)
+            }
+            fn coordinate_read(
+                &self,
+                path: &Path,
+                without_changes: bool,
+                accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+            ) -> Result<(), IcloudError> {
+                self.inner.coordinate_read(path, without_changes, accessor)
+            }
+            fn coordinate_write(
+                &self,
+                path: &Path,
+                for_deleting: bool,
+                accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+            ) -> Result<(), IcloudError> {
+                self.inner.coordinate_write(path, for_deleting, accessor)
+            }
+            fn available_disk_bytes(&self, path: &Path) -> Result<Option<u64>, IcloudError> {
+                self.inner.available_disk_bytes(path)
+            }
+            fn start_observers(
+                &self,
+                container_root: &Path,
+                on_account_change: Arc<dyn Fn() + Send + Sync>,
+                on_remote_change: Arc<dyn Fn() + Send + Sync>,
+            ) -> Result<Box<dyn crate::sync::icloud::IcloudObserverHandle>, IcloudError> {
+                self.inner
+                    .start_observers(container_root, on_account_change, on_remote_change)
+            }
+        }
+
+        let lag_clock = Arc::new(AtomicI64::new(100_000));
+        let lag_clock_c = Arc::clone(&lag_clock);
+        let lag_backend = Arc::new(LaggingStartBackend {
+            inner: Arc::clone(&backend_b),
+        });
+        let lag_resolved =
+            resolve_icloud_container(lag_backend.as_ref(), false, &consent, Duration::from_secs(2))
+                .unwrap();
+        let lag_bound = lag_backend.current_account_token().unwrap().unwrap();
+        let lag_prov = IcloudProvider::new(
+            lag_backend,
+            lag_resolved,
+            lib.clone(),
+            lag_bound,
+            tmp.path().join("stage-lag"),
+            IcloudProviderConfig {
+                max_concurrent_downloads: 1,
+                min_free_space_bytes: 1_024,
+                download_initial_backoff_ms: 5_000,
+                download_max_backoff_ms: 30_000,
+                clock_ms: Arc::new(move || lag_clock_c.load(Ordering::Acquire)),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            lag_prov
+                .request_placeholder_download(&cover_key, false)
+                .unwrap(),
+            DownloadScheduleDecision::Requested
+        );
+        // At +500ms and +1500ms, `is_downloading` is still false with no error:
+        // stays `AlreadyInFlight` within the 3_000ms startup grace window!
+        lag_clock.store(100_500, Ordering::Release);
+        assert_eq!(
+            lag_prov
+                .request_placeholder_download(&cover_key, false)
+                .unwrap(),
+            DownloadScheduleDecision::AlreadyInFlight
+        );
+        lag_clock.store(101_500, Ordering::Release);
+        assert_eq!(
+            lag_prov
+                .request_placeholder_download(&cover_key, false)
+                .unwrap(),
+            DownloadScheduleDecision::AlreadyInFlight
+        );
+        // Past the 3_000ms grace window without starting, reaps honestly to DeferredBackoff!
+        lag_clock.store(103_500, Ordering::Release);
+        assert_eq!(
+            lag_prov
+                .request_placeholder_download(&cover_key, false)
+                .unwrap(),
+            DownloadScheduleDecision::DeferredBackoff
+        );
+    }
+
+    // Concurrency-limit queue admission: a book waiting behind another active
+    // download (`DeferredConcurrencyLimit`) for 4 checks must receive its FULL
+    // 5-step active timeout budget once a slot opens and it transitions to `Requested`!
+    {
+        // Settle `core_b` (clearing any dirty reading status from opening `pdf_book`
+        // above) BEFORE Mac A imports `book2` so `book2` is still un-downloaded
+        // when we evict `cover_key` and `book2_key`.
+        backend_b.materialize_download(&cover_key);
+        let _ = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut prov_b,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(token_b.destination.account_id.clone()),
+                now_ms: Some(65_000),
+                force_retry_failed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let _ = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut prov_b,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(token_b.destination.account_id.clone()),
+                now_ms: Some(66_000),
+                force_retry_failed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let conc_pdf = make_valid_pdf_bytes("SYN08 Concurrency Second", 4);
+        let conc_digest = Sha256Digest::from_bytes(&conc_pdf);
+        let conc_src = tmp.path().join("conc2.pdf");
+        fs::write(&conc_src, &conc_pdf).unwrap();
+        let book2 =
+            commands::books::import_book(&core_a, conc_src.to_string_lossy().into_owned()).unwrap();
+        let _ = reconcile(
+            &core_a.db,
+            &token_a,
+            PublicationRuntimeMode::Production,
+            &mut prov_a,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(token_a.destination.account_id.clone()),
+                now_ms: Some(70_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let _ = reconcile(
+            &core_a.db,
+            &token_a,
+            PublicationRuntimeMode::Production,
+            &mut prov_a,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(token_a.destination.account_id.clone()),
+                now_ms: Some(71_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let book2_key = ObjectKey::blob(lib.clone(), conc_digest);
+        backend_b.set_auto_materialize_on_download(false);
+        backend_b.mark_evicted(&cover_key);
+        backend_b.mark_evicted(&book2_key);
+        core_b
+            .db
+            .with_tx(|tx| {
+                tx.execute(
+                    "UPDATE books SET cover_data = NULL, cover_path = NULL WHERE id = ?1",
+                    params![pdf_book.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        use crate::sync::icloud::{resolve_icloud_container, IcloudSystemBackend};
+        let conc_resolved =
+            resolve_icloud_container(backend_b.as_ref(), false, &consent, Duration::from_secs(2))
+                .unwrap();
+        let conc_bound = backend_b.current_account_token().unwrap().unwrap();
+        let mut conc_prov = IcloudProvider::new(
+            Arc::clone(&backend_b),
+            conc_resolved,
+            lib.clone(),
+            conc_bound,
+            tmp.path().join("stage-conc"),
+            IcloudProviderConfig {
+                max_concurrent_downloads: 1,
+                min_free_space_bytes: 1_024,
+                ..IcloudProviderConfig::default()
+            },
+        )
+        .unwrap();
+
+        // First receive `book2` and repair `cover_key` with `cover_key` holding
+        // the single concurrency slot so `book2` hits `DeferredConcurrencyLimit`
+        // for 4 due checks!
+        assert_eq!(
+            conc_prov
+                .request_placeholder_download(&cover_key, false)
+                .unwrap(),
+            crate::sync::icloud::DownloadScheduleDecision::Requested
+        );
+        let conc_steps: [i64; 4] = [80_000, 80_500, 81_500, 83_500];
+        for ts in conc_steps {
+            let _ = reconcile(
+                &core_b.db,
+                &token_b,
+                PublicationRuntimeMode::Production,
+                &mut conc_prov,
+                ReconcileTrigger::Periodic,
+                &ReconcileOptions {
+                    observed_account_id: Some(token_b.destination.account_id.clone()),
+                    now_ms: Some(ts),
+                    verify_local_integrity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let q_pre_admit = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        let b2_pre = q_pre_admit
+            .iter()
+            .find(|e| e.book_id == book2.id && e.asset_kind == AssetKind::BookFile)
+            .expect("book2 queued behind concurrency limit");
+        assert_eq!(b2_pre.status, DownloadStatus::Pending);
+        assert_eq!(
+            b2_pre.last_error.as_deref(),
+            Some("placeholder_pending: DeferredConcurrencyLimit")
+        );
+        assert_eq!(b2_pre.attempt_count, 4);
+
+        // Free the concurrency slot by materializing `cover_key`: `book2` gets
+        // admitted as `Requested` and resets its active attempt budget to 1/5!
+        backend_b.materialize_download(&cover_key);
+        let r_admit = reconcile(
+            &core_b.db,
+            &token_b,
+            PublicationRuntimeMode::Production,
+            &mut conc_prov,
+            ReconcileTrigger::Periodic,
+            &ReconcileOptions {
+                observed_account_id: Some(token_b.destination.account_id.clone()),
+                now_ms: Some(87_500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_admit.downloads.installed_covers, 1);
+        assert_eq!(r_admit.downloads.failed, 0);
+        let q_admitted = load_download_queue(&core_b.db, &active_b.destination).unwrap();
+        let b2_adm = q_admitted
+            .iter()
+            .find(|e| e.book_id == book2.id && e.asset_kind == AssetKind::BookFile)
+            .expect("book2 admitted to active slot");
+        assert_eq!(b2_adm.status, DownloadStatus::Pending);
+        assert_eq!(
+            b2_adm.last_error.as_deref(),
+            Some("placeholder_pending: Requested")
+        );
+        assert_eq!(
+            b2_adm.attempt_count, 1,
+            "newly admitted Requested item must start fresh with full timeout budget (attempt 1/5)"
+        );
+        assert_eq!(b2_adm.next_retry_at, Some(88_000));
+    }
+
+    core_a.shutdown();
+    core_b.shutdown();
+}
+
+// =============================================================================
+// 8. SYN-09 Regression: Sibling Ambiguity Stops Outbound Writes & Pruning
+//    Across Stable Ambiguity, Disconnect, Rejoin (No Publishing/Resume Loop),
+//    Restart, and Recovery Once Ambiguity Clears
+// =============================================================================
+
+#[tokio::test]
+async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_rejoin_and_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("syn09-a");
+    let dir_b = tmp.path().join("syn09-b");
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-syn09")).unwrap();
+    let backend_a = container.device_backend(Some(SimulatedAccountToken::new("acct-syn09", 1)));
+    let backend_b = container.device_backend(Some(SimulatedAccountToken::new("acct-syn09", 2)));
+
+    let (_ha, core_a) = boot_disposable_core(&dir_a);
+    let (_hb, core_b) = boot_disposable_core(&dir_b);
+    core_a
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_a), Some(false));
+    core_b
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_b), Some(false));
+    core_a
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    core_b
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+
+    // 1. Mac A creates library with one EPUB, Mac B joins, and Mac B publishes
+    //    4 confirmed generations so older manifests exist for potential pruning.
+    let epub_path = tmp.path().join("syn09.epub");
+    fs::write(
+        &epub_path,
+        make_valid_epub_bytes("SYN09 Sibling Guard", "SYN09 Author", true),
+    )
+    .unwrap();
+    let book_a =
+        commands::books::import_book(&core_a, epub_path.to_string_lossy().into_owned()).unwrap();
+
+    let chk_a: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_a), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let prev_a = chk_a.preview.unwrap();
+    let lib_id = prev_a.library_id.clone().unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_a),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_a.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&core_a)).await;
+    publish_and_confirm_all(&core_a, &container);
+
+    let chk_b: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk_b.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&core_b)).await;
+    publish_and_confirm_all(&core_b, &container);
+
+    // Disable pruning authority during setup so Mac B retains >3 confirmed
+    // manifests (genuinely eligible for pruning once authority is re-enabled!).
+    backend_b.set_authoritative_for_pruning(false);
+    for pct in [10, 20, 30, 40, 50] {
+        commands::books::update_reading_progress(
+            &core_b,
+            book_a.id.clone(),
+            pct,
+            Some(format!("epubcfi(/6/2!/4/{pct})")),
+            false,
+        )
+        .unwrap();
+        publish_and_confirm_all(&core_b, &container);
+    }
+
+    let writer_b_id = load_local_state(&core_b.db).unwrap().writer_id;
+    let b_manifests_dir = container.container_root().join(format!(
+        "Documents/v2/libraries/{lib_id}/writers/{}/manifests",
+        writer_b_id
+    ));
+    let count_manifests = |dir: &Path| -> usize {
+        fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let b_manifests_before_sibling = count_manifests(&b_manifests_dir);
+    assert!(
+        b_manifests_before_sibling > crate::sync::reconcile::RETAINED_CONFIRMED_GENERATIONS,
+        "setup must retain >{} confirmed B manifests before sibling injection (got {b_manifests_before_sibling})",
+        crate::sync::reconcile::RETAINED_CONFIRMED_GENERATIONS
+    );
+
+    let st_clean: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_clean.state, "up_to_date");
+    let verified_before = st_clean
+        .connected_library
+        .as_ref()
+        .unwrap()
+        .last_verified_sync_at
+        .expect("verified sync timestamp before sibling");
+
+    // 2. Re-enable pruning authority WITH the sibling present and install a
+    //    provider mutation hook counting every coordinated write/delete on B.
+    backend_b.set_authoritative_for_pruning(true);
+    let sibling_id = "lib-sibling-syn09";
+    let sibling_dir = container
+        .container_root()
+        .join(format!("Documents/v2/libraries/{sibling_id}/writers"));
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("placeholder.json"), b"{}").unwrap();
+
+    let bound_lib_dir = container
+        .container_root()
+        .join(format!("Documents/v2/libraries/{lib_id}"));
+    let snapshot_tree = |root: &Path| -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        let rel = p
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.insert(rel, fs::read(&p).unwrap());
+                    }
+                }
+            }
+        }
+        out
+    };
+    let bound_tree_before = snapshot_tree(&bound_lib_dir);
+
+    let b_coord_writes = Arc::new(AtomicUsize::new(0));
+    let b_coord_writes_hook = Arc::clone(&b_coord_writes);
+    backend_b.set_coord_write_hook(Some(Arc::new(move |_path| {
+        b_coord_writes_hook.fetch_add(1, Ordering::SeqCst);
+        None
+    })));
+
+    // 3. Stable ambiguity: make local edits on B (collection + highlight),
+    //    trigger sync_now, retry_sync, and another edit — ZERO provider
+    //    mutations or pruning may occur, pending work is kept, and Last
+    //    Verified does not advance!
+    let col = commands::collections::create_collection(
+        &core_b,
+        "SYN09 Preserved Shelf".into(),
+    )
+    .unwrap();
+    commands::collections::add_book_to_collection(&core_b, col.id.clone(), book_a.id.clone())
+        .unwrap();
+    let hl = bookmarks::add_highlight(
+        &core_b,
+        book_a.id.clone(),
+        "epubcfi(/6/2!/4/2/1:0,/4/2/1:12)".into(),
+        Some("yellow".into()),
+        Some("kept while sibling paused".into()),
+        Some("kept passage".into()),
+    )
+    .unwrap();
+
+    let st_amb1 = sync_now_settled(Arc::clone(&core_b)).await;
+    assert_eq!(st_amb1.state, "paused_siblings");
+    assert!(st_amb1.recovery.incomplete_run.is_none());
+    let conn_amb1 = st_amb1.connected_library.as_ref().unwrap();
+    assert!(
+        conn_amb1.pending_uploads > 0,
+        "local edits must stay pending while sibling pauses outbound writes"
+    );
+    assert_eq!(conn_amb1.last_verified_sync_at, Some(verified_before));
+    assert_eq!(conn_amb1.sibling_libraries.len(), 2);
+    assert!(conn_amb1
+        .sibling_libraries
+        .iter()
+        .any(|s| s.library_id == lib_id && s.is_connected));
+    assert!(conn_amb1
+        .sibling_libraries
+        .iter()
+        .any(|s| s.library_id == sibling_id && !s.is_connected));
+
+    let st_amb2: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_retry", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_amb2.state, "paused_siblings");
+    assert!(st_amb2.recovery.incomplete_run.is_none());
+    assert_eq!(
+        b_coord_writes.load(Ordering::SeqCst),
+        0,
+        "stable sibling ambiguity must issue ZERO outbound writes or deletes"
+    );
+    assert_eq!(
+        snapshot_tree(&bound_lib_dir),
+        bound_tree_before,
+        "bound library tree must have zero mutations or pruning under sibling ambiguity"
+    );
+    assert_eq!(
+        count_manifests(&b_manifests_dir),
+        b_manifests_before_sibling,
+        "prune-eligible older B manifests must NOT be pruned while sibling exists"
+    );
+
+    // 4. Disconnect while paused on siblings: ZERO provider writes/deletes;
+    //    local collection + highlight stay intact.
+    let st_disc: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_disconnect", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_disc.state, "off");
+    assert!(st_disc.recovery.incomplete_run.is_none());
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+    assert!(commands::collections::list_collections(&core_b)
+        .unwrap()
+        .iter()
+        .any(|c| c.id == col.id));
+    assert!(bookmarks::list_highlights(&core_b, book_a.id.clone())
+        .unwrap()
+        .iter()
+        .any(|h| h.id == hl.id));
+
+    // 5. Rejoin explicitly selecting the original library while the sibling is
+    //    STILL present: requires explicit choice + fresh consent, performs ZERO
+    //    provider writes/deletes, shows ONLY `paused_siblings` with NO
+    //    misleading `incomplete_run` (Publishing/Resume loop), and keeps
+    //    pending local edits intact!
+    let chk_rejoin: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    assert_eq!(chk_rejoin.outcome, "multiple_libraries");
+    assert_eq!(chk_rejoin.libraries.len(), 2);
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
+
+    let prev_rejoin: crate::sync::controller::SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_preview",
+            &json!({
+                "scenario": "join_existing_v2",
+                "inspectionHandle": chk_rejoin.inspection_handle,
+                "targetLibraryId": lib_id,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(prev_rejoin.can_commit);
+    assert!(prev_rejoin.requires_upload_consent);
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
+
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_rejoin.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        b_coord_writes.load(Ordering::SeqCst),
+        0,
+        "rejoin with sibling still present must perform ZERO outbound writes or pruning"
+    );
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+
+    let st_rejoined: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_rejoined.state, "paused_siblings");
+    assert!(
+        st_rejoined.recovery.incomplete_run.is_none(),
+        "sibling-blocked rejoin must NOT surface a misleading Publishing/Resume incomplete_run card: {:?}",
+        st_rejoined.recovery.incomplete_run
+    );
+    let conn_rejoined = st_rejoined.connected_library.as_ref().unwrap();
+    assert!(conn_rejoined.pending_uploads > 0);
+    assert_eq!(conn_rejoined.last_verified_sync_at, Some(verified_before));
+    assert_eq!(conn_rejoined.sibling_libraries.len(), 2);
+
+    // Retry while sibling is still present: still ZERO writes and no recovery loop.
+    let st_retry_blocked: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b), "library_sync_retry", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_retry_blocked.state, "paused_siblings");
+    assert!(st_retry_blocked.recovery.incomplete_run.is_none());
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+
+    // Restart Mac B while sibling is STILL present: boot resume checks read-only,
+    // writes ZERO bytes, and lands cleanly on `paused_siblings` with no recovery loop.
+    core_b.shutdown();
+    let (_hb2, core_b2) = boot_disposable_core(&dir_b);
+    core_b2
+        .sync_controller
+        .inject_test_backend(Arc::clone(&backend_b), Some(false));
+    core_b2
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    core_b2.sync_controller.maybe_resume_confirmed_destination_async();
+    let restart_deadline = Instant::now() + Duration::from_secs(10);
+    let st_restart_blocked = loop {
+        let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_b2), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if st.state == "paused_siblings" {
+            break st;
+        }
+        assert!(
+            Instant::now() < restart_deadline,
+            "boot resume with sibling did not settle to paused_siblings; last={st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(st_restart_blocked.state, "paused_siblings");
+    assert!(st_restart_blocked.recovery.incomplete_run.is_none());
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+
+    // 6. Remove ONLY the sibling folder and recover via Retry (in manual
+    //    upload confirmation mode on SharedSimulatedIcloudContainer, Retry
+    //    stages the preserved edits, we confirm the staged uploads, and the
+    //    follow-up Retry/flush completes the run, prunes older manifests,
+    //    strictly advances Last Verified, and converges onto Mac A).
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    fs::remove_dir_all(
+        container
+            .container_root()
+            .join(format!("Documents/v2/libraries/{sibling_id}")),
+    )
+    .unwrap();
+    let _ = dispatch(Arc::clone(&core_b2), "library_sync_retry", "{}")
+        .await
+        .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = dispatch(Arc::clone(&core_b2), "library_sync_retry", "{}")
+        .await
+        .unwrap();
+    container.confirm_all_staged_uploads();
+    publish_and_confirm_all(&core_b2, &container);
+
+    let st_recovered: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_b2), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_recovered.state, "up_to_date");
+    assert!(st_recovered.recovery.incomplete_run.is_none());
+    let conn_rec = st_recovered.connected_library.as_ref().unwrap();
+    assert_eq!(conn_rec.pending_uploads, 0);
+    assert!(conn_rec.sibling_libraries.is_empty());
+    assert!(
+        conn_rec.last_verified_sync_at.unwrap_or(0) > verified_before,
+        "Last Verified must strictly advance once ambiguity clears ({:?} vs {verified_before})",
+        conn_rec.last_verified_sync_at
+    );
+    assert!(
+        b_coord_writes.load(Ordering::SeqCst) > 0,
+        "preserved local edits must publish once ambiguity clears"
+    );
+    assert!(
+        count_manifests(&b_manifests_dir) <= crate::sync::reconcile::RETAINED_CONFIRMED_GENERATIONS,
+        "previously blocked prune-eligible B manifests must prune cleanly once ambiguity clears (got {})",
+        count_manifests(&b_manifests_dir)
+    );
+
+    // Mac A receives Mac B's preserved collection and highlight!
+    publish_and_confirm_all(&core_a, &container);
+    assert!(commands::collections::list_collections(&core_a)
+        .unwrap()
+        .iter()
+        .any(|c| c.id == col.id && c.name == "SYN09 Preserved Shelf"));
+    assert!(bookmarks::list_highlights(&core_a, book_a.id.clone())
+        .unwrap()
+        .iter()
+        .any(|h| h.id == hl.id && h.note.as_deref() == Some("kept while sibling paused")));
+
+    backend_b.set_coord_write_hook(None);
+    core_a.shutdown();
+    core_b2.shutdown();
+}
+
+// =============================================================================
+// 9. SYN-09 Data Safety: Changing Sibling Listing During Commit/Resume,
+//    Incomplete Sibling Discovery, `remote_publish_attempted`, &
+//    No-Baseline-Before-Writer Invariant
+// =============================================================================
+
+#[test]
+fn m6_syn09_changing_sibling_listing_incomplete_discovery_and_no_baseline_before_writer() {
+    use crate::sync::icloud::{resolve_icloud_container, IcloudSystemBackend};
+    use crate::sync::publish::{
+        ConfirmationStatus, DestinationKey, ObjectMeta, ObjectSummary, ProviderResult, PutOutcome,
+        SyncObjectProvider,
+    };
+    use crate::sync::recovery::{
+        commit_recovery, preview_recovery, resume_recovery_cancellable, AccountIdentityObserver,
+        CancellationToken, DefaultSpaceProvider, LegacyBookRow, LegacySnapshot,
+        LegacySnapshotState, PreviewRequest, RecoveryConfirmation, RecoveryJournal,
+        RecoveryRunPhase, RecoveryScenario, SimulatedLegacySource,
+    };
+
+    struct StaticAccountObserver(&'static str);
+    impl AccountIdentityObserver for StaticAccountObserver {
+        fn current_account_id(
+            &self,
+            _provider: &str,
+        ) -> crate::sync::recovery::RecoveryResult<Option<String>> {
+            Ok(Some(self.0.to_string()))
+        }
+    }
+    let acct_obs = StaticAccountObserver("acct-chg");
+
+    struct ChangingDiscoveryProvider<P> {
+        inner: P,
+        sibling_responses: Mutex<std::collections::VecDeque<Vec<LibraryId>>>,
+        unresolved_reason: Mutex<Option<String>>,
+        /// Optional unresolved reason armed AFTER a specific number of
+        /// `discover_sibling_libraries` calls (so commit's internal preview
+        /// recheck passes while the pre-publish sibling check sees an
+        /// incomplete empty sibling listing!).
+        arm_unresolved_on_sibling_call: AtomicUsize,
+        sibling_call_count: AtomicUsize,
+        put_calls: Arc<AtomicUsize>,
+        delete_calls: Arc<AtomicUsize>,
+    }
+
+    impl<P: SyncObjectProvider> SyncObjectProvider for ChangingDiscoveryProvider<P> {
+        fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_immutable(key, bytes)
+        }
+        fn put_immutable_file(
+            &mut self,
+            key: &ObjectKey,
+            path: &Path,
+            expected: &ObjectMeta,
+        ) -> ProviderResult<PutOutcome> {
+            self.put_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_immutable_file(key, path, expected)
+        }
+        fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+            self.inner.confirmation_status(key)
+        }
+        fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+            self.inner.head(key)
+        }
+        fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+            self.inner.get_to_file(key, dest)
+        }
+        fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
+            self.inner.list_prefix(prefix)
+        }
+        fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete(key)
+        }
+        fn verify_complete_writer_manifest_coverage(
+            &self,
+            writer_prefix: &str,
+            visible_confirmed_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+            accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+        ) -> ProviderResult<bool> {
+            self.inner.verify_complete_writer_manifest_coverage(
+                writer_prefix,
+                visible_confirmed_manifests,
+                accounted_staged_manifests,
+            )
+        }
+        fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
+            self.inner.has_unresolved_placeholders(library_prefix)
+        }
+        fn unresolved_discovery_reason(&self, library_prefix: &str) -> Option<String> {
+            self.unresolved_reason
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| self.inner.unresolved_discovery_reason(library_prefix))
+        }
+        fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+            let call_num = self.sibling_call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let arm_at = self.arm_unresolved_on_sibling_call.load(Ordering::SeqCst);
+            if arm_at > 0 && call_num >= arm_at {
+                *self.unresolved_reason.lock().unwrap() =
+                    Some("incomplete_sibling_listing".into());
+            }
+            if let Some(next) = self.sibling_responses.lock().unwrap().pop_front() {
+                return Ok(next);
+            }
+            self.inner.discover_sibling_libraries()
+        }
+        fn validate_runtime_and_protection_mode(
+            &self,
+            protection_mode: ProtectionMode,
+            runtime_mode: PublicationRuntimeMode,
+        ) -> ProviderResult<()> {
+            self.inner
+                .validate_runtime_and_protection_mode(protection_mode, runtime_mode)
+        }
+        fn set_external_cancellation_flag(
+            &self,
+            flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ) {
+            self.inner.set_external_cancellation_flag(flag);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-chg")).unwrap();
+    let tok = SimulatedAccountToken::new("acct-chg", 1);
+    let backend = container.device_backend(Some(tok.clone()));
+    let consent = IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let resolved =
+        resolve_icloud_container(backend.as_ref(), false, &consent, Duration::from_secs(2))
+            .unwrap();
+    let bound = backend.current_account_token().unwrap().unwrap();
+
+    // Case A: Legacy migration (`will_publish_new_baseline = true`) where the
+    // sibling appears on the first scan in `commit_recovery` / `resume_recovery`
+    // and vanishes before the inner `reconcile` scan. MUST carry the sibling
+    // pause through the entire attempt, write ZERO baseline/writer objects
+    // (no-baseline-before-writer invariant!), keep `remote_publish_attempted = false`,
+    // and NEVER advance `last_verified_sync_at`!
+    let lib_mig = LibraryId::parse("lib-chg-mig").unwrap();
+    let sib_id = LibraryId::parse("lib-chg-vanish").unwrap();
+    let dest_mig = DestinationKey::new("icloud", "acct-chg", lib_mig.clone()).unwrap();
+    let db_mig = Db::init(&tmp.path().join("db-mig")).unwrap();
+    let epub = make_valid_epub_bytes("Legacy Vanishing Sibling", "Author", false);
+    let mut legacy_src = SimulatedLegacySource::new("legacy-vanish-src");
+    legacy_src
+        .insert_bytes("books/legacy-b1.epub", epub)
+        .unwrap();
+    let mut snap_state = LegacySnapshotState::default();
+    snap_state.books.insert(
+        "legacy-b1".to_string(),
+        LegacyBookRow {
+            title: "Legacy Vanishing Sibling".to_string(),
+            author: "Author".to_string(),
+            description: None,
+            cover_path: None,
+            file_path: "books/legacy-b1.epub".to_string(),
+            genre: None,
+            pages: Some(100),
+            format: "epub".to_string(),
+            status: "reading".to_string(),
+            progress: 25,
+            current_cfi: Some("epubcfi(/6/2!/4/2)".to_string()),
+            created_at: 1_000,
+            updated_at: 2_000,
+            updated_by_device: "dev-legacy".to_string(),
+            cover_data: None,
+        },
+    );
+    legacy_src
+        .insert_snapshot(
+            "dev-legacy",
+            &LegacySnapshot {
+                v: 1,
+                id: "snap-legacy-1".to_string(),
+                device: "dev-legacy".to_string(),
+                generated_at: 2_000,
+                truncated_before: None,
+                state: snap_state,
+            },
+        )
+        .unwrap();
+
+    let req_mig = PreviewRequest {
+        scenario: RecoveryScenario::LegacyMigrateToV2,
+        destination: Some(dest_mig.clone()),
+        observed_account_id: Some("acct-chg".to_string()),
+        protection_mode: ProtectionMode::ProviderManaged,
+        runtime_mode: PublicationRuntimeMode::Production,
+        explicit_baseline_selection: None,
+    };
+    let base_prov_mig = IcloudProvider::new(
+        Arc::clone(&backend),
+        resolved.clone(),
+        lib_mig.clone(),
+        Arc::clone(&bound),
+        tmp.path().join("stage-mig"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    let prev_mig =
+        preview_recovery(&db_mig, &req_mig, Some(&legacy_src), Some(&base_prov_mig)).unwrap();
+    assert!(prev_mig.can_commit);
+    assert!(prev_mig.will_publish_new_baseline);
+
+    let puts = Arc::new(AtomicUsize::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let mut vanishing_prov = ChangingDiscoveryProvider {
+        inner: base_prov_mig,
+        // Call 1 = commit's pre-staging preview recheck (empty);
+        // Call 2 = commit's post-staging recheck (empty);
+        // Call 3 = executor pre-publish check (sees `sib_id`!);
+        // Call 4 = inner reconcile scan (sibling vanished -> empty!).
+        sibling_responses: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![],
+            vec![],
+            vec![sib_id.clone()],
+            vec![],
+        ])),
+        unresolved_reason: Mutex::new(None),
+        arm_unresolved_on_sibling_call: AtomicUsize::new(0),
+        sibling_call_count: AtomicUsize::new(0),
+        put_calls: Arc::clone(&puts),
+        delete_calls: Arc::clone(&deletes),
+    };
+
+    let commit_rep = commit_recovery(
+        &db_mig,
+        &RecoveryConfirmation {
+            request: req_mig,
+            expected_preview_fingerprint: prev_mig.preview_fingerprint,
+            decisions: BTreeMap::new(),
+            publish_approved: true,
+            now_ms: Some(10_000),
+        },
+        Some(&legacy_src),
+        Some(&mut vanishing_prov),
+        Some(&acct_obs),
+        &CancellationToken::new(),
+        &DefaultSpaceProvider,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(commit_rep.phase, RecoveryRunPhase::Publishing);
+    assert!(commit_rep.awaiting_remote_confirmation);
+    assert_eq!(puts.load(Ordering::SeqCst), 0, "zero baseline or writer PUTs allowed");
+    assert_eq!(deletes.load(Ordering::SeqCst), 0, "zero deletes allowed");
+    let rec_c = commit_rep
+        .reconcile_report
+        .as_ref()
+        .expect("reconcile report present");
+    assert_eq!(rec_c.sibling_libraries, vec![sib_id.clone()]);
+    assert!(!rec_c.verified_complete);
+    assert!(rec_c.last_verified_sync_at.is_none());
+
+    let journal_path = db_mig
+        .data_dir
+        .join(".sync-recovery/runs")
+        .join(&commit_rep.run_id)
+        .join("journal.json");
+    let journal_after_commit: RecoveryJournal =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert!(
+        !journal_after_commit.remote_publish_attempted,
+        "remote_publish_attempted must remain false when siblings blocked before any write"
+    );
+
+    // Same vanishing-sibling race during `resume_recovery_cancellable`:
+    *vanishing_prov.sibling_responses.lock().unwrap() =
+        std::collections::VecDeque::from(vec![vec![sib_id.clone()], vec![]]);
+    let resume_rep = resume_recovery_cancellable(
+        &db_mig,
+        &commit_rep.run_id,
+        Some(&mut vanishing_prov),
+        PublicationRuntimeMode::Production,
+        Some("acct-chg"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(resume_rep.final_phase, RecoveryRunPhase::Publishing);
+    assert!(!resume_rep.baseline_confirmed);
+    assert_eq!(puts.load(Ordering::SeqCst), 0, "resume with vanishing sibling must still write 0 PUTs");
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    let rec_r = resume_rep
+        .reconcile_report
+        .as_ref()
+        .expect("resume reconcile report");
+    assert_eq!(rec_r.sibling_libraries, vec![sib_id.clone()]);
+    assert!(!rec_r.verified_complete);
+    assert!(rec_r.last_verified_sync_at.is_none());
+    let journal_after_resume: RecoveryJournal =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert!(!journal_after_resume.remote_publish_attempted);
+
+    // Incomplete sibling listing (`Ok([])` + `unresolved_discovery_reason`
+    // armed specifically by `discover_sibling_libraries()` AFTER
+    // `verify_remote_safe_before_publish` completes) during
+    // `resume_recovery_cancellable` MUST fail closed BEFORE baseline PUT and
+    // keep `remote_publish_attempted = false`!
+    *vanishing_prov.sibling_responses.lock().unwrap() =
+        std::collections::VecDeque::from(vec![vec![]]);
+    *vanishing_prov.unresolved_reason.lock().unwrap() = None;
+    let next_sib_call = vanishing_prov.sibling_call_count.load(Ordering::SeqCst) + 1;
+    vanishing_prov
+        .arm_unresolved_on_sibling_call
+        .store(next_sib_call, Ordering::SeqCst);
+    let inc_resume_err = resume_recovery_cancellable(
+        &db_mig,
+        &commit_rep.run_id,
+        Some(&mut vanishing_prov),
+        PublicationRuntimeMode::Production,
+        Some("acct-chg"),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        inc_resume_err.to_string().contains("incomplete_discovery"),
+        "incomplete sibling listing must fail closed before baseline PUT, got {inc_resume_err:?}"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    assert_eq!(deletes.load(Ordering::SeqCst), 0);
+    let journal_after_inc: RecoveryJournal =
+        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert!(!journal_after_inc.remote_publish_attempted);
+
+    // Case B: Empty-destination (`remote_writer_ids.is_empty()`) commit with
+    // empty incomplete sibling listing (`Ok([])` + `incomplete_sibling_listing`)
+    // MUST fail closed with zero PUTs and `remote_publish_attempted = false`!
+    let lib_empty = LibraryId::parse("lib-chg-empty").unwrap();
+    let dest_empty = DestinationKey::new("icloud", "acct-chg", lib_empty.clone()).unwrap();
+    let db_empty = Db::init(&tmp.path().join("db-empty")).unwrap();
+    let empty_req = PreviewRequest {
+        scenario: RecoveryScenario::EmptyDestination,
+        destination: Some(dest_empty),
+        observed_account_id: Some("acct-chg".to_string()),
+        protection_mode: ProtectionMode::ProviderManaged,
+        runtime_mode: PublicationRuntimeMode::Production,
+        explicit_baseline_selection: None,
+    };
+    let base_prov_empty = IcloudProvider::new(
+        Arc::clone(&backend),
+        resolved,
+        lib_empty,
+        bound,
+        tmp.path().join("stage-empty"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    let prev_empty =
+        preview_recovery(&db_empty, &empty_req, None, Some(&base_prov_empty)).unwrap();
+    assert!(prev_empty.can_commit);
+
+    let puts_e = Arc::new(AtomicUsize::new(0));
+    let deletes_e = Arc::new(AtomicUsize::new(0));
+    let mut inc_empty_prov = ChangingDiscoveryProvider {
+        inner: base_prov_empty,
+        sibling_responses: Mutex::new(std::collections::VecDeque::from(vec![
+            vec![],
+            vec![],
+            vec![],
+        ])),
+        unresolved_reason: Mutex::new(None),
+        // Call 1 & 2 = commit's pre-staging and post-staging preview rechecks
+        // (complete); Call 3 = executor pre-publish sibling discovery returns
+        // Ok([]) with `incomplete_sibling_listing` armed!
+        arm_unresolved_on_sibling_call: AtomicUsize::new(3),
+        sibling_call_count: AtomicUsize::new(0),
+        put_calls: Arc::clone(&puts_e),
+        delete_calls: Arc::clone(&deletes_e),
+    };
+    let err_empty = commit_recovery(
+        &db_empty,
+        &RecoveryConfirmation {
+            request: empty_req,
+            expected_preview_fingerprint: prev_empty.preview_fingerprint,
+            decisions: BTreeMap::new(),
+            publish_approved: true,
+            now_ms: Some(20_000),
+        },
+        None,
+        Some(&mut inc_empty_prov),
+        Some(&acct_obs),
+        &CancellationToken::new(),
+        &DefaultSpaceProvider,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_empty.to_string().contains("incomplete_discovery"),
+        "incomplete discovery on empty destination must fail closed, got {err_empty:?}"
+    );
+    assert_eq!(puts_e.load(Ordering::SeqCst), 0);
+    assert_eq!(deletes_e.load(Ordering::SeqCst), 0);
+    let empty_runs = crate::sync::recovery::load_recovery_runs(&db_empty).unwrap();
+    assert_eq!(empty_runs.len(), 1);
+    let empty_journal_path = db_empty
+        .data_dir
+        .join(".sync-recovery/runs")
+        .join(&empty_runs[0].run_id)
+        .join("journal.json");
+    let empty_journal: RecoveryJournal =
+        serde_json::from_slice(&fs::read(&empty_journal_path).unwrap()).unwrap();
+    assert!(
+        !empty_journal.remote_publish_attempted,
+        "remote_publish_attempted must stay false when incomplete discovery blocks empty-destination commit"
+    );
+
+    // Case C: Late incomplete listing / placeholder recorded DURING
+    // `prune_local_writer_history` (after clean receive/publish) MUST still
+    // prevent `verified_complete` and `last_verified_sync_at` from advancing!
+    let lib_prune = LibraryId::parse("lib-chg-prune").unwrap();
+    let (_hp, core_p) = boot_disposable_core(&tmp.path().join("dev-prune-late"));
+    capture_initial_library(&core_p.db).unwrap();
+    let (tok_p, bound_p, resolved_p) = bind_icloud_destination(
+        &core_p.db,
+        &core_p.secrets,
+        backend.as_ref(),
+        false,
+        &consent,
+        lib_prune.clone(),
+    )
+    .unwrap();
+    let epub_p = tmp.path().join("late-prune.epub");
+    fs::write(
+        &epub_p,
+        make_valid_epub_bytes("Late Prune Discovery", "Author", false),
+    )
+    .unwrap();
+    let book_p =
+        commands::books::import_book(&core_p, epub_p.to_string_lossy().into_owned()).unwrap();
+
+    backend.set_authoritative_for_pruning(false);
+    let mut base_prov_p = IcloudProvider::new(
+        Arc::clone(&backend),
+        resolved_p,
+        lib_prune,
+        bound_p,
+        tmp.path().join("stage-prune"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    for (idx, pct) in [10, 20, 30, 40, 50].into_iter().enumerate() {
+        let ts = 30_000 + (idx as i64) * 2_000;
+        commands::books::update_reading_progress(
+            &core_p,
+            book_p.id.clone(),
+            pct,
+            Some(format!("epubcfi(/6/2!/4/{pct})")),
+            false,
+        )
+        .unwrap();
+        let _ = reconcile(
+            &core_p.db,
+            &tok_p,
+            PublicationRuntimeMode::Production,
+            &mut base_prov_p,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(tok_p.destination.account_id.clone()),
+                now_ms: Some(ts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let done = reconcile(
+            &core_p.db,
+            &tok_p,
+            PublicationRuntimeMode::Production,
+            &mut base_prov_p,
+            ReconcileTrigger::Manual,
+            &ReconcileOptions {
+                observed_account_id: Some(tok_p.destination.account_id.clone()),
+                now_ms: Some(ts + 500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            done.verified_complete,
+            "non-authoritative prune skip alone must still permit verified_complete"
+        );
+    }
+
+    // Re-enable pruning authority and advance one more generation so Step 6b
+    // enters `prune_local_writer_history`, where `list_prefix` fails and
+    // records an incomplete discovery issue AFTER receive/publish were clean!
+    let prev_verified_p: Option<i64> = core_p
+        .db
+        .reader()
+        .query_row(
+            "SELECT last_verified_sync_at FROM sync_reconcile_state LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    backend.set_authoritative_for_pruning(true);
+
+    struct PruneListIssueProvider {
+        inner: IcloudProvider<crate::sync::icloud::simulated_backend::InjectedIcloudBackend>,
+        late_issue: Mutex<Option<String>>,
+        fail_on_writer_prefix: String,
+    }
+    impl SyncObjectProvider for PruneListIssueProvider {
+        fn put_immutable(&mut self, key: &ObjectKey, bytes: &[u8]) -> ProviderResult<PutOutcome> {
+            self.inner.put_immutable(key, bytes)
+        }
+        fn put_immutable_file(
+            &mut self,
+            key: &ObjectKey,
+            path: &Path,
+            expected: &ObjectMeta,
+        ) -> ProviderResult<PutOutcome> {
+            self.inner.put_immutable_file(key, path, expected)
+        }
+        fn confirmation_status(&self, key: &ObjectKey) -> ProviderResult<ConfirmationStatus> {
+            self.inner.confirmation_status(key)
+        }
+        fn head(&self, key: &ObjectKey) -> ProviderResult<Option<ObjectMeta>> {
+            self.inner.head(key)
+        }
+        fn get(&self, key: &ObjectKey) -> ProviderResult<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_to_file(&self, key: &ObjectKey, dest: &Path) -> ProviderResult<u64> {
+            self.inner.get_to_file(key, dest)
+        }
+        fn list_prefix(&self, prefix: &str) -> ProviderResult<Vec<ObjectSummary>> {
+            if prefix == self.fail_on_writer_prefix {
+                *self.late_issue.lock().unwrap() = Some("prune_incomplete_listing".into());
+                return Err(crate::sync::publish::ProviderError::Transient {
+                    key: Box::new(ObjectKey::blob(
+                        self.inner.library_id().clone(),
+                        Sha256Digest::from_bytes(&[]),
+                    )),
+                    reason: "prune_incomplete_listing".into(),
+                });
+            }
+            self.inner.list_prefix(prefix)
+        }
+        fn delete(&mut self, key: &ObjectKey) -> ProviderResult<bool> {
+            self.inner.delete(key)
+        }
+        fn verify_complete_writer_manifest_coverage(
+            &self,
+            writer_prefix: &str,
+            visible_confirmed_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+            accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
+        ) -> ProviderResult<bool> {
+            self.inner.verify_complete_writer_manifest_coverage(
+                writer_prefix,
+                visible_confirmed_manifests,
+                accounted_staged_manifests,
+            )
+        }
+        fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
+            self.inner.has_unresolved_placeholders(library_prefix)
+        }
+        fn unresolved_discovery_reason(&self, library_prefix: &str) -> Option<String> {
+            self.late_issue
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| self.inner.unresolved_discovery_reason(library_prefix))
+        }
+        fn discover_sibling_libraries(&self) -> ProviderResult<Vec<LibraryId>> {
+            self.inner.discover_sibling_libraries()
+        }
+        fn validate_runtime_and_protection_mode(
+            &self,
+            protection_mode: ProtectionMode,
+            runtime_mode: PublicationRuntimeMode,
+        ) -> ProviderResult<()> {
+            self.inner
+                .validate_runtime_and_protection_mode(protection_mode, runtime_mode)
+        }
+        fn set_external_cancellation_flag(
+            &self,
+            flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ) {
+            self.inner.set_external_cancellation_flag(flag);
+        }
+    }
+
+    let writer_p = load_local_state(&core_p.db).unwrap().writer_id;
+    let writer_prefix = format!(
+        "v2/libraries/{}/writers/{}/",
+        tok_p.destination.library_id.as_str(),
+        writer_p
+    );
+    let mut prune_issue_prov = PruneListIssueProvider {
+        inner: base_prov_p,
+        late_issue: Mutex::new(None),
+        fail_on_writer_prefix: writer_prefix,
+    };
+    let late_rep = reconcile(
+        &core_p.db,
+        &tok_p,
+        PublicationRuntimeMode::Production,
+        &mut prune_issue_prov,
+        ReconcileTrigger::Periodic,
+        &ReconcileOptions {
+            observed_account_id: Some(tok_p.destination.account_id.clone()),
+            now_ms: Some(90_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            late_rep.prune,
+            crate::sync::reconcile::PruneOutcome::SkippedUnsafe { .. }
+        ),
+        "prune listing error must skip unsafe pruning, got {:?}",
+        late_rep.prune
+    );
+    assert_eq!(
+        late_rep.unresolved_discovery_reason.as_deref(),
+        Some("prune_incomplete_listing"),
+        "reconcile must re-read provider discovery flags AFTER pruning"
+    );
+    assert!(
+        !late_rep.verified_complete,
+        "late incomplete listing recorded during pruning must block verified_complete"
+    );
+    assert_eq!(
+        late_rep.last_verified_sync_at, prev_verified_p,
+        "Last Verified must NOT advance after a late prune-time incomplete listing"
+    );
+    core_p.shutdown();
+}

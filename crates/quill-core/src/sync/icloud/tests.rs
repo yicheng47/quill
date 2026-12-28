@@ -1781,9 +1781,35 @@ fn sibling_library_discovery_simultaneous_creation_and_mixed_mode_fail_closed() 
         )
         .unwrap();
 
-    // Both publish simultaneously; confirm uploads; flush again.
+    // First verify the sibling gate: once Mac A publishes `lib-sim-a`, Mac B
+    // (seeing `lib-sim-a` already in the container) MUST stop outbound writes
+    // instead of creating `lib-sim-b`, and report `AmbiguousSiblings`!
     let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    let FlushOutcome::Completed(st_b_blocked) =
+        core_b.sync_worker.flush_now(Duration::from_secs(3), false)
+    else {
+        panic!("flush B blocked failed");
+    };
+    assert_eq!(st_b_blocked.state, WorkerState::AmbiguousSiblings);
+    assert_eq!(st_b_blocked.sibling_library_ids, vec!["lib-sim-a".to_string()]);
+    assert!(!st_b_blocked.verified_complete);
+    assert!(st_b_blocked.last_verified_sync_at.is_none());
+    assert!(
+        !shared
+            .container_root()
+            .join("Documents/v2/libraries/lib-sim-b")
+            .exists(),
+        "sibling gate must prevent Mac B from writing lib-sim-b once lib-sim-a is visible"
+    );
+
+    // Now simulate true simultaneous offline/partitioned creation: hide
+    // `lib-sim-a` while Mac B publishes `lib-sim-b`, then restore `lib-sim-a`
+    // before confirmation so both libraries appear together in iCloud!
+    let lib_a_dir = shared.container_root().join("Documents/v2/libraries/lib-sim-a");
+    let lib_a_stash = dir.path().join("lib-sim-a-stash");
+    fs::rename(&lib_a_dir, &lib_a_stash).unwrap();
     let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
+    fs::rename(&lib_a_stash, &lib_a_dir).unwrap();
     shared.confirm_all_staged_uploads();
 
     let FlushOutcome::Completed(st_a) = core_a.sync_worker.flush_now(Duration::from_secs(3), false)

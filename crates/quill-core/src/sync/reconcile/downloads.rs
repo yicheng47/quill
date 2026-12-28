@@ -31,6 +31,10 @@ use super::{ensure_reconcile_schema_ready_on, ReconcileError, ReconcileResult};
 const STAGING_DOWNLOADS_REL_DIR: &str = ".sync-downloads";
 const INITIAL_RETRY_BACKOFF_MS: i64 = 5_000;
 const MAX_RETRY_BACKOFF_MS: i64 = 300_000;
+const PLACEHOLDER_RECHECK_BACKOFF_MS: [i64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
+const MAX_PLACEHOLDER_PENDING_ATTEMPTS: u64 = PLACEHOLDER_RECHECK_BACKOFF_MS.len() as u64;
+const MAX_CONCURRENCY_DEFER_ATTEMPTS: u64 = 10;
+const CONCURRENCY_DEFER_REASON: &str = "placeholder_pending: DeferredConcurrencyLimit";
 
 /// Kind of binary asset managed independently in `sync_download_queue`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +146,8 @@ pub struct DownloadPassSummary {
     pub installed_books: usize,
     pub installed_covers: usize,
     pub failed: usize,
+    pub pending_placeholders: usize,
+    pub earliest_placeholder_recheck_at: Option<i64>,
     pub skipped_backoff: usize,
     pub skipped_cancelled: usize,
     pub skipped_stale: usize,
@@ -154,6 +160,14 @@ impl DownloadPassSummary {
         self.installed_books += other.installed_books;
         self.installed_covers += other.installed_covers;
         self.failed += other.failed;
+        self.pending_placeholders += other.pending_placeholders;
+        self.earliest_placeholder_recheck_at = match (
+            self.earliest_placeholder_recheck_at,
+            other.earliest_placeholder_recheck_at,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.skipped_backoff += other.skipped_backoff;
         self.skipped_cancelled += other.skipped_cancelled;
         self.skipped_stale += other.skipped_stale;
@@ -751,10 +765,36 @@ pub(crate) fn recover_interrupted_downloads(
 enum SingleDownloadResult {
     InstalledBook,
     InstalledCover,
+    WaitingPlaceholder { next_retry_at: i64 },
     Failed,
     SkippedBackoff,
     SkippedCancelled,
     SkippedStale,
+}
+
+fn is_acknowledged_placeholder_wait(err: &ProviderError) -> Option<&str> {
+    let ProviderError::Transient { reason, .. } = err else {
+        return None;
+    };
+    let trimmed = reason.trim();
+    if matches!(
+        trimmed,
+        "placeholder_pending: download requested"
+            | "placeholder_pending: Requested"
+            | "placeholder_pending: AlreadyInFlight"
+            | "placeholder_pending: DeferredConcurrencyLimit"
+    ) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn compute_placeholder_recheck_backoff_ms(attempt_count: u64) -> i64 {
+    let idx = attempt_count
+        .saturating_sub(1)
+        .min((PLACEHOLDER_RECHECK_BACKOFF_MS.len() - 1) as u64) as usize;
+    PLACEHOLDER_RECHECK_BACKOFF_MS[idx]
 }
 
 /// Process all runnable entries in `sync_download_queue` for `token`.
@@ -769,6 +809,7 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
     provider: &P,
     observed_account_id: Option<&str>,
     force_retry_failed: bool,
+    recheck_pending_placeholders: bool,
     now: i64,
     abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
@@ -811,6 +852,7 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
             observed_account_id,
             &entry,
             force_retry_failed,
+            recheck_pending_placeholders,
             now,
             abort_flag,
             hook.as_deref_mut(),
@@ -825,6 +867,17 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
                 summary.installed_covers += 1;
                 summary.affected.book_ids.insert(entry.book_id.clone());
                 summary.affected.cover_book_ids.insert(entry.book_id);
+            }
+            SingleDownloadResult::WaitingPlaceholder { next_retry_at } => {
+                summary.pending_placeholders += 1;
+                summary.earliest_placeholder_recheck_at = Some(
+                    summary
+                        .earliest_placeholder_recheck_at
+                        .map_or(next_retry_at, |cur| cur.min(next_retry_at)),
+                );
+                if entry.status == DownloadStatus::Failed {
+                    summary.affected.book_ids.insert(entry.book_id);
+                }
             }
             SingleDownloadResult::Failed => {
                 summary.failed += 1;
@@ -848,6 +901,7 @@ fn download_and_install_one<P: SyncObjectProvider>(
     observed_account_id: Option<&str>,
     entry: &DownloadQueueEntry,
     force_retry_failed: bool,
+    recheck_pending_placeholders: bool,
     now: i64,
     abort_flag: Option<&AtomicBool>,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
@@ -859,7 +913,17 @@ fn download_and_install_one<P: SyncObjectProvider>(
                 return Ok(SingleDownloadResult::SkippedBackoff);
             }
         }
-        DownloadStatus::Pending | DownloadStatus::InProgress => {}
+        DownloadStatus::Pending => {
+            if !force_retry_failed
+                && !recheck_pending_placeholders
+                && entry.next_retry_at.is_some_and(|next| now < next)
+            {
+                return Ok(SingleDownloadResult::WaitingPlaceholder {
+                    next_retry_at: entry.next_retry_at.unwrap_or(now),
+                });
+            }
+        }
+        DownloadStatus::InProgress => {}
     }
 
     // Check if an existing recovered staged file already verifies cleanly
@@ -990,6 +1054,89 @@ fn download_and_install_one<P: SyncObjectProvider>(
         fs::create_dir_all(db.data_dir.join(STAGING_DOWNLOADS_REL_DIR))?;
         if let Err(err) = provider.get_to_file(&entry.object_key, &abs_staged_path) {
             let _ = fs::remove_file(&abs_staged_path);
+            if let Some(wait_reason) = is_acknowledged_placeholder_wait(&err) {
+                let was_concurrency_deferred = entry.status == DownloadStatus::Pending
+                    && entry.last_error.as_deref() == Some(CONCURRENCY_DEFER_REASON);
+                let is_concurrency_deferred = wait_reason == CONCURRENCY_DEFER_REASON;
+                let admitted_after_concurrency_wait =
+                    was_concurrency_deferred && !is_concurrency_deferred;
+
+                // On early checks (e.g. unrelated RemoteNotification bursts
+                // arriving before `next_retry_at`), preserve the existing
+                // attempt count and backoff deadline unless a concurrency-queued
+                // item just transitioned into an admitted download slot.
+                if !force_retry_failed
+                    && !admitted_after_concurrency_wait
+                    && entry.status == DownloadStatus::Pending
+                {
+                    if let Some(existing_next) = entry.next_retry_at {
+                        if now < existing_next {
+                            if restore_download_placeholder_pending_unchanged(
+                                db,
+                                token,
+                                runtime_mode,
+                                &entry.book_id,
+                                entry.asset_kind,
+                                &staged_rel_path,
+                                entry.attempt_count,
+                                existing_next,
+                                wait_reason,
+                                now,
+                            )? {
+                                return Ok(SingleDownloadResult::WaitingPlaceholder {
+                                    next_retry_at: existing_next,
+                                });
+                            }
+                            return Ok(SingleDownloadResult::SkippedStale);
+                        }
+                    }
+                }
+
+                // Do not charge a newly admitted download for prior
+                // `DeferredConcurrencyLimit` queue checks when it had no slot.
+                let prior_placeholder_attempts = if entry.status == DownloadStatus::Pending
+                    && !admitted_after_concurrency_wait
+                {
+                    entry.attempt_count
+                } else {
+                    0
+                };
+                let max_attempts = if is_concurrency_deferred {
+                    MAX_CONCURRENCY_DEFER_ATTEMPTS
+                } else {
+                    MAX_PLACEHOLDER_PENDING_ATTEMPTS
+                };
+
+                if prior_placeholder_attempts < max_attempts {
+                    if let Some(next_retry_at) = record_download_placeholder_pending(
+                        db,
+                        token,
+                        runtime_mode,
+                        &entry.book_id,
+                        entry.asset_kind,
+                        &staged_rel_path,
+                        prior_placeholder_attempts,
+                        wait_reason,
+                        now,
+                    )? {
+                        return Ok(SingleDownloadResult::WaitingPlaceholder { next_retry_at });
+                    }
+                    return Ok(SingleDownloadResult::SkippedStale);
+                }
+                let reason = format!("placeholder_pending_timeout: {wait_reason}");
+                record_download_failure(
+                    db,
+                    token,
+                    runtime_mode,
+                    &entry.book_id,
+                    entry.asset_kind,
+                    &staged_rel_path,
+                    entry.attempt_count,
+                    &reason,
+                    now,
+                )?;
+                return Ok(SingleDownloadResult::Failed);
+            }
             let reason = match err {
                 ProviderError::NotFound { .. } => {
                     format!("remote blob unavailable: {}", entry.object_key)
@@ -1524,6 +1671,100 @@ fn book_still_expects_asset_on(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn restore_download_placeholder_pending_unchanged(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    book_id: &str,
+    asset_kind: AssetKind,
+    claimed_staged_rel: &str,
+    attempt_count: u64,
+    next_retry_at: i64,
+    reason: &str,
+    now: i64,
+) -> ReconcileResult<bool> {
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_reconcile_schema_ready_on(&tx)?;
+    if verify_active_binding_on(&tx, token, runtime_mode).is_err() {
+        return Ok(false);
+    }
+    let rows = tx.execute(
+        "UPDATE sync_download_queue
+         SET status = 'pending', attempt_count = ?1, next_retry_at = ?2,
+             staged_rel_path = NULL, last_error = ?3, updated_at = ?4
+         WHERE provider = ?5 AND account_id = ?6 AND library_id = ?7
+           AND book_id = ?8 AND asset_kind = ?9
+           AND status = 'in_progress' AND staged_rel_path = ?10",
+        params![
+            attempt_count as i64,
+            next_retry_at,
+            reason,
+            now,
+            token.destination.provider,
+            token.destination.account_id,
+            token.destination.library_id.as_str(),
+            book_id,
+            asset_kind.as_str(),
+            claimed_staged_rel,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(rows > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_download_placeholder_pending(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    book_id: &str,
+    asset_kind: AssetKind,
+    claimed_staged_rel: &str,
+    prior_attempts: u64,
+    reason: &str,
+    now: i64,
+) -> ReconcileResult<Option<i64>> {
+    let next_attempts = prior_attempts.saturating_add(1);
+    let next_retry_at = now.saturating_add(compute_placeholder_recheck_backoff_ms(next_attempts));
+
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_reconcile_schema_ready_on(&tx)?;
+    if verify_active_binding_on(&tx, token, runtime_mode).is_err() {
+        return Ok(None);
+    }
+    let rows = tx.execute(
+        "UPDATE sync_download_queue
+         SET status = 'pending', attempt_count = ?1, next_retry_at = ?2,
+             staged_rel_path = NULL, last_error = ?3, updated_at = ?4
+         WHERE provider = ?5 AND account_id = ?6 AND library_id = ?7
+           AND book_id = ?8 AND asset_kind = ?9
+           AND status = 'in_progress' AND staged_rel_path = ?10",
+        params![
+            next_attempts as i64,
+            next_retry_at,
+            reason,
+            now,
+            token.destination.provider,
+            token.destination.account_id,
+            token.destination.library_id.as_str(),
+            book_id,
+            asset_kind.as_str(),
+            claimed_staged_rel,
+        ],
+    )?;
+    tx.commit()?;
+    Ok((rows > 0).then_some(next_retry_at))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_download_failure(
     db: &Db,
     token: &BindingToken,
@@ -1702,7 +1943,8 @@ pub fn cancel_all_downloads(
     Ok(count)
 }
 
-/// Durably re-enable one failed or cancelled download for immediate retry.
+/// Durably re-enable one pending, failed, or cancelled download for immediate
+/// retry with a fresh bounded placeholder-wait window.
 pub fn retry_download(
     db: &Db,
     token: &BindingToken,
@@ -1720,10 +1962,11 @@ pub fn retry_download(
     let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
     let rows = tx.execute(
         "UPDATE sync_download_queue
-         SET status = 'pending', next_retry_at = NULL, last_error = NULL, updated_at = ?1
+         SET status = 'pending', attempt_count = 0, next_retry_at = NULL,
+             last_error = NULL, updated_at = ?1
          WHERE provider = ?2 AND account_id = ?3 AND library_id = ?4
            AND book_id = ?5 AND asset_kind = ?6
-           AND status IN ('failed', 'cancelled')",
+           AND status IN ('pending', 'failed', 'cancelled')",
         params![
             now,
             token.destination.provider,
@@ -1737,7 +1980,8 @@ pub fn retry_download(
     Ok(rows > 0)
 }
 
-/// Durably re-enable all failed (and optionally cancelled) downloads for immediate retry.
+/// Durably re-enable all failed (and optionally cancelled) downloads and clear
+/// any pending placeholder re-check backoff for immediate retry.
 pub fn retry_all_downloads(
     db: &Db,
     token: &BindingToken,
@@ -1754,14 +1998,16 @@ pub fn retry_all_downloads(
     let _ = verify_active_binding_on(&tx, token, runtime_mode)?;
     let sql = if include_cancelled {
         "UPDATE sync_download_queue
-         SET status = 'pending', next_retry_at = NULL, last_error = NULL, updated_at = ?1
+         SET status = 'pending', attempt_count = 0, next_retry_at = NULL,
+             last_error = NULL, updated_at = ?1
          WHERE provider = ?2 AND account_id = ?3 AND library_id = ?4
-           AND status IN ('failed', 'cancelled')"
+           AND status IN ('pending', 'failed', 'cancelled')"
     } else {
         "UPDATE sync_download_queue
-         SET status = 'pending', next_retry_at = NULL, last_error = NULL, updated_at = ?1
+         SET status = 'pending', attempt_count = 0, next_retry_at = NULL,
+             last_error = NULL, updated_at = ?1
          WHERE provider = ?2 AND account_id = ?3 AND library_id = ?4
-           AND status = 'failed'"
+           AND (status = 'failed' OR (status = 'pending' AND next_retry_at IS NOT NULL))"
     };
     let rows = tx.execute(
         sql,

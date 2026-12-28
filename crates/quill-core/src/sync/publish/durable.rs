@@ -404,6 +404,9 @@ pub enum PublishCycleOutcome {
     UpToDate {
         remote_check: RemoteCheckOutcome,
     },
+    PausedAmbiguousSiblings {
+        remote_check: RemoteCheckOutcome,
+    },
     StagedPendingConfirmation {
         remote_check: RemoteCheckOutcome,
         writer_id: WriterId,

@@ -180,6 +180,9 @@ fn map_recovery_err_code(err: &RecoveryError) -> &'static str {
                 "verification_failed"
             }
         }
+        RecoveryError::CorruptState(s) if s.contains("incomplete_discovery") => {
+            "incomplete_discovery"
+        }
         _ => "recovery_failed",
     }
 }
@@ -2623,27 +2626,32 @@ impl LibrarySyncController {
                     });
                 }
             }
-            let has_pending_pub_err = self
+            let pending_pub_err = self
                 .pending_pub_pause_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_some();
+                .clone();
+            let owned_by_status_card = pending_pub_err.is_none()
+                || pending_pub_err.as_deref() == Some("ambiguous_sibling_libraries");
             if let Some(rec) = db_runs.iter().find(|r| &r.run_id == run_id) {
-                // Only hide a healthy active destination's `Publishing` run
-                // (owned by the background follow-up / status card). Always
-                // surface failed `DbCommitted` OR errored `Publishing` runs
-                // (e.g. failed first PUT) so the reader gets explicit Retry +
+                // Hide an active destination's `Publishing` run when it is
+                // owned by the connected status or sibling-pause card so a
+                // sibling-blocked user gets only the honest `paused_siblings`
+                // card with Retry + Disconnect instead of a misleading
+                // "Finish recovering your library" / Resume loop. Always
+                // surface `DbCommitted` or genuinely errored `Publishing` runs
+                // (e.g. failed first PUT) so the user gets explicit Resume +
                 // Restore backup actions!
-                let is_healthy_active_pending_pub = !rec.scenario.is_local_only()
+                let is_status_owned_active_pending_pub = !rec.scenario.is_local_only()
                     && rec.phase == RecoveryRunPhase::Publishing
                     && rec.last_error.is_none()
-                    && !has_pending_pub_err
+                    && owned_by_status_card
                     && active_dest.is_some_and(|ad| {
                         rec.provider.as_deref() == Some(ad.provider.as_str())
                             && rec.account_id.as_deref() == Some(ad.account_id.as_str())
                             && rec.library_id.as_deref() == Some(ad.library_id.as_str())
                     });
-                if is_healthy_active_pending_pub {
+                if is_status_owned_active_pending_pub {
                     continue;
                 }
                 return Some(IncompleteRecoveryRunSummary {
@@ -2928,12 +2936,12 @@ impl LibrarySyncController {
             match entry.asset_kind {
                 AssetKind::BookFile => {
                     pending_downloads += 1;
-                    let err_raw = entry.last_error.as_deref().unwrap_or("");
-                    let err_lower = err_raw.to_ascii_lowercase();
-                    if err_lower.contains("low_disk_space") || err_lower.contains("enospc") {
-                        has_low_space_download = true;
-                    }
-                    if entry.status == DownloadStatus::Failed || !err_raw.is_empty() {
+                    if entry.status == DownloadStatus::Failed {
+                        let err_raw = entry.last_error.as_deref().unwrap_or("");
+                        let err_lower = err_raw.to_ascii_lowercase();
+                        if err_lower.contains("low_disk_space") || err_lower.contains("enospc") {
+                            has_low_space_download = true;
+                        }
                         let code = classify_download_error_code(&err_lower);
                         let title = book_titles
                             .get(&entry.book_id)
@@ -4343,11 +4351,11 @@ impl LibrarySyncController {
                 book_id,
                 AssetKind::Cover,
             );
-            self.emit_single_book_refresh(book_id);
             if self.sync_worker.is_active() {
                 self.sync_worker.trigger_manual_retry();
                 let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
             }
+            self.emit_single_book_refresh(book_id);
             self.invalidate_evidence_cache();
             return self.get_status();
         }
@@ -4375,9 +4383,9 @@ impl LibrarySyncController {
                 book_id,
                 AssetKind::Cover,
             );
-            self.emit_single_book_refresh(book_id);
         }
         self.try_attach_or_resume_active_destination(true)?;
+        self.emit_single_book_refresh(book_id);
         self.invalidate_evidence_cache();
         self.get_status()
     }

@@ -31,12 +31,12 @@ use crate::sync::publish::{
     is_exact_staged_manifest_in_flight, load_destination, load_staged_generation_summary,
     publish_cycle_with_remote_check_and_abort, reconstruct_library_view_with_mode,
     validate_protection_mode_for_runtime, BindingToken, ConfirmationStatus, DestinationKey,
-    DurablePublishError, ObjectMeta, PublishCycleOutcome, PublicationRuntimeMode, PutOutcome,
-    ReconstructError, SyncObjectProvider,
+    DurablePublishError, ObjectMeta, ProviderError, PublishCycleOutcome, PublicationRuntimeMode,
+    PutOutcome, ReconstructError, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     apply_projection_in_tx, canonical_rel_path_key, is_safe_book_rel_path, reconcile,
-    ReconcileOptions, ReconcileReport, ReconcileTrigger,
+    reconcile_with_known_siblings, ReconcileOptions, ReconcileReport, ReconcileTrigger,
 };
 
 use super::baseline::{
@@ -1540,83 +1540,218 @@ pub fn commit_recovery_with_account_switch<P: SyncObjectProvider>(
             live_non_sync,
         )
     };
-    update_run_phase_in_db(db, &run_id, RecoveryRunPhase::Publishing, None, now)?;
-    journal.phase = RecoveryRunPhase::Publishing;
-    journal.remote_publish_attempted = true;
-    journal.updated_at = now;
-    write_journal_atomic(&run_abs_dir, &journal)?;
-
     // Wire cooperative recovery cancellation into the provider boundary for the
     // duration of coordinated publication (restored unconditionally on drop),
     // and durably persist cancellation + binding disconnect if cancelled before
     // or during publication so restart cannot continue publishing!
+    //
+    // Check sibling libraries and incomplete discovery BEFORE setting
+    // `remote_publish_attempted = true` or sending any baseline/writer PUT:
+    // - Known siblings keep `remote_publish_attempted` false, carry the exact
+    //   sibling IDs through read-only reconciliation so a changing listing
+    //   cannot publish/prune without the baseline, and hold the run cleanly at
+    //   `Publishing`.
+    // - Incomplete sibling/container discovery fails closed at `DbCommitted`
+    //   with zero writes and the rollback backup intact.
     let publish_res = {
         let cancel_guard = ExternalCancelGuard::attach(prov, Arc::clone(&cancel.cancelled));
         let prov = &mut *cancel_guard.provider;
+        let lib_prefix = ObjectKey::library_prefix(&binding_token.destination.library_id);
 
-        let baseline_res = publish_baseline_if_needed(
-            &fresh_preview.encoded_baseline,
-            fresh_preview.will_publish_new_baseline,
-            prov,
-        );
-        match baseline_res {
-            Err(err) => Err(err),
-            Ok((baseline_put_outcome, baseline_confirmed)) => {
-                if let Err(err) = cancel.check("after_baseline_before_writer_publish") {
+        let pre_siblings_res = prov.discover_sibling_libraries().map(|mut sibs| {
+            sibs.retain(|id| *id != binding_token.destination.library_id);
+            sibs.sort();
+            sibs.dedup();
+            sibs
+        });
+        match pre_siblings_res {
+            Err(err) => {
+                let rec_err = RecoveryError::from(err);
+                let reason = rec_err.to_string();
+                journal.last_error = Some(reason.clone());
+                journal.updated_at = now;
+                let _ = update_run_phase_in_db(
+                    db,
+                    &run_id,
+                    RecoveryRunPhase::DbCommitted,
+                    Some(&reason),
+                    now,
+                );
+                let _ = write_journal_atomic(&run_abs_dir, &journal);
+                Err(rec_err)
+            }
+            Ok(pre_siblings) if !pre_siblings.is_empty() => {
+                update_run_phase_in_db(db, &run_id, RecoveryRunPhase::Publishing, None, now)?;
+                journal.phase = RecoveryRunPhase::Publishing;
+                journal.updated_at = now;
+                write_journal_atomic(&run_abs_dir, &journal)?;
+
+                reconcile_with_known_siblings(
+                    db,
+                    &binding_token,
+                    confirmation.request.runtime_mode,
+                    prov,
+                    ReconcileTrigger::Manual,
+                    &ReconcileOptions {
+                        observed_account_id: confirmation.request.observed_account_id.clone(),
+                        now_ms: Some(now),
+                        force_retry_failed: true,
+                        retry_cancelled: false,
+                        verify_local_integrity: true,
+                        abort_flag: Some(Arc::clone(&cancel.cancelled)),
+                    },
+                    &pre_siblings,
+                )
+                .map_err(RecoveryError::from)
+                .map(|rec_out| {
+                    let pub_clone = rec_out.publish.clone();
+                    (None, Some(pub_clone), Some(rec_out), true)
+                })
+            }
+            Ok(_) => {
+                if let Some(reason) = prov.unresolved_discovery_reason(&lib_prefix) {
+                    let err = RecoveryError::CorruptState(format!(
+                        "incomplete_discovery ({reason}); publication refused and rollback backup retained"
+                    ));
+                    let err_str = err.to_string();
+                    journal.last_error = Some(err_str.clone());
+                    journal.updated_at = now;
+                    let _ = update_run_phase_in_db(
+                        db,
+                        &run_id,
+                        RecoveryRunPhase::DbCommitted,
+                        Some(&err_str),
+                        now,
+                    );
+                    let _ = write_journal_atomic(&run_abs_dir, &journal);
                     Err(err)
-                } else if fresh_preview.remote_writer_ids.is_empty() {
-                    publish_cycle_with_remote_check_and_abort(
-                        db,
-                        &binding_token,
-                        confirmation.request.runtime_mode,
-                        prov,
-                        Some(cancel.cancelled.as_ref()),
-                        |db, token, runtime_mode, provider| {
-                            check_remote_compatibility_and_forks(db, token, runtime_mode, provider)
-                                .map(|rc| (rc, None))
-                        },
-                    )
-                    .map_err(RecoveryError::from)
-                    .map(|pub_out| {
-                        let pub_done = matches!(
-                            pub_out,
-                            PublishCycleOutcome::Confirmed { .. }
-                                | PublishCycleOutcome::UpToDate { .. }
-                        );
-                        (
-                            baseline_put_outcome,
-                            Some(pub_out),
-                            None,
-                            !(pub_done && baseline_confirmed),
-                        )
-                    })
                 } else {
-                    reconcile(
-                        db,
-                        &binding_token,
-                        confirmation.request.runtime_mode,
+                    update_run_phase_in_db(db, &run_id, RecoveryRunPhase::Publishing, None, now)?;
+                    journal.phase = RecoveryRunPhase::Publishing;
+                    journal.remote_publish_attempted = true;
+                    journal.updated_at = now;
+                    write_journal_atomic(&run_abs_dir, &journal)?;
+
+                    let baseline_res = publish_baseline_if_needed(
+                        &fresh_preview.encoded_baseline,
+                        fresh_preview.will_publish_new_baseline,
                         prov,
-                        ReconcileTrigger::Manual,
-                        &ReconcileOptions {
-                            observed_account_id: confirmation.request.observed_account_id.clone(),
-                            now_ms: Some(now),
-                            force_retry_failed: true,
-                            retry_cancelled: false,
-                            verify_local_integrity: true,
-                            abort_flag: Some(Arc::clone(&cancel.cancelled)),
-                        },
-                    )
-                    .map_err(RecoveryError::from)
-                    .map(|rec_out| {
-                        let pub_done = matches!(
-                            rec_out.publish,
-                            PublishCycleOutcome::Confirmed { .. }
-                                | PublishCycleOutcome::UpToDate { .. }
-                        );
-                        let pub_clone = rec_out.publish.clone();
-                        let waiting = !(pub_done && baseline_confirmed && rec_out.verified_complete);
-                        (baseline_put_outcome, Some(pub_clone), Some(rec_out), waiting)
-                    })
+                    );
+                    match baseline_res {
+                        Err(err) => Err(err),
+                        Ok((baseline_put_outcome, baseline_confirmed)) => {
+                            if let Err(err) = cancel.check("after_baseline_before_writer_publish") {
+                                Err(err)
+                            } else if fresh_preview.remote_writer_ids.is_empty() {
+                                publish_cycle_with_remote_check_and_abort(
+                                    db,
+                                    &binding_token,
+                                    confirmation.request.runtime_mode,
+                                    prov,
+                                    Some(cancel.cancelled.as_ref()),
+                                    |db, token, runtime_mode, provider| {
+                                        let rc = check_remote_compatibility_and_forks(
+                                            db,
+                                            token,
+                                            runtime_mode,
+                                            provider,
+                                        )?;
+                                        let lp = ObjectKey::library_prefix(
+                                            &token.destination.library_id,
+                                        );
+                                        let sib_guard = match provider.discover_sibling_libraries()
+                                        {
+                                            Ok(mut sibs) => {
+                                                sibs.retain(|id| {
+                                                    *id != token.destination.library_id
+                                                });
+                                                if !sibs.is_empty() {
+                                                    Some(ProviderError::Transient {
+                                                        key: Box::new(ObjectKey::blob(
+                                                            token.destination.library_id.clone(),
+                                                            Sha256Digest::from_bytes(&[]),
+                                                        )),
+                                                        reason: format!(
+                                                            "ambiguous_sibling_libraries: {} unexpected sibling library(ies) detected; outbound writes paused",
+                                                            sibs.len()
+                                                        ),
+                                                    })
+                                                } else {
+                                                    provider
+                                                        .unresolved_discovery_reason(&lp)
+                                                        .map(|reason| ProviderError::Transient {
+                                                            key: Box::new(ObjectKey::blob(
+                                                                token
+                                                                    .destination
+                                                                    .library_id
+                                                                    .clone(),
+                                                                Sha256Digest::from_bytes(&[]),
+                                                            )),
+                                                            reason: format!(
+                                                                "incomplete_discovery ({reason}); refusing unsafe publication"
+                                                            ),
+                                                        })
+                                                }
+                                            }
+                                            Err(err) => Some(err),
+                                        };
+                                        Ok::<_, DurablePublishError>((rc, sib_guard))
+                                    },
+                                )
+                                .map_err(RecoveryError::from)
+                                .map(|pub_out| {
+                                    let pub_done = matches!(
+                                        pub_out,
+                                        PublishCycleOutcome::Confirmed { .. }
+                                            | PublishCycleOutcome::UpToDate { .. }
+                                    );
+                                    (
+                                        baseline_put_outcome,
+                                        Some(pub_out),
+                                        None,
+                                        !(pub_done && baseline_confirmed),
+                                    )
+                                })
+                            } else {
+                                reconcile(
+                                    db,
+                                    &binding_token,
+                                    confirmation.request.runtime_mode,
+                                    prov,
+                                    ReconcileTrigger::Manual,
+                                    &ReconcileOptions {
+                                        observed_account_id: confirmation
+                                            .request
+                                            .observed_account_id
+                                            .clone(),
+                                        now_ms: Some(now),
+                                        force_retry_failed: true,
+                                        retry_cancelled: false,
+                                        verify_local_integrity: true,
+                                        abort_flag: Some(Arc::clone(&cancel.cancelled)),
+                                    },
+                                )
+                                .map_err(RecoveryError::from)
+                                .map(|rec_out| {
+                                    let pub_done = matches!(
+                                        rec_out.publish,
+                                        PublishCycleOutcome::Confirmed { .. }
+                                            | PublishCycleOutcome::UpToDate { .. }
+                                    );
+                                    let pub_clone = rec_out.publish.clone();
+                                    let waiting = !(pub_done
+                                        && baseline_confirmed
+                                        && rec_out.verified_complete);
+                                    (
+                                        baseline_put_outcome,
+                                        Some(pub_clone),
+                                        Some(rec_out),
+                                        waiting,
+                                    )
+                                })
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2492,7 +2627,32 @@ pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
                 tok.check("before_resume_publish")?;
             }
 
-            journal.remote_publish_attempted = true;
+            // Check for unexpected sibling libraries and incomplete discovery
+            // BEFORE setting `remote_publish_attempted = true` or sending any
+            // baseline PUT or writer publication!
+            let lib_prefix = ObjectKey::library_prefix(&token.destination.library_id);
+            let mut pre_siblings = prov.discover_sibling_libraries()?;
+            pre_siblings.retain(|id| *id != token.destination.library_id);
+            pre_siblings.sort();
+            pre_siblings.dedup();
+
+            if pre_siblings.is_empty() {
+                if let Some(reason) = prov.unresolved_discovery_reason(&lib_prefix) {
+                    let err = RecoveryError::CorruptState(format!(
+                        "incomplete_discovery ({reason}); publication refused and rollback backup retained"
+                    ));
+                    let err_str = err.to_string();
+                    journal.last_error = Some(err_str.clone());
+                    journal.updated_at = now;
+                    let _ = update_run_phase_in_db(db, run_id, previous_phase, Some(&err_str), now);
+                    let _ = write_journal_atomic(&run_abs_dir, &journal);
+                    return Err(err);
+                }
+            }
+
+            if pre_siblings.is_empty() {
+                journal.remote_publish_attempted = true;
+            }
             journal.phase = RecoveryRunPhase::Publishing;
             journal.updated_at = now;
             write_journal_atomic(&run_abs_dir, &journal)?;
@@ -2500,8 +2660,8 @@ pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
 
             // Idempotently ensure the MigrationBaseline object (if established
             // by this run) is uploaded and verify its EXACT confirmed digest & size!
-            let mut baseline_confirmed = true;
-            if journal.will_publish_new_baseline {
+            let mut baseline_confirmed = !journal.will_publish_new_baseline;
+            if journal.will_publish_new_baseline && pre_siblings.is_empty() {
                 if let Some(tok) = cancel {
                     tok.check("before_resume_baseline_put")?;
                 }
@@ -2525,7 +2685,7 @@ pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
                 tok.check("before_resume_reconcile")?;
             }
 
-            let rec_report = reconcile(
+            let rec_report = reconcile_with_known_siblings(
                 db,
                 &token,
                 runtime_mode,
@@ -2539,6 +2699,7 @@ pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
                     verify_local_integrity: true,
                     abort_flag,
                 },
+                &pre_siblings,
             )?;
             drop(cancel_guard);
 

@@ -1229,4 +1229,75 @@ describe("LibrarySyncSettings", () => {
     expect(blockers.textContent).toContain("此 Mac 仍保留另一个书库的同步历史");
     expect(blockers.textContent).toContain("重新登录原 Apple 账户");
   });
+
+  it("shows honest paused_siblings card in EN and ZH without a misleading incomplete recovery loop", async () => {
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") {
+        return baseStatus({
+          state: "paused_siblings",
+          errorCode: "ambiguous_sibling_libraries",
+          connectedLibrary: {
+            libraryId: "lib-bound001",
+            displayCode: "BOUND001",
+            lastVerifiedSyncAt: null,
+            pendingUploads: 2,
+            pendingDownloads: 0,
+            pendingCoverDownloads: 0,
+            failedDownloads: [],
+            totalBooks: 3,
+            availableOfflineBooks: 3,
+            siblingLibraries: [
+              {
+                libraryId: "lib-bound001",
+                displayCode: "BOUND001",
+                isConnected: true,
+                hasPlaceholders: false,
+              },
+              {
+                libraryId: "lib-other002",
+                displayCode: "OTHER002",
+                isConnected: false,
+                hasPlaceholders: false,
+              },
+            ],
+          },
+          recovery: {
+            needsAttention: false,
+            missingBookCount: 0,
+            invalidBookCount: 0,
+            totalLocalBooks: 3,
+            readableLocalBooks: 3,
+            hasLegacyEvidence: false,
+            incompleteRun: null,
+            lastCompletedRecovery: null,
+          },
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="library-sync-incomplete-recovery"]')).toBeNull();
+    const attention = container.querySelector('[data-testid="library-sync-attention"]')!;
+    expect(attention).not.toBeNull();
+    expect(attention.textContent).toContain("Outbound syncing and cleanup are paused safely");
+    expect(attention.textContent).toContain("Once iCloud Drive has only your connected library");
+    expect(attention.textContent).not.toContain("Leave only one library");
+    expect(attention.textContent).toContain("BOUND001");
+    expect(attention.textContent).toContain("OTHER002");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-incomplete-recovery"]')).toBeNull();
+    expect(attention.textContent).toContain("上传与清理已安全暂停");
+    expect(attention.textContent).toContain("仅保留当前已连接的书库");
+    expect(attention.textContent).toContain("重试");
+  });
 });
