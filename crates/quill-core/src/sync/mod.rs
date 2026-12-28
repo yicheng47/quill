@@ -29,6 +29,7 @@ pub mod icloud_probe;
 pub mod identity;
 pub mod merge;
 pub mod publish;
+pub mod reader_state;
 pub mod reconcile;
 pub mod recovery;
 #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
@@ -39,3 +40,5 @@ pub mod worker;
 mod capture_tests;
 #[cfg(test)]
 mod controller_tests;
+#[cfg(test)]
+mod reader_state_tests;

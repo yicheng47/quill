@@ -826,7 +826,10 @@ pub(crate) fn process_download_queue<P: SyncObjectProvider>(
                 summary.affected.book_ids.insert(entry.book_id.clone());
                 summary.affected.cover_book_ids.insert(entry.book_id);
             }
-            SingleDownloadResult::Failed => summary.failed += 1,
+            SingleDownloadResult::Failed => {
+                summary.failed += 1;
+                summary.affected.book_ids.insert(entry.book_id);
+            }
             SingleDownloadResult::SkippedBackoff => summary.skipped_backoff += 1,
             SingleDownloadResult::SkippedCancelled => summary.skipped_cancelled += 1,
             SingleDownloadResult::SkippedStale => summary.skipped_stale += 1,

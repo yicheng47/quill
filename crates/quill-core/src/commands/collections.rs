@@ -76,7 +76,11 @@ pub(crate) fn do_create_collection(name: &str, db: &Db) -> AppResult<Collection>
 }
 
 pub fn create_collection(core: &Core, name: String) -> AppResult<Collection> {
-    do_create_collection(&name, &core.db)
+    let col = do_create_collection(&name, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.collection_ids.insert(col.id.clone());
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(col)
 }
 
 pub(crate) fn do_rename_collection(id: &str, name: &str, db: &Db) -> AppResult<()> {
@@ -105,18 +109,57 @@ pub(crate) fn do_rename_collection(id: &str, name: &str, db: &Db) -> AppResult<(
 }
 
 pub fn rename_collection(core: &Core, id: String, name: String) -> AppResult<()> {
-    do_rename_collection(&id, &name, &core.db)
+    do_rename_collection(&id, &name, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.collection_ids.insert(id);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
-pub(crate) fn do_delete_collection(id: &str, db: &Db) -> AppResult<()> {
+pub(crate) fn do_delete_collection_with_prune(
+    id: &str,
+    db: &Db,
+) -> AppResult<(Vec<String>, crate::sync::reader_state::PrunedAncestors)> {
     with_synced_tx(db, |tx, ctx| {
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "collection", id)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
             params![id],
             |r| r.get(0),
         )?;
         if !exists {
-            return Ok(());
+            return Ok((
+                Vec::new(),
+                crate::sync::reader_state::PrunedAncestors::default(),
+            ));
+        }
+        let mut book_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT book_id FROM collection_books WHERE collection_id = ?1")?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_collection_memberships')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT book_id FROM sync_collection_memberships WHERE collection_id = ?1",
+            )?;
+            let sync_books = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for bid in sync_books {
+                if !book_ids.contains(&bid) {
+                    book_ids.push(bid);
+                }
+            }
         }
         ctx.record_collection_deleted(tx, id)?;
         tx.execute(
@@ -124,12 +167,29 @@ pub(crate) fn do_delete_collection(id: &str, db: &Db) -> AppResult<()> {
             params![id],
         )?;
         tx.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
-        Ok(())
+
+        // Deleting a collection must never silently delete or unlink a book
+        // whose sole surviving reason was this collection membership.
+        crate::sync::reader_state::ensure_no_book_suppressed_by_collection_change_on(tx, &book_ids)?;
+        Ok((book_ids, crate::sync::reader_state::PrunedAncestors::default()))
     })
 }
 
+pub(crate) fn do_delete_collection(id: &str, db: &Db) -> AppResult<()> {
+    let (_book_ids, pruned) = do_delete_collection_with_prune(id, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
+}
+
 pub fn delete_collection(core: &Core, id: String) -> AppResult<()> {
-    do_delete_collection(&id, &core.db)
+    let (book_ids, pruned) = do_delete_collection_with_prune(&id, &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.collection_ids.insert(id);
+    affected.book_ids.extend(book_ids);
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub(crate) fn do_reorder_collections(ids: &[String], db: &Db) -> AppResult<()> {
@@ -205,14 +265,19 @@ pub fn add_book_to_collection(
     collection_id: String,
     book_id: String,
 ) -> AppResult<()> {
-    do_add_book_to_collection(&collection_id, &book_id, &core.db)
+    do_add_book_to_collection(&collection_id, &book_id, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.collection_ids.insert(collection_id);
+    affected.book_ids.insert(book_id);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
-pub(crate) fn do_remove_book_from_collection(
+pub(crate) fn do_remove_book_from_collection_with_prune(
     collection_id: &str,
     book_id: &str,
     db: &Db,
-) -> AppResult<()> {
+) -> AppResult<crate::sync::reader_state::PrunedAncestors> {
     with_synced_tx(db, |tx, ctx| {
         let deleted = tx.execute(
             "DELETE FROM collection_books WHERE collection_id = ?1 AND book_id = ?2",
@@ -220,9 +285,31 @@ pub(crate) fn do_remove_book_from_collection(
         )?;
         if deleted > 0 {
             ctx.record_membership_removed(tx, collection_id, book_id)?;
+            // Removing a book from a collection must never silently suppress
+            // or delete the book itself; direct the user to Keep/Delete the book first.
+            crate::sync::reader_state::ensure_no_book_suppressed_by_collection_change_on(
+                tx,
+                &[book_id.to_string()],
+            )?;
+            return crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                None,
+                Some(collection_id),
+                None,
+            );
         }
-        Ok(())
+        Ok(crate::sync::reader_state::PrunedAncestors::default())
     })
+}
+
+pub(crate) fn do_remove_book_from_collection(
+    collection_id: &str,
+    book_id: &str,
+    db: &Db,
+) -> AppResult<()> {
+    let pruned = do_remove_book_from_collection_with_prune(collection_id, book_id, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
 }
 
 pub fn remove_book_from_collection(
@@ -230,7 +317,14 @@ pub fn remove_book_from_collection(
     collection_id: String,
     book_id: String,
 ) -> AppResult<()> {
-    do_remove_book_from_collection(&collection_id, &book_id, &core.db)
+    let pruned = do_remove_book_from_collection_with_prune(&collection_id, &book_id, &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.collection_ids.insert(collection_id);
+    affected.book_ids.insert(book_id);
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub fn list_books_in_collection(core: &Core, collection_id: String) -> AppResult<Vec<String>> {

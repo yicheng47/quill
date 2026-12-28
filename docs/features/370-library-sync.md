@@ -36,6 +36,21 @@ Keep the layout usable at the minimum window size and in English, Chinese, light
 
 M5b enforces single-library destination isolation without new storage tables or schema changes. Local sync history (`sync_*` causal records, tombstones, deleted notes, pending dirty revisions, staged work, and non-local migration baselines) is bound to one `(provider, account_id, library_id)` destination. When another destination's history is retained — or ownership and isolation cannot be proved, even with empty dirty queues or across two accounts sharing the same `library_id` — Quill blocks switching before binding, mutation, or publication and never drops old history to make a switch pass. Readers can safely return to the original Apple Account and library or stay disconnected for offline reading; clean switches with no retained foreign history and same-account cancelled-setup retries remain supported. Separate per-destination histories are deferred to a later provider-switching milestone.
 
+## Reader and library controls for M5c
+
+Use the same private Pencil file, `quill/desktop/specs/370-library-sync.pen`. Follow the existing reader and library controls in the running app. These examples show selected states in a single-device window. Omit sync affordances in unsupported builds and when no state requires them.
+
+| Pencil node | Behavior |
+| --- | --- |
+| `iLbJB`, `Jlsuw` | Use option A. When saved positions differ, show the count in the progress controls. Opening a book uses the projected position. An already open reader stays on its own page. Each choice shows status, progress and chapter or PDF page when known. Use a neutral label when origin is unknown. Opening or dismissing the picker leaves every version intact. Only explicit confirmation resolves the competing positions across devices. |
+| `S5JGnz`, `WFiMP` | In the reader and Highlights, show the number of distinct note versions and offer Review. Display all versions including a cleared note. Let the reader use one text or edit a combined draft. Save replaces only versions reviewed. Cancel retains all versions. Preserve a draft on a newer change, prompt to review it and never expose raw identifiers. |
+| `J4NL9N`, `oNxIJ` | Represent pending and failed downloads in grid and list views without changing reading progress. Open only verified books. Missing covers use the normal fallback. Show retry, offline, low-space or disconnected guidance as appropriate. Open the file on arrival only if the reader is still waiting for it. Leaving the reader must never pop a new window. |
+| `WFiMP` | For a book or highlight retained because of an unseen edit during deletion, explain why and offer Keep or Delete. Show the specific item and consequences before deleting. Cancel keeps the conflict. Reject a stale confirmation if the affected item or its descendants changed. Use the same interaction for other applicable surviving records. |
+
+Keep long notes and lists accessible in narrow windows. Use localized English and Chinese text, keyboard actions, predictable focus return, readable light and dark surfaces and explicit status text. Avoid rendering a note as resolved, or a book as available, before the core confirms it.
+
+Exercise LIB-06, RDR-01, RDR-04 and RDR-06, plus the scenarios in the M5c brief. Verify both sides of a two-library simulation including a new edit during resolution. Record unavailable real iCloud and signed-device checks for M6.
+
 ## Verification
 
 For M2a, use two offline replicas and shared fixtures. Finish at 100% without losing the resume location. Preserve independent note and color edits, divergent positions and competing note texts. Repeated delivery in either order must converge. There is no live app check for this isolated merge code.

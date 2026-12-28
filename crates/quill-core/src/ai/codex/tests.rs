@@ -1307,6 +1307,7 @@ async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
         host: Arc::clone(&host) as Arc<dyn ShellHost>,
         sync_worker,
         sync_controller,
+        reading_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         write_queue: OrderedWriteQueue::new(),
         mcp_notify_watcher: std::sync::Mutex::new(None),
     });

@@ -189,7 +189,12 @@ pub fn create_chat(
     title: Option<String>,
     model: Option<String>,
 ) -> AppResult<Chat> {
-    do_create_chat(&book_id, title.as_deref(), model.as_deref(), &core.db)
+    let chat = do_create_chat(&book_id, title.as_deref(), model.as_deref(), &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.chat_ids.insert(chat.id.clone());
+    affected.book_ids.insert(chat.book_id.clone());
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(chat)
 }
 
 pub(crate) fn query_chats(db: &Db, book_id: &str) -> AppResult<Vec<Chat>> {
@@ -374,29 +379,53 @@ pub fn get_chat(core: &Core, chat_id: String) -> AppResult<Chat> {
     Ok(chat)
 }
 
-pub(crate) fn do_delete_chat(chat_id: &str, db: &Db) -> AppResult<()> {
+pub(crate) fn do_delete_chat_with_prune(
+    chat_id: &str,
+    db: &Db,
+) -> AppResult<(Option<String>, crate::sync::reader_state::PrunedAncestors)> {
     with_synced_tx(db, |tx, ctx| {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chats WHERE id = ?1)",
-            params![chat_id],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Ok(());
-        }
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "chat", chat_id)?;
+        let book_id: Option<String> = tx
+            .query_row("SELECT book_id FROM chats WHERE id = ?1", params![chat_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(bid) = book_id else {
+            return Ok((None, crate::sync::reader_state::PrunedAncestors::default()));
+        };
         ctx.record_chat_deleted(tx, chat_id)?;
         tx.execute(
             "DELETE FROM chat_messages WHERE chat_id = ?1",
             params![chat_id],
         )?;
         tx.execute("DELETE FROM chats WHERE id = ?1", params![chat_id])?;
-        Ok(())
+        let pruned = crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+            tx,
+            Some(&bid),
+            None,
+            None,
+        )?;
+        Ok((Some(bid), pruned))
     })
 }
 
+pub(crate) fn do_delete_chat(chat_id: &str, db: &Db) -> AppResult<()> {
+    let (_, pruned) = do_delete_chat_with_prune(chat_id, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
+}
+
 pub fn delete_chat(core: &Core, chat_id: String) -> AppResult<()> {
-    do_delete_chat(&chat_id, &core.db)?;
+    let (book_id, pruned) = do_delete_chat_with_prune(&chat_id, &core.db)?;
     core.codex.forget_chat(&chat_id);
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.chat_ids.insert(chat_id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
     Ok(())
 }
 
@@ -426,7 +455,21 @@ pub(crate) fn do_rename_chat(chat_id: &str, title: &str, db: &Db) -> AppResult<(
 }
 
 pub fn rename_chat(core: &Core, chat_id: String, title: String) -> AppResult<()> {
-    do_rename_chat(&chat_id, &title, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM chats WHERE id = ?1", params![chat_id], |r| {
+            r.get(0)
+        })
+        .ok();
+    do_rename_chat(&chat_id, &title, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.chat_ids.insert(chat_id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub(crate) fn query_chat_messages(db: &Db, chat_id: &str) -> AppResult<Vec<ChatMsg>> {

@@ -98,21 +98,65 @@ pub fn add_bookmark(
     cfi: String,
     label: Option<String>,
 ) -> AppResult<Bookmark> {
-    do_add_bookmark(&book_id, &cfi, label.as_deref(), &core.db)
+    let bm = do_add_bookmark(&book_id, &cfi, label.as_deref(), &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.bookmark_ids.insert(bm.id.clone());
+    affected.book_ids.insert(bm.book_id.clone());
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(bm)
 }
 
-pub(crate) fn do_remove_bookmark(id: &str, db: &Db) -> AppResult<()> {
-    with_synced_tx(db, |tx, ctx| {
+pub(crate) fn do_remove_bookmark_with_prune(
+    id: &str,
+    db: &Db,
+) -> AppResult<crate::sync::reader_state::PrunedAncestors> {
+    let pruned = with_synced_tx(db, |tx, ctx| {
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "bookmark", id)?;
+        let book_id: Option<String> = tx
+            .query_row("SELECT book_id FROM bookmarks WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
         let deleted = tx.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
         if deleted > 0 {
             ctx.record_bookmark_deleted(tx, id)?;
+            return crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                book_id.as_deref(),
+                None,
+                None,
+            );
         }
-        Ok(())
-    })
+        Ok(crate::sync::reader_state::PrunedAncestors::default())
+    })?;
+    Ok(pruned)
+}
+
+#[cfg(test)]
+pub(crate) fn do_remove_bookmark(id: &str, db: &Db) -> AppResult<()> {
+    let pruned = do_remove_bookmark_with_prune(id, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
 }
 
 pub fn remove_bookmark(core: &Core, id: String) -> AppResult<()> {
-    do_remove_bookmark(&id, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM bookmarks WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let pruned = do_remove_bookmark_with_prune(&id, &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.bookmark_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 /// Shared query helper. Same shape as `list_bookmarks` — both the app
@@ -208,28 +252,92 @@ pub fn add_highlight(
     note: Option<String>,
     text_content: Option<String>,
 ) -> AppResult<Highlight> {
-    do_add_highlight(
+    let hl = do_add_highlight(
         &book_id,
         &cfi_range,
         color.as_deref(),
         note.as_deref(),
         text_content.as_deref(),
         &core.db,
-    )
+    )?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.highlight_ids.insert(hl.id.clone());
+    affected.book_ids.insert(hl.book_id.clone());
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(hl)
 }
 
-pub(crate) fn do_remove_highlight(id: &str, db: &Db) -> AppResult<()> {
-    with_synced_tx(db, |tx, ctx| {
+pub(crate) fn do_remove_highlight_checked_with_prune(
+    id: &str,
+    expected_delete_token: Option<&str>,
+    db: &Db,
+) -> AppResult<crate::sync::reader_state::PrunedAncestors> {
+    let pruned = with_synced_tx(db, |tx, ctx| {
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "highlight", id)?;
+        if let Some(expected_token) = expected_delete_token {
+            let current_token =
+                crate::sync::reader_state::compute_highlight_delete_token_on(tx, id)?;
+            if current_token != expected_token {
+                return Err(AppError::Other("sync_error:delete_stale".to_string()));
+            }
+        }
+        let book_id: Option<String> = tx
+            .query_row(
+                "SELECT book_id FROM highlights WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
         let deleted = tx.execute("DELETE FROM highlights WHERE id = ?1", params![id])?;
         if deleted > 0 {
             ctx.record_highlight_deleted(tx, id)?;
+            return crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                book_id.as_deref(),
+                None,
+                None,
+            );
         }
-        Ok(())
-    })
+        Ok(crate::sync::reader_state::PrunedAncestors::default())
+    })?;
+    Ok(pruned)
 }
 
+#[cfg(test)]
+pub(crate) fn do_remove_highlight(id: &str, db: &Db) -> AppResult<()> {
+    let pruned = do_remove_highlight_checked_with_prune(id, None, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
+}
+
+pub fn remove_highlight_checked(
+    core: &Core,
+    id: String,
+    expected_delete_token: Option<String>,
+) -> AppResult<()> {
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM highlights WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let pruned =
+        do_remove_highlight_checked_with_prune(&id, expected_delete_token.as_deref(), &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.highlight_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn remove_highlight(core: &Core, id: String) -> AppResult<()> {
-    do_remove_highlight(&id, &core.db)
+    remove_highlight_checked(core, id, None)
 }
 
 /// Shared query helper. Mirror of `list_highlights` for the MCP
@@ -432,7 +540,21 @@ pub(crate) fn do_update_highlight_note(id: &str, note: &str, db: &Db) -> AppResu
 }
 
 pub fn update_highlight_note(core: &Core, id: String, note: String) -> AppResult<()> {
-    do_update_highlight_note(&id, &note, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM highlights WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    do_update_highlight_note(&id, &note, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.highlight_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub(crate) fn do_update_highlight_color(id: &str, color: &str, db: &Db) -> AppResult<()> {
@@ -461,7 +583,21 @@ pub(crate) fn do_update_highlight_color(id: &str, color: &str, db: &Db) -> AppRe
 }
 
 pub fn update_highlight_color(core: &Core, id: String, color: String) -> AppResult<()> {
-    do_update_highlight_color(&id, &color, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM highlights WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    do_update_highlight_color(&id, &color, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.highlight_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 #[cfg(test)]

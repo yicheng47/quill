@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -185,6 +186,7 @@ pub struct Core {
     pub host: Arc<dyn ShellHost>,
     pub sync_worker: Arc<SyncWorker>,
     pub sync_controller: Arc<LibrarySyncController>,
+    pub(crate) reading_sessions: Mutex<HashMap<String, crate::sync::reader_state::OpenReadingSession>>,
     pub(crate) write_queue: OrderedWriteQueue,
     pub(crate) mcp_notify_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
@@ -373,6 +375,7 @@ fn boot_inner(
         host,
         sync_worker,
         sync_controller: Arc::clone(&sync_controller),
+        reading_sessions: Mutex::new(HashMap::new()),
         write_queue: OrderedWriteQueue::new(),
         mcp_notify_watcher: Mutex::new(mcp_notify_watcher),
     });

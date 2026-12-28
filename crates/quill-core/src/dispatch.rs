@@ -76,6 +76,22 @@ struct IdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DeleteBookArgs {
+    id: String,
+    #[serde(default)]
+    expected_delete_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveHighlightArgs {
+    id: String,
+    #[serde(default)]
+    expected_delete_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BookIdArgs {
     book_id: String,
 }
@@ -110,6 +126,8 @@ struct UpdateReadingProgressArgs {
     cfi: Option<String>,
     #[serde(default)]
     initial_layout: bool,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -526,6 +544,80 @@ struct LibrarySyncRunIdArgs {
     run_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncBookIdsArgs {
+    book_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncSessionIdArgs {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncGetReadingPositionsArgs {
+    book_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncResolveReadingPositionArgs {
+    book_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    status: String,
+    progress: u8,
+    #[serde(default)]
+    locator: Option<String>,
+    shown_version_tokens: Vec<String>,
+    expected_state_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncHighlightIdsArgs {
+    highlight_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncResolveHighlightNoteArgs {
+    highlight_id: String,
+    #[serde(default)]
+    note: Option<String>,
+    shown_version_tokens: Vec<String>,
+    expected_state_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncGetEntitySurvivalsArgs {
+    entity_kind: String,
+    entity_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncKeepEntityArgs {
+    entity_kind: String,
+    entity_id: String,
+    shown_deletion_tokens: Vec<String>,
+    expected_state_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncDeleteSurvivedEntityArgs {
+    entity_kind: String,
+    entity_id: String,
+    expected_state_token: String,
+}
+
 macro_rules! command_table {
     (
         sync {
@@ -610,18 +702,21 @@ command_table! {
             run_read(core, move |c| commands::books::get_book_counts(c, a.collection_id))
         },
         "delete_book" => |core, args| {
-            let a: IdArgs = parse_args(args)?;
-            run_ordered(core, move |c| commands::books::delete_book(c, a.id))
+            let a: DeleteBookArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::books::delete_book_checked(c, a.id, a.expected_delete_token)
+            })
         },
         "update_reading_progress" => |core, args| {
             let a: UpdateReadingProgressArgs = parse_args(args)?;
             run_ordered(core, move |c| {
-                commands::books::update_reading_progress(
+                commands::books::update_reading_progress_with_session(
                     c,
                     a.id,
                     a.progress,
                     a.cfi,
                     a.initial_layout,
+                    a.session_id,
                 )
             })
         },
@@ -718,8 +813,10 @@ command_table! {
             })
         },
         "remove_highlight" => |core, args| {
-            let a: IdArgs = parse_args(args)?;
-            run_ordered(core, move |c| commands::bookmarks::remove_highlight(c, a.id))
+            let a: RemoveHighlightArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::bookmarks::remove_highlight_checked(c, a.id, a.expected_delete_token)
+            })
         },
         "list_highlights" => |core, args| {
             let a: BookIdArgs = parse_args(args)?;
@@ -1064,6 +1161,111 @@ command_table! {
             let a: LibrarySyncRunIdArgs = parse_args(args)?;
             run_blocking(core, move |c| {
                 commands::sync::library_sync_cancel_recovery(c, a.run_id)
+            })
+        },
+
+        // Reader positions, conflicting edits, survival & availability (#370 M5c)
+        "sync_get_book_states" => |core, args| {
+            let a: SyncBookIdsArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_get_book_states(c, a.book_ids)
+            })
+        },
+        "sync_get_book_delete_state" => |core, args| {
+            let a: BookIdArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_get_book_delete_state(c, a.book_id)
+            })
+        },
+        "sync_open_reading_session" => |core, args| {
+            let a: BookIdArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_open_reading_session(c, a.book_id)
+            })
+        },
+        "sync_close_reading_session" => |core, args| {
+            let a: SyncSessionIdArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::sync::sync_close_reading_session(c, a.session_id)
+            })
+        },
+        "sync_get_reading_positions" => |core, args| {
+            let a: SyncGetReadingPositionsArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_get_reading_positions(c, a.book_id, a.session_id)
+            })
+        },
+        "sync_resolve_reading_position" => |core, args| {
+            let a: SyncResolveReadingPositionArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::sync::sync_resolve_reading_position(
+                    c,
+                    a.book_id,
+                    a.session_id,
+                    a.status,
+                    a.progress,
+                    a.locator,
+                    a.shown_version_tokens,
+                    a.expected_state_token,
+                )
+            })
+        },
+        "sync_get_highlight_states" => |core, args| {
+            let a: SyncHighlightIdsArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_get_highlight_states(c, a.highlight_ids)
+            })
+        },
+        "sync_resolve_highlight_note" => |core, args| {
+            let a: SyncResolveHighlightNoteArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::sync::sync_resolve_highlight_note(
+                    c,
+                    a.highlight_id,
+                    a.note,
+                    a.shown_version_tokens,
+                    a.expected_state_token,
+                )
+            })
+        },
+        "sync_get_entity_survivals" => |core, args| {
+            let a: SyncGetEntitySurvivalsArgs = parse_args(args)?;
+            run_read(core, move |c| {
+                commands::sync::sync_get_entity_survivals(c, a.entity_kind, a.entity_ids)
+            })
+        },
+        "sync_keep_entity" => |core, args| {
+            let a: SyncKeepEntityArgs = parse_args(args)?;
+            run_ordered(core, move |c| {
+                commands::sync::sync_keep_entity(
+                    c,
+                    a.entity_kind,
+                    a.entity_id,
+                    a.shown_deletion_tokens,
+                    a.expected_state_token,
+                )
+            })
+        },
+        "sync_delete_survived_entity" => |core, args| {
+            let a: SyncDeleteSurvivedEntityArgs = parse_args(args)?;
+            let is_chat = a.entity_kind == "chat";
+            let entity_id_for_codex = a.entity_id.clone();
+            let rx = core.write_queue.submit(Arc::clone(&core), move |c| {
+                commands::sync::sync_delete_survived_entity(
+                    c,
+                    a.entity_kind,
+                    a.entity_id,
+                    a.expected_state_token,
+                )
+            });
+            Box::pin(async move {
+                let res = rx
+                    .await
+                    .map_err(|_| AppError::Other("Ordered write task cancelled".into()))??;
+                if is_chat && res.status == "deleted" {
+                    core.codex.forget_chat(&entity_id_for_codex);
+                }
+                to_json(res)
             })
         },
     }
@@ -2152,7 +2354,7 @@ mod tests {
             CORE_COMMAND_NAMES.len(),
             "duplicate entries in CORE_COMMAND_NAMES"
         );
-        assert_eq!(CORE_COMMAND_NAMES.len(), 91);
+        assert_eq!(CORE_COMMAND_NAMES.len(), 102);
 
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
@@ -199,7 +199,7 @@ pub fn add_vocab_word(
     context_explanation: Option<String>,
     cfi: Option<String>,
 ) -> AppResult<VocabWord> {
-    do_add_vocab_word(
+    let vocab = do_add_vocab_word(
         &book_id,
         &word,
         &definition,
@@ -207,21 +207,66 @@ pub fn add_vocab_word(
         context_explanation.as_deref(),
         cfi.as_deref(),
         &core.db,
-    )
+    )?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.vocab_ids.insert(vocab.id.clone());
+    affected.book_ids.insert(vocab.book_id.clone());
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(vocab)
 }
 
-pub(crate) fn do_remove_vocab_word(id: &str, db: &Db) -> AppResult<()> {
+pub(crate) fn do_remove_vocab_word_with_prune(
+    id: &str,
+    db: &Db,
+) -> AppResult<crate::sync::reader_state::PrunedAncestors> {
     with_synced_tx(db, |tx, ctx| {
+        crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "vocab_word", id)?;
+        let book_id: Option<String> = tx
+            .query_row(
+                "SELECT book_id FROM vocab_words WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
         let deleted = tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
         if deleted > 0 {
             ctx.record_vocab_deleted(tx, id)?;
+            return crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                book_id.as_deref(),
+                None,
+                None,
+            );
         }
-        Ok(())
+        Ok(crate::sync::reader_state::PrunedAncestors::default())
     })
 }
 
+#[cfg(test)]
+pub(crate) fn do_remove_vocab_word(id: &str, db: &Db) -> AppResult<()> {
+    let pruned = do_remove_vocab_word_with_prune(id, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(())
+}
+
 pub fn remove_vocab_word(core: &Core, id: String) -> AppResult<()> {
-    do_remove_vocab_word(&id, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM vocab_words WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .ok();
+    let pruned = do_remove_vocab_word_with_prune(&id, &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.vocab_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    affected.merge_from(&pruned_affected);
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub(crate) fn query_vocab_words(db: &Db, book_id: &str) -> AppResult<Vec<VocabWord>> {
@@ -322,37 +367,85 @@ pub fn check_vocab_lemma(
     })
 }
 
-pub(crate) fn do_remove_vocab_lemma(word: &str, db: &Db) -> AppResult<usize> {
+pub(crate) fn do_remove_vocab_lemma_with_prune(
+    word: &str,
+    db: &Db,
+) -> AppResult<(usize, Vec<String>, crate::sync::reader_state::PrunedAncestors)> {
     let target_lower = word.trim().to_lowercase();
     if target_lower.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new(), crate::sync::reader_state::PrunedAncestors::default()));
     }
     with_synced_tx(db, |tx, ctx| {
-        let mut ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id, word FROM vocab_words")?;
+        let mut matches: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, book_id, word FROM vocab_words")?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.into_iter()
-                .filter(|(_, w)| w.trim().to_lowercase() == target_lower)
-                .map(|(id, _)| id)
+                .filter(|(_, _, w)| w.trim().to_lowercase() == target_lower)
+                .map(|(id, book_id, _)| (id, book_id))
                 .collect()
         };
-        ids.sort();
-        for id in &ids {
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Check survival across EVERY matching encounter in EVERY book before
+        // deleting any row so a filtered UI view can never delete a hidden survivor.
+        for (id, _) in &matches {
+            crate::sync::reader_state::ensure_no_unreviewed_survival_on(tx, "vocab_word", id)?;
+        }
+
+        let mut deleted_ids = Vec::with_capacity(matches.len());
+        let mut book_ids = std::collections::BTreeSet::new();
+        for (id, book_id) in &matches {
             let deleted = tx.execute("DELETE FROM vocab_words WHERE id = ?1", params![id])?;
             if deleted > 0 {
                 ctx.record_vocab_deleted(tx, id)?;
+                deleted_ids.push(id.clone());
+                book_ids.insert(book_id.clone());
             }
         }
-        Ok(ids.len())
+
+        let mut total_pruned = crate::sync::reader_state::PrunedAncestors::default();
+        for bid in book_ids {
+            let pruned = crate::sync::reader_state::prune_newly_suppressed_ancestors_on(
+                tx,
+                Some(&bid),
+                None,
+                None,
+            )?;
+            total_pruned.affected.merge_from(&pruned.affected);
+            total_pruned
+                .deleted_book_files
+                .extend(pruned.deleted_book_files);
+        }
+
+        Ok((matches.len(), deleted_ids, total_pruned))
     })
 }
 
+#[cfg(test)]
+pub(crate) fn do_remove_vocab_lemma(word: &str, db: &Db) -> AppResult<usize> {
+    let (count, _, pruned) = do_remove_vocab_lemma_with_prune(word, db)?;
+    crate::sync::reader_state::unlink_pruned_book_files_on_db(db, &pruned.deleted_book_files);
+    Ok(count)
+}
+
 pub fn remove_vocab_lemma(core: &Core, word: String) -> AppResult<usize> {
-    do_remove_vocab_lemma(&word, &core.db)
+    let (count, deleted_ids, pruned) = do_remove_vocab_lemma_with_prune(&word, &core.db)?;
+    let pruned_affected = crate::sync::reader_state::finalize_pruned_ancestors(core, pruned);
+    if !deleted_ids.is_empty() || !pruned_affected.is_empty() {
+        let mut affected = crate::sync::reconcile::AffectedIds::default();
+        affected.vocab_ids.extend(deleted_ids);
+        affected.merge_from(&pruned_affected);
+        crate::sync::reader_state::emit_affected_ids(core, &affected);
+    }
+    Ok(count)
 }
 
 pub fn list_all_vocab_words(core: &Core) -> AppResult<Vec<VocabWord>> {
@@ -392,7 +485,21 @@ pub fn update_vocab_mastery(
     mastery: String,
     next_review_at: Option<i64>,
 ) -> AppResult<()> {
-    do_update_vocab_mastery(&id, &mastery, next_review_at, &core.db)
+    let book_id: Option<String> = core
+        .db
+        .reader()
+        .query_row("SELECT book_id FROM vocab_words WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .ok();
+    do_update_vocab_mastery(&id, &mastery, next_review_at, &core.db)?;
+    let mut affected = crate::sync::reconcile::AffectedIds::default();
+    affected.vocab_ids.insert(id);
+    if let Some(bid) = book_id {
+        affected.book_ids.insert(bid);
+    }
+    crate::sync::reader_state::emit_affected_ids(core, &affected);
+    Ok(())
 }
 
 pub(crate) fn query_vocab_due(db: &Db) -> AppResult<Vec<VocabWord>> {

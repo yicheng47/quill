@@ -134,7 +134,7 @@ pub(crate) fn parse_domain(raw: &str) -> AppResult<SyncDomain> {
     }
 }
 
-fn carried_coverage(lifecycle: &FieldRegister<LifecycleState>) -> BTreeMap<String, VersionVector> {
+pub(crate) fn carried_coverage(lifecycle: &FieldRegister<LifecycleState>) -> BTreeMap<String, VersionVector> {
     let mut union: BTreeMap<String, VersionVector> = BTreeMap::new();
     for candidate in lifecycle.candidates() {
         for (field, vv) in candidate.value.carried_fields() {
@@ -213,7 +213,7 @@ impl SyncTxContext {
         self.state.counter
     }
 
-    fn peek_next_author(&self) -> AppResult<AuthoringPair> {
+    pub(crate) fn peek_next_author(&self) -> AppResult<AuthoringPair> {
         let next = self
             .state
             .counter
@@ -222,11 +222,20 @@ impl SyncTxContext {
         AuthoringPair::new(self.state.writer_id, next).map_err(|e| to_app_err("alloc author", e))
     }
 
-    fn alloc_author(&mut self) -> AppResult<AuthoringPair> {
+    pub(crate) fn alloc_author(&mut self) -> AppResult<AuthoringPair> {
         let author = self.peek_next_author()?;
         self.state.counter = author.counter;
         self.state_dirty = true;
         Ok(author)
+    }
+
+    pub(crate) fn commit_peeked_author(&mut self, author: AuthoringPair) {
+        self.state.counter = author.counter;
+        self.state_dirty = true;
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        self.now
     }
 
     fn alloc_revision_seq(&mut self) -> AppResult<u64> {
@@ -260,7 +269,7 @@ impl SyncTxContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_dirty_field(
+    pub(crate) fn record_dirty_field(
         &mut self,
         tx: &Transaction<'_>,
         domain: SyncDomain,
@@ -372,6 +381,81 @@ impl SyncTxContext {
         Ok(())
     }
 
+    fn book_has_alive_descendant(tx: &Transaction<'_>, book_id: &str) -> AppResult<bool> {
+        for (sql, kind) in [
+            (
+                "SELECT record_json FROM sync_highlights WHERE book_id = ?1",
+                "hl",
+            ),
+            (
+                "SELECT record_json FROM sync_bookmarks WHERE book_id = ?1",
+                "bm",
+            ),
+            (
+                "SELECT record_json FROM sync_vocab_words WHERE book_id = ?1",
+                "vw",
+            ),
+            (
+                "SELECT record_json FROM sync_chats WHERE book_id = ?1",
+                "chat",
+            ),
+            (
+                "SELECT record_json FROM sync_collection_memberships WHERE book_id = ?1",
+                "mem",
+            ),
+        ] {
+            let mut stmt = tx.prepare(sql)?;
+            let raws = stmt
+                .query_map(params![book_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for raw in raws {
+                let alive = match kind {
+                    "hl" => serde_json::from_str::<HighlightRecord>(&raw)
+                        .map_err(|e| to_app_err("parse sync_highlights", e))?
+                        .evaluate_intrinsic()
+                        .is_intrinsically_alive(),
+                    "bm" => serde_json::from_str::<BookmarkRecord>(&raw)
+                        .map_err(|e| to_app_err("parse sync_bookmarks", e))?
+                        .evaluate_intrinsic()
+                        .is_intrinsically_alive(),
+                    "vw" => serde_json::from_str::<VocabWordRecord>(&raw)
+                        .map_err(|e| to_app_err("parse sync_vocab_words", e))?
+                        .evaluate_intrinsic()
+                        .is_intrinsically_alive(),
+                    "chat" => {
+                        let chat = serde_json::from_str::<ChatRecord>(&raw)
+                            .map_err(|e| to_app_err("parse sync_chats", e))?;
+                        chat.evaluate_intrinsic().is_intrinsically_alive()
+                            || Self::chat_has_alive_message(tx, &chat.id)?
+                    }
+                    "mem" => serde_json::from_str::<CollectionMembershipRecord>(&raw)
+                        .map_err(|e| to_app_err("parse sync_collection_memberships", e))?
+                        .is_present(),
+                    _ => false,
+                };
+                if alive {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn chat_has_alive_message(tx: &Transaction<'_>, chat_id: &str) -> AppResult<bool> {
+        let mut stmt = tx.prepare("SELECT record_json FROM sync_chat_messages WHERE chat_id = ?1")?;
+        let raws = stmt
+            .query_map(params![chat_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in raws {
+            let msg: ChatMessageRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_chat_messages", e))?;
+            if msg.evaluate_intrinsic().is_intrinsically_alive() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn book_capture_status(tx: &Transaction<'_>, book_id: &str) -> AppResult<CapturedParentStatus> {
         let Some((is_deleted, raw)): Option<(i64, String)> = tx
             .query_row(
@@ -392,6 +476,7 @@ impl SyncTxContext {
         if rec
             .evaluate_intrinsic(reading_state.as_ref())
             .is_intrinsically_alive()
+            || Self::book_has_alive_descendant(tx, book_id)?
         {
             Ok(CapturedParentStatus::Alive)
         } else {
@@ -407,17 +492,30 @@ impl SyncTxContext {
             return Ok(CapturedParentStatus::NotSeeded);
         };
         if rec.evaluate_intrinsic().is_intrinsically_alive() {
-            Ok(CapturedParentStatus::Alive)
-        } else {
-            Ok(CapturedParentStatus::Deleted)
+            return Ok(CapturedParentStatus::Alive);
         }
+        let mut stmt = tx.prepare(
+            "SELECT record_json FROM sync_collection_memberships WHERE collection_id = ?1",
+        )?;
+        let raws = stmt
+            .query_map(params![collection_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in raws {
+            let m: CollectionMembershipRecord = serde_json::from_str(&raw)
+                .map_err(|e| to_app_err("parse sync_collection_memberships", e))?;
+            if m.is_present() {
+                return Ok(CapturedParentStatus::Alive);
+            }
+        }
+        Ok(CapturedParentStatus::Deleted)
     }
 
     fn chat_capture_status(tx: &Transaction<'_>, chat_id: &str) -> AppResult<Option<(bool, String)>> {
         let Some(rec) = Self::load_chat(tx, chat_id)? else {
             return Ok(None);
         };
-        let alive = rec.evaluate_intrinsic().is_intrinsically_alive();
+        let alive = rec.evaluate_intrinsic().is_intrinsically_alive()
+            || Self::chat_has_alive_message(tx, chat_id)?;
         Ok(Some((alive, rec.book_id)))
     }
 
@@ -531,7 +629,7 @@ impl SyncTxContext {
         }
     }
 
-    fn load_book(tx: &Transaction<'_>, book_id: &str) -> AppResult<Option<BookRecord>> {
+    pub(crate) fn load_book(tx: &Transaction<'_>, book_id: &str) -> AppResult<Option<BookRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_books WHERE id = ?1",
             params![book_id],
@@ -542,7 +640,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_book(&self, tx: &Transaction<'_>, record: &BookRecord, is_deleted: bool) -> AppResult<()> {
+    pub(crate) fn save_book(&self, tx: &Transaction<'_>, record: &BookRecord, is_deleted: bool) -> AppResult<()> {
         let json = serde_json::to_string(record).map_err(|e| to_app_err("encode sync_books", e))?;
         tx.execute(
             "INSERT INTO sync_books (id, record_json, is_deleted, updated_at)
@@ -556,7 +654,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_reading_state(
+    pub(crate) fn load_reading_state(
         tx: &Transaction<'_>,
         book_id: &str,
     ) -> AppResult<Option<ReadingStateRecord>> {
@@ -572,7 +670,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_reading_state(&self, tx: &Transaction<'_>, record: &ReadingStateRecord) -> AppResult<()> {
+    pub(crate) fn save_reading_state(&self, tx: &Transaction<'_>, record: &ReadingStateRecord) -> AppResult<()> {
         let json = serde_json::to_string(record)
             .map_err(|e| to_app_err("encode sync_reading_states", e))?;
         tx.execute(
@@ -586,7 +684,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_highlight(tx: &Transaction<'_>, id: &str) -> AppResult<Option<HighlightRecord>> {
+    pub(crate) fn load_highlight(tx: &Transaction<'_>, id: &str) -> AppResult<Option<HighlightRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_highlights WHERE id = ?1",
             params![id],
@@ -597,7 +695,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_highlight(&self, tx: &Transaction<'_>, record: &HighlightRecord) -> AppResult<()> {
+    pub(crate) fn save_highlight(&self, tx: &Transaction<'_>, record: &HighlightRecord) -> AppResult<()> {
         let json =
             serde_json::to_string(record).map_err(|e| to_app_err("encode sync_highlights", e))?;
         tx.execute(
@@ -612,7 +710,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_bookmark(tx: &Transaction<'_>, id: &str) -> AppResult<Option<BookmarkRecord>> {
+    pub(crate) fn load_bookmark(tx: &Transaction<'_>, id: &str) -> AppResult<Option<BookmarkRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_bookmarks WHERE id = ?1",
             params![id],
@@ -623,7 +721,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_bookmark(&self, tx: &Transaction<'_>, record: &BookmarkRecord) -> AppResult<()> {
+    pub(crate) fn save_bookmark(&self, tx: &Transaction<'_>, record: &BookmarkRecord) -> AppResult<()> {
         let json =
             serde_json::to_string(record).map_err(|e| to_app_err("encode sync_bookmarks", e))?;
         tx.execute(
@@ -638,7 +736,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_vocab(tx: &Transaction<'_>, id: &str) -> AppResult<Option<VocabWordRecord>> {
+    pub(crate) fn load_vocab(tx: &Transaction<'_>, id: &str) -> AppResult<Option<VocabWordRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_vocab_words WHERE id = ?1",
             params![id],
@@ -649,7 +747,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_vocab(&self, tx: &Transaction<'_>, record: &VocabWordRecord) -> AppResult<()> {
+    pub(crate) fn save_vocab(&self, tx: &Transaction<'_>, record: &VocabWordRecord) -> AppResult<()> {
         let json =
             serde_json::to_string(record).map_err(|e| to_app_err("encode sync_vocab_words", e))?;
         tx.execute(
@@ -664,7 +762,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_collection(tx: &Transaction<'_>, id: &str) -> AppResult<Option<CollectionRecord>> {
+    pub(crate) fn load_collection(tx: &Transaction<'_>, id: &str) -> AppResult<Option<CollectionRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_collections WHERE id = ?1",
             params![id],
@@ -675,7 +773,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_collection(&self, tx: &Transaction<'_>, record: &CollectionRecord) -> AppResult<()> {
+    pub(crate) fn save_collection(&self, tx: &Transaction<'_>, record: &CollectionRecord) -> AppResult<()> {
         let json =
             serde_json::to_string(record).map_err(|e| to_app_err("encode sync_collections", e))?;
         tx.execute(
@@ -689,7 +787,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_membership(
+    pub(crate) fn load_membership(
         tx: &Transaction<'_>,
         collection_id: &str,
         book_id: &str,
@@ -708,7 +806,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_membership(
+    pub(crate) fn save_membership(
         &self,
         tx: &Transaction<'_>,
         record: &CollectionMembershipRecord,
@@ -726,7 +824,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn load_chat(tx: &Transaction<'_>, id: &str) -> AppResult<Option<ChatRecord>> {
+    pub(crate) fn load_chat(tx: &Transaction<'_>, id: &str) -> AppResult<Option<ChatRecord>> {
         tx.query_row(
             "SELECT record_json FROM sync_chats WHERE id = ?1",
             params![id],
@@ -737,7 +835,7 @@ impl SyncTxContext {
         .transpose()
     }
 
-    fn save_chat(&self, tx: &Transaction<'_>, record: &ChatRecord) -> AppResult<()> {
+    pub(crate) fn save_chat(&self, tx: &Transaction<'_>, record: &ChatRecord) -> AppResult<()> {
         let json = serde_json::to_string(record).map_err(|e| to_app_err("encode sync_chats", e))?;
         tx.execute(
             "INSERT INTO sync_chats (id, book_id, record_json, updated_at)
@@ -751,7 +849,7 @@ impl SyncTxContext {
         Ok(())
     }
 
-    fn save_chat_message(&self, tx: &Transaction<'_>, record: &ChatMessageRecord) -> AppResult<()> {
+    pub(crate) fn save_chat_message(&self, tx: &Transaction<'_>, record: &ChatMessageRecord) -> AppResult<()> {
         let msg_order = i64::try_from(record.order)
             .map_err(|_| AppError::Other(MergeError::InvalidMessageOrder(0).to_string()))?;
         let json = serde_json::to_string(record)
@@ -1030,14 +1128,25 @@ impl SyncTxContext {
         book_id: &str,
         position: ReadingPosition,
     ) -> AppResult<bool> {
+        Ok(self
+            .record_reading_position_returning_candidate(tx, book_id, position)?
+            .is_some())
+    }
+
+    pub(crate) fn record_reading_position_returning_candidate(
+        &mut self,
+        tx: &Transaction<'_>,
+        book_id: &str,
+        position: ReadingPosition,
+    ) -> AppResult<Option<FieldCandidate<ReadingPosition>>> {
         if !self.is_recording() {
-            return Ok(false);
+            return Ok(None);
         }
         position
             .validate()
             .map_err(|e| to_app_err("reading position", e))?;
         let Some(book) = Self::load_book(tx, book_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let covered = carried_coverage(&book.lifecycle).remove("reading_state");
 
@@ -1051,7 +1160,7 @@ impl SyncTxContext {
             .effective_register(covered.as_ref())
             .grouped_values();
         match groups.len() {
-            1 if groups[0].value == position => return Ok(false),
+            1 if groups[0].value == position => return Ok(None),
             n if n > 1 => {
                 return Err(AppError::Other(format!(
                     "unresolved conflict on reading_state for {book_id}"
@@ -1075,7 +1184,73 @@ impl SyncTxContext {
             cand.author,
             &cand.supersedes,
         )?;
-        Ok(true)
+        Ok(Some(cand))
+    }
+
+    /// Record a genuine page turn from an open reading session using ONLY the
+    /// session's causal basis (plus any surviving same-writer candidate to
+    /// uphold M2 per-writer causal linearity), never superseding unseen remote
+    /// positions and never rejecting genuine turns during conflicts.
+    pub(crate) fn record_reading_position_from_session(
+        &mut self,
+        tx: &Transaction<'_>,
+        book_id: &str,
+        position: ReadingPosition,
+        basis: &[FieldCandidate<ReadingPosition>],
+    ) -> AppResult<Option<(FieldCandidate<ReadingPosition>, crate::sync::merge::ReadingStateProjection)>>
+    {
+        if !self.is_recording() {
+            return Ok(None);
+        }
+        position
+            .validate()
+            .map_err(|e| to_app_err("reading position", e))?;
+        let Some(book) = Self::load_book(tx, book_id)? else {
+            return Ok(None);
+        };
+        let covered = carried_coverage(&book.lifecycle).remove("reading_state");
+
+        let mut rs = match Self::load_reading_state(tx, book_id)? {
+            Some(existing) => existing,
+            None => ReadingStateRecord::new(book_id, FieldRegister::new())
+                .map_err(|e| to_app_err("reading_state init", e))?,
+        };
+
+        let mut used: Vec<FieldCandidate<ReadingPosition>> = basis.to_vec();
+        let writer = self.writer_id();
+        let mut current_supersedes = {
+            let refs: Vec<&FieldCandidate<ReadingPosition>> = used.iter().collect();
+            FieldRegister::supersedes_from(&refs)
+        };
+        for existing in rs.position.candidates() {
+            if existing.author.writer == writer
+                && !current_supersedes.contains(&existing.author)
+                && !used.iter().any(|c| c.author == existing.author)
+            {
+                used.push(existing.clone());
+                current_supersedes.merge_from(&existing.supersedes);
+                current_supersedes.insert(existing.author);
+            }
+        }
+
+        let author = self.peek_next_author()?;
+        let cand = rs
+            .position
+            .author_from_candidates(author, position, &used)
+            .map_err(|e| to_app_err("record_reading_position_from_session", e))?;
+        self.commit_peeked_author(author);
+        self.save_reading_state(tx, &rs)?;
+        self.record_dirty_field(
+            tx,
+            SyncDomain::ReadingStates,
+            book_id,
+            "",
+            "position",
+            cand.author,
+            &cand.supersedes,
+        )?;
+        let projection = rs.project_with_coverage(covered.as_ref());
+        Ok(Some((cand, projection)))
     }
 
     /// Capture an explicit book deletion and its full M2b descendant cascade
