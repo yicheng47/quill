@@ -1,0 +1,880 @@
+{
+  "baseline" : {
+    "baseline_state_digest" : "sha256:90b6ef9f0950f5c24bbddc530252843b80ad3b97a0858f44cf46a8ad11e505e8",
+    "baseline_writer_id" : "d100f9f0-1832-46e8-a27c-fd1223935f44",
+    "byte_length" : 5055,
+    "digest" : "sha256:88768fefcbcea0157cda0aa8a1d5fef476b2a1f57ae5f1c947044382d6407b11",
+    "file" : "objects/baseline.json",
+    "object_key" : "v2/libraries/lib-swift-recovery-managed-01/migrations/sha256-88768fefcbcea0157cda0aa8a1d5fef476b2a1f57ae5f1c947044382d6407b11.json",
+    "source_coverage_digest" : "sha256:a78de4a9606c9548b6825898d3718ef021ee3b8a58705f748a423bb19c2db7be"
+  },
+  "case_id" : "swift_provider_managed_migration_baseline_01",
+  "description" : "Swift-generated synthetic provider_managed migration baseline plus Writer A (established 80%, EPUB+PDF+PNG cover, deleted book tombstone) and Writer B (independent join, stale 20% ignored, 1 unpublished offline highlight) for reciprocal Rust M5b validation.",
+  "disclosure_id" : "quill.sync.provider_managed.no_quill_e2ee.v1",
+  "expected_baseline_state" : {
+    "bookmarks" : {
+
+    },
+    "books" : {
+      "book-dune" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 3,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Frank Herbert"
+            }
+          ]
+        },
+        "cover_ref" : {
+          "byte_length" : 112,
+          "digest" : "sha256:c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860",
+          "media_type" : "image/png"
+        },
+        "created_at" : 1000,
+        "description" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 4,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Arrakis"
+            }
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 1807,
+          "digest" : "sha256:3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be",
+          "media_type" : "application/epub+zip"
+        },
+        "format" : "epub",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 5,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Sci-Fi"
+            }
+          ]
+        },
+        "id" : "book-dune",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 1,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 2,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Dune"
+            }
+          ]
+        }
+      },
+      "book-spec" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 9,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Quill Authors"
+            }
+          ]
+        },
+        "cover_ref" : null,
+        "created_at" : 2000,
+        "description" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 10,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Managed mode reference PDF"
+            }
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 428,
+          "digest" : "sha256:fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878",
+          "media_type" : "application/pdf"
+        },
+        "format" : "pdf",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 11,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Technical"
+            }
+          ]
+        },
+        "id" : "book-spec",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 7,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 8,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Quill Sync Spec"
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages" : {
+
+    },
+    "chats" : {
+
+    },
+    "collection_memberships" : {
+
+    },
+    "collections" : {
+
+    },
+    "highlights" : {
+      "hl-shared-01" : {
+        "book_id" : "book-dune",
+        "cfi_range" : "epubcfi(/6/4!/2,/1:0,/1:12)",
+        "color" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 14,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "yellow"
+            }
+          ]
+        },
+        "created_at" : 3000,
+        "id" : "hl-shared-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 13,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "note" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 15,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Shared baseline highlight"
+            }
+          ]
+        },
+        "text_content" : "I must not fear"
+      }
+    },
+    "reading_states" : {
+      "book-dune" : {
+        "book_id" : "book-dune",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 6,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "locator" : "epubcfi(/6/16!/4/2)",
+                "progress" : 80,
+                "status" : "reading"
+              }
+            }
+          ]
+        }
+      },
+      "book-spec" : {
+        "book_id" : "book-spec",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 12,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "locator" : "page=21",
+                "progress" : 50,
+                "status" : "reading"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words" : {
+
+    }
+  },
+  "expected_merged_projection" : {
+    "bookmarks" : {
+
+    },
+    "books" : {
+      "book-dune" : {
+        "author" : "Frank Herbert",
+        "cover_ref" : {
+          "byte_length" : 112,
+          "digest" : "sha256:c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860",
+          "media_type" : "image/png"
+        },
+        "created_at" : 1000,
+        "description" : "Arrakis",
+        "file_ref" : {
+          "byte_length" : 1807,
+          "digest" : "sha256:3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be",
+          "media_type" : "application/epub+zip"
+        },
+        "format" : "epub",
+        "genre" : "Sci-Fi",
+        "id" : "book-dune",
+        "title" : "Dune"
+      },
+      "book-spec" : {
+        "author" : "Quill Authors",
+        "cover_ref" : null,
+        "created_at" : 2000,
+        "description" : "Managed mode reference PDF",
+        "file_ref" : {
+          "byte_length" : 428,
+          "digest" : "sha256:fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878",
+          "media_type" : "application/pdf"
+        },
+        "format" : "pdf",
+        "genre" : "Technical",
+        "id" : "book-spec",
+        "title" : "Quill Sync Spec"
+      }
+    },
+    "chat_messages" : {
+
+    },
+    "chats" : {
+
+    },
+    "collection_memberships" : [
+
+    ],
+    "collection_order" : [
+
+    ],
+    "collections" : {
+
+    },
+    "content_refs" : [
+      {
+        "byte_length" : 1807,
+        "digest" : "sha256:3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be",
+        "media_type" : "application/epub+zip"
+      },
+      {
+        "byte_length" : 112,
+        "digest" : "sha256:c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860",
+        "media_type" : "image/png"
+      },
+      {
+        "byte_length" : 428,
+        "digest" : "sha256:fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878",
+        "media_type" : "application/pdf"
+      }
+    ],
+    "highlights" : {
+      "hl-offline-ios-b" : {
+        "color" : "green",
+        "has_note_conflict" : false,
+        "note" : "Offline highlight from iOS B",
+        "note_variants" : [
+          {
+            "authors" : [
+              {
+                "counter" : 3,
+                "writer" : "b2000000-0000-4000-8000-000000000002"
+              }
+            ],
+            "value" : "Offline highlight from iOS B"
+          }
+        ]
+      },
+      "hl-shared-01" : {
+        "color" : "yellow",
+        "has_note_conflict" : false,
+        "note" : "Shared baseline highlight",
+        "note_variants" : [
+          {
+            "authors" : [
+              {
+                "counter" : 15,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              }
+            ],
+            "value" : "Shared baseline highlight"
+          }
+        ]
+      }
+    },
+    "reading_states" : {
+      "book-dune" : {
+        "alternates" : [
+
+        ],
+        "has_conflict" : false,
+        "projected" : {
+          "locator" : "epubcfi(/6/16!/4/2)",
+          "progress" : 80,
+          "status" : "reading"
+        },
+        "projected_authors" : [
+          {
+            "counter" : 6,
+            "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+          }
+        ]
+      },
+      "book-spec" : {
+        "alternates" : [
+
+        ],
+        "has_conflict" : false,
+        "projected" : {
+          "locator" : "page=21",
+          "progress" : 50,
+          "status" : "reading"
+        },
+        "projected_authors" : [
+          {
+            "counter" : 12,
+            "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+          }
+        ]
+      }
+    },
+    "suppressed_entities" : [
+
+    ],
+    "unresolved_children" : [
+
+    ],
+    "vocab_words" : {
+
+    }
+  },
+  "expected_merged_state" : {
+    "bookmarks" : {
+
+    },
+    "books" : {
+      "book-dune" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 3,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Frank Herbert"
+            }
+          ]
+        },
+        "cover_ref" : {
+          "byte_length" : 112,
+          "digest" : "sha256:c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860",
+          "media_type" : "image/png"
+        },
+        "created_at" : 1000,
+        "description" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 4,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Arrakis"
+            }
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 1807,
+          "digest" : "sha256:3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be",
+          "media_type" : "application/epub+zip"
+        },
+        "format" : "epub",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 5,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Sci-Fi"
+            }
+          ]
+        },
+        "id" : "book-dune",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 1,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 2,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Dune"
+            }
+          ]
+        }
+      },
+      "book-spec" : {
+        "author" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 9,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Quill Authors"
+            }
+          ]
+        },
+        "cover_ref" : null,
+        "created_at" : 2000,
+        "description" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 10,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Managed mode reference PDF"
+            }
+          ]
+        },
+        "file_ref" : {
+          "byte_length" : 428,
+          "digest" : "sha256:fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878",
+          "media_type" : "application/pdf"
+        },
+        "format" : "pdf",
+        "genre" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 11,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Technical"
+            }
+          ]
+        },
+        "id" : "book-spec",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 7,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "title" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 8,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Quill Sync Spec"
+            }
+          ]
+        }
+      }
+    },
+    "chat_messages" : {
+
+    },
+    "chats" : {
+
+    },
+    "collection_memberships" : {
+
+    },
+    "collections" : {
+
+    },
+    "highlights" : {
+      "hl-offline-ios-b" : {
+        "book_id" : "book-dune",
+        "cfi_range" : "epubcfi(/6/8!/2,/1:0,/1:9)",
+        "color" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 2,
+                "writer" : "b2000000-0000-4000-8000-000000000002"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "green"
+            }
+          ]
+        },
+        "created_at" : 16000,
+        "id" : "hl-offline-ios-b",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 1,
+                "writer" : "b2000000-0000-4000-8000-000000000002"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "note" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 3,
+                "writer" : "b2000000-0000-4000-8000-000000000002"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Offline highlight from iOS B"
+            }
+          ]
+        },
+        "text_content" : "Spice melange"
+      },
+      "hl-shared-01" : {
+        "book_id" : "book-dune",
+        "cfi_range" : "epubcfi(/6/4!/2,/1:0,/1:12)",
+        "color" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 14,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "yellow"
+            }
+          ]
+        },
+        "created_at" : 3000,
+        "id" : "hl-shared-01",
+        "lifecycle" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 13,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "kind" : "alive"
+              }
+            }
+          ]
+        },
+        "note" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 15,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : "Shared baseline highlight"
+            }
+          ]
+        },
+        "text_content" : "I must not fear"
+      }
+    },
+    "reading_states" : {
+      "book-dune" : {
+        "book_id" : "book-dune",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 6,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "locator" : "epubcfi(/6/16!/4/2)",
+                "progress" : 80,
+                "status" : "reading"
+              }
+            }
+          ]
+        }
+      },
+      "book-spec" : {
+        "book_id" : "book-spec",
+        "position" : {
+          "candidates" : [
+            {
+              "author" : {
+                "counter" : 12,
+                "writer" : "d100f9f0-1832-46e8-a27c-fd1223935f44"
+              },
+              "supersedes" : {
+
+              },
+              "value" : {
+                "locator" : "page=21",
+                "progress" : 50,
+                "status" : "reading"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "vocab_words" : {
+
+    }
+  },
+  "forbidden_portable_substrings" : [
+    "dev-ios-a",
+    "dev-ios-b",
+    "/Users/",
+    "/var/"
+  ],
+  "format_version" : 2,
+  "generated_by" : "quill-ios-swift",
+  "library_id" : "lib-swift-recovery-managed-01",
+  "objects" : [
+    {
+      "byte_length" : 5055,
+      "digest" : "sha256:88768fefcbcea0157cda0aa8a1d5fef476b2a1f57ae5f1c947044382d6407b11",
+      "file" : "objects/baseline.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/migrations/sha256-88768fefcbcea0157cda0aa8a1d5fef476b2a1f57ae5f1c947044382d6407b11.json"
+    },
+    {
+      "byte_length" : 112,
+      "digest" : "sha256:c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860",
+      "file" : "objects/blob_cover.bin",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/blobs/sha256-c30e6d5fe564892b73be48b0a92cfd0648583644be76832e9e7f717712f1c860"
+    },
+    {
+      "byte_length" : 1807,
+      "digest" : "sha256:3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be",
+      "file" : "objects/blob_epub.bin",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/blobs/sha256-3bdcefb66d2abf6cbf59c17ebacc320d38fbad08d3fd33d50e1a3610893ce6be"
+    },
+    {
+      "byte_length" : 428,
+      "digest" : "sha256:fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878",
+      "file" : "objects/blob_pdf.bin",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/blobs/sha256-fe5d7d3fe2dd41a62623c3b2ceadc10e7523a780c58818f55003073d60c76878"
+    },
+    {
+      "byte_length" : 828,
+      "digest" : "sha256:4293a5b82d27411e2e7240faebbcbd9317eed5fa13dbe31cd945c4f9556f80e7",
+      "file" : "objects/w1_annotations.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/a1000000-0000-4000-8000-000000000001/chunks/annotations/sha256-4293a5b82d27411e2e7240faebbcbd9317eed5fa13dbe31cd945c4f9556f80e7.json"
+    },
+    {
+      "byte_length" : 2254,
+      "digest" : "sha256:a887671c193de7a0187baa007b0d7536865e7e3a7badf36250405006c605fc87",
+      "file" : "objects/w1_catalog.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/a1000000-0000-4000-8000-000000000001/chunks/catalog/sha256-a887671c193de7a0187baa007b0d7536865e7e3a7badf36250405006c605fc87.json"
+    },
+    {
+      "byte_length" : 1900,
+      "digest" : "sha256:d8149e5609b24622501935f22ec6a4425a763d401ed9b4cf64558f197020de0e",
+      "file" : "objects/w1_manifest_g1.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/a1000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json"
+    },
+    {
+      "byte_length" : 646,
+      "digest" : "sha256:6356f3d60b732da4c7e712c2e9c3d8fc3da6ebd574f1d517d5d253f0d03838fb",
+      "file" : "objects/w1_reading_state.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/a1000000-0000-4000-8000-000000000001/chunks/reading_state/sha256-6356f3d60b732da4c7e712c2e9c3d8fc3da6ebd574f1d517d5d253f0d03838fb.json"
+    },
+    {
+      "byte_length" : 1434,
+      "digest" : "sha256:63fb28f5e2bf5a0cefa092f93d3d1ce355d74d71c5ba3ea6572bc2b7260cd663",
+      "file" : "objects/w2_annotations.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/b2000000-0000-4000-8000-000000000002/chunks/annotations/sha256-63fb28f5e2bf5a0cefa092f93d3d1ce355d74d71c5ba3ea6572bc2b7260cd663.json"
+    },
+    {
+      "byte_length" : 2254,
+      "digest" : "sha256:3c942b66f8f16e7f342595f28f1c25ea430d8a97af49ab3c9e4a5ddd192e4a66",
+      "file" : "objects/w2_catalog.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/b2000000-0000-4000-8000-000000000002/chunks/catalog/sha256-3c942b66f8f16e7f342595f28f1c25ea430d8a97af49ab3c9e4a5ddd192e4a66.json"
+    },
+    {
+      "byte_length" : 1901,
+      "digest" : "sha256:77fffdb30ab73db4df3088077d822aa07f08cc227514bb961dd8a88ad54f9c96",
+      "file" : "objects/w2_manifest_g1.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/b2000000-0000-4000-8000-000000000002/manifests/00000000000000000001.json"
+    },
+    {
+      "byte_length" : 646,
+      "digest" : "sha256:b5ff140658d9cec9022d13dae3be0da87aab5162bb792af9911d59806fa30987",
+      "file" : "objects/w2_reading_state.json",
+      "object_key" : "v2/libraries/lib-swift-recovery-managed-01/writers/b2000000-0000-4000-8000-000000000002/chunks/reading_state/sha256-b5ff140658d9cec9022d13dae3be0da87aab5162bb792af9911d59806fa30987.json"
+    }
+  ],
+  "protection_mode" : "provider_managed",
+  "schema_version" : 1
+}

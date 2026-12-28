@@ -41,4 +41,6 @@ mod capture_tests;
 #[cfg(test)]
 mod controller_tests;
 #[cfg(test)]
+mod qualification_tests;
+#[cfg(test)]
 mod reader_state_tests;

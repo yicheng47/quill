@@ -25,8 +25,8 @@ use crate::secrets::Secrets;
 use crate::sync::blob::{book_media_type, content_ref_from_bytes, cover_ref_from_bytes};
 use crate::sync::capture::{capture_initial_library, with_synced_tx, BookCreateInput};
 use crate::sync::format::{
-    encode_writer_generation_with_mode, LibraryId, ObjectKey, ProtectionMode, Sha256Digest,
-    PROVIDER_MANAGED_DISCLOSURE_ID,
+    decode_manifest, encode_writer_generation_with_mode, LibraryId, ObjectKey, ProtectionMode,
+    Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
 };
 use crate::sync::merge::{BookFormat, ReadingPosition, ReadingStatus, Replica, ReplicaState, WriterId};
 use crate::sync::publish::{
@@ -35,7 +35,8 @@ use crate::sync::publish::{
     PublishCycleOutcome, PublicationRuntimeMode, PutOutcome, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
-    load_reconcile_state, reconcile, PruneOutcome, ReconcileOptions, ReconcileTrigger,
+    load_reconcile_state, prune_local_writer_history, reconcile, PruneOutcome, ReconcileOptions,
+    ReconcileTrigger,
 };
 use crate::sync::worker::{
     validate_production_icloud_activation, FlushOutcome, ShutdownOutcome, SyncWorkerConfig,
@@ -2763,6 +2764,11 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
     let lib = lib_id("lib-bench-359");
     let backend_a = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 1)));
     let backend_b = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 2)));
+    // Match real `MacOsIcloudBackend` (`native_macos.rs`) and `SyntheticQaIcloudBackend`
+    // (`test_harness.rs`), where iCloud listings are non-authoritative for pruning until
+    // explicitly toggled below for the authoritative 3-gen prune comparison.
+    backend_a.set_authoritative_for_pruning(false);
+    backend_b.set_authoritative_for_pruning(false);
 
     let (core_a, _) = boot_test_core(&dir.path().join("mac-a"));
     let (core_b, _) = boot_test_core(&dir.path().join("mac-b"));
@@ -2809,6 +2815,98 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
     .unwrap();
     assert!(rep_a_init.verified_complete);
     let init_a = prov_a.metrics();
+
+    #[derive(Default, Debug, Clone)]
+    struct BenchStorageBreakdown {
+        blobs_count: usize,
+        blobs_bytes: u64,
+        manifests_count: usize,
+        manifests_bytes: u64,
+        catalog_count: usize,
+        catalog_bytes: u64,
+        reading_state_count: usize,
+        reading_state_bytes: u64,
+        annotations_count: usize,
+        annotations_bytes: u64,
+        chats_count: usize,
+        chats_bytes: u64,
+        other_meta_count: usize,
+        other_meta_bytes: u64,
+    }
+    impl BenchStorageBreakdown {
+        fn metadata_count(&self) -> usize {
+            self.manifests_count
+                + self.catalog_count
+                + self.reading_state_count
+                + self.annotations_count
+                + self.chats_count
+                + self.other_meta_count
+        }
+        fn metadata_bytes(&self) -> u64 {
+            self.manifests_bytes
+                + self.catalog_bytes
+                + self.reading_state_bytes
+                + self.annotations_bytes
+                + self.chats_bytes
+                + self.other_meta_bytes
+        }
+        fn total_count(&self) -> usize {
+            self.blobs_count + self.metadata_count()
+        }
+        fn total_bytes(&self) -> u64 {
+            self.blobs_bytes + self.metadata_bytes()
+        }
+    }
+    fn scan_bench_storage(lib_root: &Path) -> BenchStorageBreakdown {
+        fn walk(root: &Path, cur: &Path, out: &mut BenchStorageBreakdown) {
+            if !cur.exists() {
+                return;
+            }
+            for entry in fs::read_dir(cur).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    let len = entry.metadata().unwrap().len();
+                    if rel.starts_with("blobs/") {
+                        out.blobs_count += 1;
+                        out.blobs_bytes += len;
+                    } else if rel.contains("/manifests/") {
+                        out.manifests_count += 1;
+                        out.manifests_bytes += len;
+                    } else if rel.contains("/chunks/catalog/") {
+                        out.catalog_count += 1;
+                        out.catalog_bytes += len;
+                    } else if rel.contains("/chunks/reading_state/") {
+                        out.reading_state_count += 1;
+                        out.reading_state_bytes += len;
+                    } else if rel.contains("/chunks/annotations/") {
+                        out.annotations_count += 1;
+                        out.annotations_bytes += len;
+                    } else if rel.contains("/chunks/chats/") {
+                        out.chats_count += 1;
+                        out.chats_bytes += len;
+                    } else {
+                        out.other_meta_count += 1;
+                        out.other_meta_bytes += len;
+                    }
+                }
+            }
+        }
+        let mut out = BenchStorageBreakdown::default();
+        walk(lib_root, lib_root, &mut out);
+        out
+    }
+
+    let lib_root = shared
+        .container_root()
+        .join("Documents/v2/libraries")
+        .join(lib.as_str());
+    let after_gen1 = scan_bench_storage(&lib_root);
+    assert_eq!(after_gen1.blobs_count, 718);
+    assert_eq!(after_gen1.manifests_count, 1);
 
     let rep_b_init = reconcile(
         &core_b.db,
@@ -3166,20 +3264,225 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
         .map(|(k, sz)| format!("{}={sz}B", k.as_str().rsplit('/').next().unwrap_or("obj")))
         .collect();
 
-    eprintln!("\n=== #370 M4b 359-Book IcloudProvider (provider_managed / Production) Benchmark ===");
+    // 5. M6 extended retention & superseded-generation checks on the exact same
+    //    359-synthetic-book workload (512+ B synthetic EPUB/PDF payloads + synthetic PNG covers):
+    //    Gen 5 second isolated page turn, Gen 6 delete 1 book + 1 note edit, exact active vs
+    //    superseded metadata accounting under macOS non-authoritative listings vs authoritative
+    //    3-gen pruning, and 3rd device C join verification.
+    prov_a.reset_metrics();
+    prov_b.reset_metrics();
+    books::do_update_reading_progress(
+        &target_book_id,
+        66,
+        Some("epubcfi(/6/2!/isolated/66)"),
+        &core_a.db,
+    )
+    .unwrap();
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared.confirm_all_staged_uploads();
+    let rep_a_gen5 = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_gen5.verified_complete);
+    let gen5_a = prov_a.metrics();
+    assert_eq!(gen5_a.put_requests, 2);
+    let rep_b_gen5 = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::RemoteNotification,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_gen5.verified_complete);
+    assert!(rep_b_gen5.receive.used_delta_chunk_fast_path);
+    let gen5_b = prov_b.metrics();
+    assert_eq!(gen5_b.get_requests, 2);
+
+    // Gen 6: delete 1 book (`book-358`) + 1 highlight note edit -> catalog + annotations + manifest (3 PUTs).
+    prov_a.reset_metrics();
+    prov_b.reset_metrics();
+    books::do_delete_book("book-358", &core_a.db).unwrap();
+    bookmarks::do_update_highlight_note(
+        &target_hl_id,
+        "Updated M6 benchmark highlight note after delete",
+        &core_a.db,
+    )
+    .unwrap();
+    let _ = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    shared.confirm_all_staged_uploads();
+    let rep_a_gen6 = reconcile(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_a_gen6.verified_complete);
+    let gen6_a = prov_a.metrics();
+    assert_eq!(gen6_a.put_requests, 3);
+    assert!(gen6_a
+        .put_keys
+        .iter()
+        .all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+
+    let rep_b_gen6 = reconcile(
+        &core_b.db,
+        &token_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::RemoteNotification,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_b_gen6.verified_complete);
+    let gen6_b = prov_b.metrics();
+    assert!(gen6_b
+        .read_keys
+        .iter()
+        .all(|(k, _)| !matches!(k, ObjectKey::Blob { .. })));
+    let b_live_books: i64 = core_b
+        .db
+        .reader()
+        .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(b_live_books, 358);
+
+    // Measure retained storage after Gen 6 under macOS non-authoritative listings
+    // (`authoritative_for_pruning = false`, keeping all 6 writer manifests + historical chunks + deleted blobs).
+    let after_gen6 = scan_bench_storage(&lib_root);
+    assert_eq!(after_gen6.manifests_count, 6);
+    assert_eq!(
+        after_gen6.blobs_count, 718,
+        "shared book & cover blobs remain retained across deletion (no blob GC)"
+    );
+
+    // Compute exact latest active Gen 6 metadata bytes directly from Gen 6 manifest + referenced chunks,
+    // and cross-check against B's full metadata GET!
+    let writer_a = crate::sync::identity::load_local_state(&core_a.db)
+        .unwrap()
+        .writer_id;
+    let m6_key = ObjectKey::manifest(lib.clone(), writer_a, 6).unwrap();
+    let m6_bytes = prov_a.get(&m6_key).unwrap();
+    let m6 = decode_manifest(&lib, Some(writer_a), &m6_key, &m6_bytes).unwrap();
+    let mut active_gen6_meta_keys: BTreeSet<String> = BTreeSet::new();
+    let mut active_gen6_meta_bytes = m6_bytes.len() as u64;
+    active_gen6_meta_keys.insert(m6_key.as_str());
+    for (_, _, cref) in m6.chunks.all_refs() {
+        if active_gen6_meta_keys.insert(cref.object_key.as_str()) {
+            active_gen6_meta_bytes += cref.byte_length;
+        }
+    }
+    assert_eq!(
+        active_gen6_meta_bytes, gen6_b.get_bytes,
+        "latest active Gen 6 manifest + referenced chunks must equal B's full metadata GET"
+    );
+    let superseded_gen6_meta_objs = after_gen6.metadata_count() - active_gen6_meta_keys.len();
+    let superseded_gen6_meta_bytes = after_gen6.metadata_bytes() - active_gen6_meta_bytes;
+    let net_growth_vs_gen1_bytes = after_gen6.total_bytes() - after_gen1.total_bytes();
+    assert!(superseded_gen6_meta_bytes > 0);
+
+    // Verify authoritative 3-gen pruning keeps latest 3 confirmed generations (4, 5, 6),
+    // reclaims obsolete manifests & unreachable chunks, and leaves a clean library for a 3rd device C.
+    backend_a.set_authoritative_for_pruning(true);
+    let prune_outcome = prune_local_writer_history(
+        &core_a.db,
+        &token_a,
+        PublicationRuntimeMode::Production,
+        &mut prov_a,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .unwrap();
+    let (pruned_manifests, pruned_chunks) = match prune_outcome {
+        PruneOutcome::Pruned {
+            deleted_manifests,
+            deleted_chunks,
+            ..
+        } => (deleted_manifests.len(), deleted_chunks.len()),
+        other => panic!("expected authoritative prune to reclaim gens 1..=3, got {other:?}"),
+    };
+    assert_eq!(pruned_manifests, 3);
+    assert!(pruned_chunks >= 2);
+    let after_prune = scan_bench_storage(&lib_root);
+    let reclaimed_bytes = after_gen6.total_bytes() - after_prune.total_bytes();
+    assert_eq!(after_prune.manifests_count, 3);
+    assert_eq!(after_prune.blobs_count, 718);
+    assert_eq!(
+        after_prune.total_bytes() + reclaimed_bytes,
+        after_gen6.total_bytes()
+    );
+
+    // 3rd fresh device C joins cleanly after pruning -> 358 live books + 358 covers.
+    let (core_c, _) = boot_test_core(&dir.path().join("mac-c"));
+    let backend_c = shared.device_backend(Some(SimulatedAccountToken::new("acct-359", 3)));
+    let (token_c, bound_c, root_c) =
+        capture_and_bind(&core_c.db, &core_c.secrets, backend_c.as_ref(), lib.clone());
+    let mut prov_c = build_provider(
+        Arc::clone(&backend_c),
+        root_c,
+        lib.clone(),
+        bound_c,
+        dir.path().join("stage-c"),
+    );
+    let rep_c = reconcile(
+        &core_c.db,
+        &token_c,
+        PublicationRuntimeMode::Production,
+        &mut prov_c,
+        ReconcileTrigger::Launch,
+        &ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert!(rep_c.verified_complete);
+    assert_eq!(rep_c.downloads.installed_books, 358);
+    assert_eq!(rep_c.downloads.installed_covers, 358);
+    assert!(books::get_book(&core_c, "book-358".to_string()).is_err());
+
     eprintln!(
-        "Initial 359 books: A PUTs={} ({} B), B GETs={} ({} B)",
+        "\n=== #370 M4b/M6 359-Synthetic-Book IcloudProvider (provider_managed / Production) Benchmark ==="
+    );
+    eprintln!(
+        "Synthetic payload note: 359 synthetic books (512+ B EPUB/PDF padding + synthetic PNG-header cover stubs) on library {}",
+        lib.as_str()
+    );
+    eprintln!(
+        "Gen 1 Initial 359 books : A PUTs={} ({} B), B GETs={} ({} B)",
         init_a.put_requests, init_a.put_bytes, init_b.get_requests, init_b.get_bytes
     );
     eprintln!(
-        "10-turn burst (coalesced): A PUTs={} ({} B), B GETs={} ({} B), final_progress={b_burst_prog}",
+        "Gen 2 10-turn coalesced : A PUTs={} ({} B), B GETs={} ({} B), final_progress={b_burst_prog}",
         burst_puts.len(),
         burst_put_bytes,
         burst_b.get_requests,
         burst_b.get_bytes
     );
     eprintln!(
-        "Isolated page turn: A PUTs={} ({} B) [{}], B GETs={} ({} B)",
+        "Gen 3 Isolated turn #1  : A PUTs={} ({} B) [{}], B GETs={} ({} B)",
         turn_a.put_requests,
         turn_a.put_bytes,
         turn_breakdown.join(", "),
@@ -3187,7 +3490,7 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
         turn_b.get_bytes
     );
     eprintln!(
-        "One highlight note: A PUTs={} ({} B) [{}], B GETs={} ({} B)",
+        "Gen 4 One highlight note: A PUTs={} ({} B) [{}], B GETs={} ({} B)",
         note_a.put_requests,
         note_a.put_bytes,
         note_breakdown.join(", "),
@@ -3195,7 +3498,7 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
         note_b.get_bytes
     );
     eprintln!(
-        "3x Repeated idle: A PUTs={} ({} B) GETs={} ({} B) [local list hash reads={} ({} B)], B PUTs={} ({} B) GETs={} ({} B) [local list hash reads={} ({} B)]",
+        "3x Repeated idle        : A PUTs={} ({} B) GETs={} ({} B) [local list hash reads={} ({} B)], B PUTs={} ({} B) GETs={} ({} B) [local list hash reads={} ({} B)]",
         idle_a.put_requests,
         idle_a.put_bytes,
         idle_a.get_requests,
@@ -3209,6 +3512,59 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
         idle_list_reads_b,
         idle_list_bytes_b
     );
+    eprintln!(
+        "Gen 5 Isolated turn #2  : A PUTs={} ({} B), B GETs={} ({} B)",
+        gen5_a.put_requests, gen5_a.put_bytes, gen5_b.get_requests, gen5_b.get_bytes
+    );
+    eprintln!(
+        "Gen 6 Delete 1 bk+note  : A PUTs={} ({} B), B GETs={} ({} B; full metadata receive, 0 blobs)",
+        gen6_a.put_requests, gen6_a.put_bytes, gen6_b.get_requests, gen6_b.get_bytes
+    );
+    eprintln!(
+        "Retained after Gen 1    : total={} objs ({} B) | blobs={} ({} B) | metadata={} ({} B)",
+        after_gen1.total_count(),
+        after_gen1.total_bytes(),
+        after_gen1.blobs_count,
+        after_gen1.blobs_bytes,
+        after_gen1.metadata_count(),
+        after_gen1.metadata_bytes(),
+    );
+    eprintln!(
+        "Retained after Gen 6 (macOS authoritative_for_pruning=false, 6 gens kept): total={} objs ({} B; net growth vs Gen 1 = +{} B) | blobs={} ({} B, incl. deleted book) | latest active metadata={} objs ({} B) | superseded metadata={} objs ({} B) | breakdown: manifests={} ({} B), catalog={} ({} B), reading_state={} ({} B), annotations={} ({} B), chats={} ({} B)",
+        after_gen6.total_count(),
+        after_gen6.total_bytes(),
+        net_growth_vs_gen1_bytes,
+        after_gen6.blobs_count,
+        after_gen6.blobs_bytes,
+        active_gen6_meta_keys.len(),
+        active_gen6_meta_bytes,
+        superseded_gen6_meta_objs,
+        superseded_gen6_meta_bytes,
+        after_gen6.manifests_count,
+        after_gen6.manifests_bytes,
+        after_gen6.catalog_count,
+        after_gen6.catalog_bytes,
+        after_gen6.reading_state_count,
+        after_gen6.reading_state_bytes,
+        after_gen6.annotations_count,
+        after_gen6.annotations_bytes,
+        after_gen6.chats_count,
+        after_gen6.chats_bytes,
+    );
+    eprintln!(
+        "Retained after authoritative 3-gen prune (pruned {} manifests + {} chunks, reclaimed {} B): total={} objs ({} B) | blobs={} ({} B) | manifests={} ({} B) | metadata={} ({} B) | 3rd device C joined 358 books cleanly",
+        pruned_manifests,
+        pruned_chunks,
+        reclaimed_bytes,
+        after_prune.total_count(),
+        after_prune.total_bytes(),
+        after_prune.blobs_count,
+        after_prune.blobs_bytes,
+        after_prune.manifests_count,
+        after_prune.manifests_bytes,
+        after_prune.metadata_count(),
+        after_prune.metadata_bytes(),
+    );
 
     // Confirm placeholder-path helper sanity check.
     let sample_p = PathBuf::from("/tmp/v2/0001.json");
@@ -3220,6 +3576,7 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
 
     core_a.shutdown();
     core_b.shutdown();
+    core_c.shutdown();
 }
 
 // =============================================================================

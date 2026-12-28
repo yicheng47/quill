@@ -1796,4 +1796,157 @@ describe("PdfViewer", () => {
     );
     expect(lastRelocatePayload()?.isInitialLayout).toBeUndefined();
   });
+
+  it("renders phone rect, desktop rect, and multi-page PDF ranges on both pages with identical geometry, preserves raw identity on click/recolor, and supports PDF bookmark jumps plus final real turn", async () => {
+    const mock = createMockPdf({ numPages: 15, pageSize: () => ({ width: 600, height: 800 }) });
+    const openImpl = vi.fn(async () => mock.opened);
+    const props = makeBaseProps(openImpl, {
+      initialCfi: "pdf:page:12",
+      initialProgress: 80,
+      readingMode: "scrolling",
+      pageColumns: 1,
+      zoom: 100,
+    });
+    const viewerRef = createRef<ReaderViewerHandle>();
+    const phoneRect = "pdf:page:12:10.0,20.0,100.0,20.0";
+    const desktopRect = "pdf:v1:p12;r=12:10,20,110,40";
+    const multiPage = "pdf:v1:p12-13;r=12:10,20,110,40|12,4,100,16;13:30,680,66,702";
+
+    await act(async () => {
+      root.render(<PdfViewer ref={viewerRef} {...props} />);
+    });
+    await flushAsync();
+
+    // Resumes at page 12 with isInitialLayout: true (zero echo).
+    expect(props.onRelocate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cfi: "pdf:v1:p12",
+        pageInfo: { current: 12, total: 15 },
+        isInitialLayout: true,
+      }),
+    );
+
+    await act(async () => {
+      await viewerRef.current!.addAnnotation({
+        value: phoneRect,
+        color: "yellow",
+        textContent: "Phone rect",
+      });
+      await viewerRef.current!.addAnnotation({
+        value: desktopRect,
+        color: "blue",
+        textContent: "Desktop rect",
+      });
+      await viewerRef.current!.addAnnotation({
+        value: multiPage,
+        color: "pink",
+        textContent: "Multi-page selection",
+      });
+    });
+
+    const page12 = host.querySelector<HTMLDivElement>('.quill-pdf-page[data-page-number="12"]')!;
+    const page13 = host.querySelector<HTMLDivElement>('.quill-pdf-page[data-page-number="13"]')!;
+    expect(page12).not.toBeNull();
+    expect(page13).not.toBeNull();
+
+    const p12Groups = Array.from(page12.querySelectorAll<SVGGElement>(".quill-pdf-highlights g"));
+    const phoneGroup = p12Groups.find((g) => g.dataset.annotationValue === phoneRect)!;
+    const desktopGroup = p12Groups.find((g) => g.dataset.annotationValue === desktopRect)!;
+    const multiP12Group = p12Groups.find((g) => g.dataset.annotationValue === multiPage)!;
+    const multiP13Group = Array.from(
+      page13.querySelectorAll<SVGGElement>(".quill-pdf-highlights g"),
+    ).find((g) => g.dataset.annotationValue === multiPage)!;
+
+    expect(phoneGroup).toBeDefined();
+    expect(desktopGroup).toBeDefined();
+    expect(multiP12Group).toBeDefined();
+    expect(multiP13Group).toBeDefined();
+
+    // Phone [10,20,w=100,h=20] and Desktop [10,20,110,40] produce identical SVG rects on page 12.
+    const phoneSvgRect = phoneGroup.querySelector<SVGRectElement>("rect")!;
+    const desktopSvgRect = desktopGroup.querySelector<SVGRectElement>("rect")!;
+    for (const attr of ["x", "y", "width", "height"]) {
+      expect(Number(phoneSvgRect.getAttribute(attr))).toBeCloseTo(
+        Number(desktopSvgRect.getAttribute(attr)),
+        2,
+      );
+    }
+
+    // Multi-page highlight renders 2 rects on page 12 and 1 rect on page 13.
+    expect(multiP12Group.querySelectorAll("rect")).toHaveLength(2);
+    expect(multiP13Group.querySelectorAll("rect")).toHaveLength(1);
+
+    // Clicking the page-13 segment of the multi-page highlight emits exact raw multi-page locator.
+    page13.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 600,
+        bottom: 800,
+        width: 600,
+        height: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    // Page 13 rect [30,680,66,702] -> viewport y = 800 - 702 = 98..120, x = 30..66.
+    await act(async () => {
+      page13.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, clientX: 45, clientY: 110 }),
+      );
+    });
+    expect(props.onShowAnnotation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        value: multiPage,
+        sectionIndex: 12,
+      }),
+    );
+
+    // Recoloring the multi-page highlight updates overlays on BOTH page 12 and page 13 under raw identity.
+    await act(async () => {
+      await viewerRef.current!.deleteAnnotation({ value: multiPage });
+      await viewerRef.current!.addAnnotation({
+        value: multiPage,
+        color: "purple",
+        textContent: "Multi-page selection",
+      });
+    });
+    const recoloredP12 = Array.from(
+      page12.querySelectorAll<SVGGElement>(".quill-pdf-highlights g"),
+    ).find((g) => g.dataset.annotationValue === multiPage)!;
+    const recoloredP13 = Array.from(
+      page13.querySelectorAll<SVGGElement>(".quill-pdf-highlights g"),
+    ).find((g) => g.dataset.annotationValue === multiPage)!;
+    expect(recoloredP12.getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.purple);
+    expect(recoloredP13.getAttribute("fill")).toBe(LIGHT_HIGHLIGHT_COLOR_MAP.purple);
+
+    // Same-page PDF bookmark jumps (`pdf:page:12` and `pdf:v1:p12`) keep isInitialLayout: true.
+    for (const bm of ["pdf:page:12", "pdf:v1:p12"]) {
+      await act(async () => {
+        expect(await viewerRef.current!.goTo(bm)).toBe(true);
+      });
+      expect(props.onRelocate).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          cfi: "pdf:v1:p12",
+          pageInfo: { current: 12, total: 15 },
+          isInitialLayout: true,
+        }),
+      );
+    }
+
+    // Final real turn to page 13 emits desktop `pdf:v1:p13` with isInitialLayout omitted.
+    await act(async () => {
+      await viewerRef.current!.next();
+    });
+    await flushAsync();
+    const calls = vi.mocked(props.onRelocate).mock.calls;
+    const finalPayload = calls[calls.length - 1]?.[0];
+    expect(finalPayload).toEqual(
+      expect.objectContaining({
+        cfi: "pdf:v1:p13",
+        pageInfo: { current: 13, total: 15 },
+      }),
+    );
+    expect(finalPayload?.isInitialLayout).toBeUndefined();
+  });
 });
