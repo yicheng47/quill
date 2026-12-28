@@ -2,6 +2,19 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { electronPlatform } from "./electron";
+import {
+  PROVIDER_MANAGED_DISCLOSURE_ID,
+  cancelLibrarySyncPreview,
+  checkIcloudLibrary,
+  confirmLibrarySync,
+  disconnectLibrarySync,
+  extractSyncErrorCode,
+  getLibrarySyncStatus,
+  previewLibrarySync,
+  retryLibrarySync,
+  retryLibrarySyncBook,
+  syncLibraryNow,
+} from "./sync";
 import type { UpdateProgressEvent } from "./types";
 
 describe("electronPlatform", () => {
@@ -215,5 +228,64 @@ describe("electronPlatform", () => {
     delete window.quillShell;
     await expect(electronPlatform.minimizeWindow()).rejects.toThrow("Electron preload bridge");
     await expect(electronPlatform.isWindowMaximized()).rejects.toThrow("Electron preload bridge");
+  });
+
+  it("bridges typed library_sync_* platform wrappers and extracts redacted error codes", async () => {
+    invokeMock.mockResolvedValue({ state: "off", controlsEnabled: true });
+    await getLibrarySyncStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_get_status", undefined);
+
+    await checkIcloudLibrary({ mode: "recovery_only", materializeEvicted: true });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_check_icloud", {
+      mode: "recovery_only",
+      targetLibraryId: null,
+      materializeEvicted: true,
+    });
+
+    await previewLibrarySync({
+      scenario: "legacy_local_copy_back",
+      inspectionHandle: "insp-1",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_preview", {
+      scenario: "legacy_local_copy_back",
+      inspectionHandle: "insp-1",
+      targetLibraryId: null,
+      explicitBaselineId: null,
+      accountSwitchApproved: false,
+      materializeEvicted: false,
+    });
+
+    await cancelLibrarySyncPreview("prev-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_cancel_preview", {
+      previewHandle: "prev-1",
+    });
+
+    await confirmLibrarySync({
+      previewHandle: "prev-1",
+      acknowledgedDisclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+      decisions: { "book:b1:reading_state": "keep_both_as_conflict" },
+      accountSwitchConfirmed: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_confirm", {
+      previewHandle: "prev-1",
+      decisions: { "book:b1:reading_state": "keep_both_as_conflict" },
+      acknowledgedDisclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+      accountSwitchConfirmed: true,
+    });
+
+    await syncLibraryNow();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_sync_now", undefined);
+    await retryLibrarySync();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_retry", undefined);
+    await retryLibrarySyncBook("book-42");
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_retry_book", { bookId: "book-42" });
+    await disconnectLibrarySync();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_disconnect", undefined);
+
+    expect(extractSyncErrorCode("sync_error:stale_preview")).toBe("stale_preview");
+    expect(extractSyncErrorCode(new Error("sync_error:disclosure_not_acknowledged"))).toBe(
+      "disclosure_not_acknowledged",
+    );
+    expect(extractSyncErrorCode("unrelated error")).toBeNull();
   });
 });

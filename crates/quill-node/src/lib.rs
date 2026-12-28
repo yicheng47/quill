@@ -356,4 +356,70 @@ mod tests {
         assert_eq!(sync_non_dev.container_id, "iCloud.com.wycstudios.quill");
         assert!(sync_non_dev.off_main_thread);
     }
+
+    #[tokio::test]
+    async fn library_sync_dispatch_stays_disabled_and_fails_closed_through_native_core() {
+        let dir = TempDir::new().unwrap();
+        let config = BootConfig {
+            app_data_base_dir: dir.path().join("appdata"),
+            log_dir: dir.path().join("logs"),
+            is_dev: true,
+            mcp_binary_path: dir.path().join("quill-mcp"),
+            pdfium_path: None,
+            dict_path: None,
+        };
+        let core = boot_blocking(config, Arc::new(NoopHost)).await.unwrap();
+
+        let status_val = quill_core::dispatch(
+            Arc::clone(&core),
+            "library_sync_get_status",
+            "{}",
+        )
+        .await
+        .expect("library_sync_get_status should succeed locally");
+        assert_eq!(status_val["controlsEnabled"], serde_json::json!(false));
+        assert_eq!(status_val["state"], serde_json::json!("disabled"));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(status_val["platformSupported"], serde_json::json!(true));
+            assert_eq!(
+                status_val["disabledReason"],
+                serde_json::json!("pending_qualification")
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(status_val["platformSupported"], serde_json::json!(false));
+            assert_eq!(
+                status_val["disabledReason"],
+                serde_json::json!("unsupported_platform")
+            );
+        }
+
+        // Mutating / inspection sync commands MUST fail closed on ordinary builds & Windows.
+        #[cfg(target_os = "macos")]
+        let expected_disabled_err = "sync_error:pending_qualification";
+        #[cfg(not(target_os = "macos"))]
+        let expected_disabled_err = "sync_error:unsupported_platform";
+
+        let check_err = quill_core::dispatch(
+            Arc::clone(&core),
+            "library_sync_check_icloud",
+            "{}",
+        )
+        .await
+        .expect_err("library_sync_check_icloud must fail closed when disabled");
+        assert_eq!(check_err.to_string(), expected_disabled_err);
+
+        let confirm_err = quill_core::dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm",
+            r#"{"previewHandle":"fake"}"#,
+        )
+        .await
+        .expect_err("library_sync_confirm must fail closed when disabled");
+        assert_eq!(confirm_err.to_string(), expected_disabled_err);
+
+        core.shutdown();
+    }
 }

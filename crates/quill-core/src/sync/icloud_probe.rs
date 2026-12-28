@@ -252,7 +252,9 @@ mod tests {
     #[test]
     fn panicking_resolver_returns_bounded_unavailable_without_private_data() {
         let res = probe_with_runner(false, Duration::from_secs(1), true, |_| {
-            panic!("/Users/secret-account/Library/Mobile Documents/iCloud~com~wycstudios~quill user@example.com");
+            std::panic::resume_unwind(Box::new(
+                "/Users/secret-account/Library/Mobile Documents/iCloud~com~wycstudios~quill user@example.com",
+            ));
         });
 
         assert_eq!(res.status, IcloudProbeStatus::Unavailable);

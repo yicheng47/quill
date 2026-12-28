@@ -474,6 +474,58 @@ struct UpdateDictionariesConfigArgs {
     items: Vec<crate::dictionary::DictionaryConfigItem>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncCheckArgs {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    target_library_id: Option<String>,
+    #[serde(default)]
+    materialize_evicted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncPreviewArgs {
+    scenario: String,
+    #[serde(default)]
+    inspection_handle: Option<String>,
+    #[serde(default)]
+    target_library_id: Option<String>,
+    #[serde(default)]
+    explicit_baseline_id: Option<String>,
+    #[serde(default)]
+    account_switch_approved: bool,
+    #[serde(default)]
+    materialize_evicted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncCancelPreviewArgs {
+    #[serde(default)]
+    preview_handle: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncConfirmArgs {
+    preview_handle: String,
+    #[serde(default)]
+    decisions: HashMap<String, String>,
+    #[serde(default)]
+    acknowledged_disclosure_id: Option<String>,
+    #[serde(default)]
+    account_switch_confirmed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncRunIdArgs {
+    run_id: String,
+}
+
 macro_rules! command_table {
     (
         sync {
@@ -928,6 +980,90 @@ command_table! {
             let a: McpSetWriteAccessArgs = parse_args(args)?;
             run_blocking(core, move |c| {
                 commands::mcp::mcp_set_write_access(c, a.enabled)
+            })
+        },
+
+        // Library Sync (#370 M5b)
+        "library_sync_get_status" => |core, _args| {
+            run_read(core, commands::sync::library_sync_get_status)
+        },
+        "library_sync_check_icloud" => |core, args| {
+            let a: LibrarySyncCheckArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_check_icloud(
+                    c,
+                    a.mode,
+                    a.target_library_id,
+                    a.materialize_evicted,
+                )
+            })
+        },
+        "library_sync_preview" => |core, args| {
+            let a: LibrarySyncPreviewArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_preview(
+                    c,
+                    a.scenario,
+                    a.inspection_handle,
+                    a.target_library_id,
+                    a.explicit_baseline_id,
+                    a.account_switch_approved,
+                    a.materialize_evicted,
+                )
+            })
+        },
+        "library_sync_cancel_preview" => |core, args| {
+            let a: LibrarySyncCancelPreviewArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_cancel_preview(c, a.preview_handle)
+            })
+        },
+        "library_sync_confirm" => |core, args| {
+            let a: LibrarySyncConfirmArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_confirm(
+                    c,
+                    a.preview_handle,
+                    a.decisions,
+                    a.acknowledged_disclosure_id,
+                    a.account_switch_confirmed,
+                )
+            })
+        },
+        "library_sync_sync_now" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_sync_now)
+        },
+        "library_sync_retry" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_retry)
+        },
+        "library_sync_retry_book" => |core, args| {
+            let a: BookIdArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_retry_book(c, a.book_id)
+            })
+        },
+        "library_sync_resume_same_account" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_resume_same_account)
+        },
+        "library_sync_disconnect" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_disconnect)
+        },
+        "library_sync_resume_recovery" => |core, args| {
+            let a: LibrarySyncRunIdArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_resume_recovery(c, a.run_id)
+            })
+        },
+        "library_sync_rollback_recovery" => |core, args| {
+            let a: LibrarySyncRunIdArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_rollback_recovery(c, a.run_id)
+            })
+        },
+        "library_sync_cancel_recovery" => |core, args| {
+            let a: LibrarySyncRunIdArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_cancel_recovery(c, a.run_id)
             })
         },
     }
@@ -2016,7 +2152,7 @@ mod tests {
             CORE_COMMAND_NAMES.len(),
             "duplicate entries in CORE_COMMAND_NAMES"
         );
-        assert_eq!(CORE_COMMAND_NAMES.len(), 78);
+        assert_eq!(CORE_COMMAND_NAMES.len(), 91);
 
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

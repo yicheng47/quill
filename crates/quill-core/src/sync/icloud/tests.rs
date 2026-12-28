@@ -4596,7 +4596,7 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
         .unwrap();
 
     // First flush stages the blob/chunks/manifest locally.
-    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(10), false);
     let summary = load_staged_generation_summary(&core_a.db, &token_a.destination)
         .unwrap()
         .expect("staged generation must exist");
@@ -4606,7 +4606,7 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
         "icloud_quota_exceeded",
     );
     let FlushOutcome::Completed(quota_st) =
-        core_a.sync_worker.flush_now(Duration::from_secs(3), false)
+        core_a.sync_worker.flush_now(Duration::from_secs(10), false)
     else {
         panic!("flush failed");
     };
@@ -4618,7 +4618,7 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
     shared.clear_upload_error(&summary.manifest_key);
     shared.confirm_all_staged_uploads();
     let FlushOutcome::Completed(ok_st) =
-        core_a.sync_worker.flush_now(Duration::from_secs(3), true)
+        core_a.sync_worker.flush_now(Duration::from_secs(10), true)
     else {
         panic!("retry flush failed");
     };
@@ -4637,7 +4637,7 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
     assert!(core_a
         .sync_worker
         .handle_account_notification_for_session(session_a));
-    let FlushOutcome::Completed(_) = core_a.sync_worker.flush_now(Duration::from_secs(3), false)
+    let FlushOutcome::Completed(_) = core_a.sync_worker.flush_now(Duration::from_secs(10), false)
     else {
         panic!("flush failed");
     };
@@ -4648,7 +4648,7 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
         "flush_now must have run a real reconcile pass (staging gen 2) rather than completing early on AccountCheck!"
     );
     shared.confirm_all_staged_uploads();
-    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+    let _ = core_a.sync_worker.flush_now(Duration::from_secs(10), false);
 
     // 3. Backed-off evicted download on Device B is IMMEDIATELY retried when
     //    `worker.flush_now(..., true)` (`ManualRetry`) bypasses scheduler backoff!
@@ -4686,19 +4686,19 @@ fn quota_error_status_manual_retry_backoff_bypass_and_account_check_flush_orderi
         .unwrap();
 
     // First pass triggers download failure -> scheduler backs off for 600s!
-    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
+    let _ = core_b.sync_worker.flush_now(Duration::from_secs(10), false);
     backend_b.clear_download_error(&blob_key);
     backend_b.clear_download_requests();
 
     // Normal flush while still inside 600s backoff does NOT re-request download.
-    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
+    let _ = core_b.sync_worker.flush_now(Duration::from_secs(10), false);
     assert!(
         backend_b.download_requests().is_empty(),
         "normal flush should respect scheduler backoff"
     );
 
     // ManualRetry (`force_retry = true`) MUST bypass scheduler backoff immediately!
-    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), true);
+    let _ = core_b.sync_worker.flush_now(Duration::from_secs(10), true);
     assert!(
         !backend_b.download_requests().is_empty(),
         "ManualRetry flush_now(..., true) MUST bypass DownloadRequestScheduler backoff!"

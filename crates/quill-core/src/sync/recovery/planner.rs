@@ -7,13 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::Db;
 use crate::sync::format::{
-    validate_entity_id, validate_merged_state_wire_invariants, LibraryId, ObjectKey,
-    ProtectionMode, Sha256Digest,
+    decode_manifest, validate_entity_id, validate_merged_state_wire_invariants, LibraryId,
+    ObjectKey, ProtectionMode, Sha256Digest,
 };
 use crate::sync::identity::CaptureState;
 use crate::sync::merge::{
@@ -24,8 +25,9 @@ use crate::sync::merge::{
     VocabMastery, VocabSchedule, VocabWordRecord, WriterId,
 };
 use crate::sync::publish::{
-    reconstruct_library_view_with_mode, validate_protection_mode_for_runtime, DestinationKey,
-    ProviderError, PublicationRuntimeMode, ReconstructError, SyncObjectProvider,
+    compute_state_fingerprint, reconstruct_library_view_with_mode,
+    validate_protection_mode_for_runtime, DestinationKey, ProviderError, PublicationRuntimeMode,
+    ReconstructError, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     allocate_distinct_book_rel_path, canonical_rel_path_key, is_safe_book_rel_path,
@@ -219,6 +221,10 @@ pub enum RecoveryBlocker {
         status: String,
         reason: Option<String>,
     },
+    CrossDestinationHistoryConflict {
+        blocking_library_ids: Vec<String>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +307,8 @@ pub struct RecoveryPreview {
     pub subsequent_legacy_writes: Vec<SubsequentLegacyWrite>,
     pub blockers: Vec<RecoveryBlocker>,
     pub can_commit: bool,
+    pub local_book_ids: BTreeSet<String>,
+    pub source_or_remote_book_ids: BTreeSet<String>,
     /// Full deterministic M2 projection of the previewed candidate state
     /// (exposes alternate reading positions, competing highlight notes, and
     /// deletion survivals without mutating SQLite).
@@ -324,6 +332,19 @@ pub fn preview_recovery<P: SyncObjectProvider>(
     request: &PreviewRequest,
     legacy_source: Option<&dyn LegacySource>,
     provider: Option<&P>,
+) -> RecoveryResult<RecoveryPreview> {
+    preview_recovery_with_account_switch(db, request, legacy_source, provider, None)
+}
+
+/// Like [`preview_recovery`], with an optional explicitly-confirmed previous
+/// paused destination allowed for an account switch (still blocking if that
+/// previous destination holds an unresolved staged generation).
+pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
+    db: &Db,
+    request: &PreviewRequest,
+    legacy_source: Option<&dyn LegacySource>,
+    provider: Option<&P>,
+    allow_account_switch_from: Option<&DestinationKey>,
 ) -> RecoveryResult<RecoveryPreview> {
     if !request.scenario.is_local_only() {
         validate_protection_mode_for_runtime(request.protection_mode, request.runtime_mode)?;
@@ -360,8 +381,24 @@ pub fn preview_recovery<P: SyncObjectProvider>(
         }
     }
 
+    let mut destination_isolation_safe = true;
     if !request.scenario.is_local_only() {
         if let Some(ref dest) = request.destination {
+            let iso = {
+                let conn = db.reader();
+                check_destination_isolation_on(&conn, dest)?
+            };
+            if !iso.safe {
+                destination_isolation_safe = false;
+                blockers.push(RecoveryBlocker::CrossDestinationHistoryConflict {
+                    blocking_library_ids: iso.foreign_library_ids,
+                    reason: iso.reason.unwrap_or_else(|| {
+                        "local single-library sync history belongs to another destination or cannot be proved isolated"
+                            .to_string()
+                    }),
+                });
+            }
+
             // Refuse fresh binding when a prior row for this provider is paused
             // (`paused_account_mismatch` or `paused_unsupported`) even with zero
             // staged objects, matching M4b's explicit account-switch consent gate.
@@ -382,6 +419,38 @@ pub fn preview_recovery<P: SyncObjectProvider>(
                 rows
             };
             for (provider, account_id, library_id, status, reason) in paused_rows {
+                let is_allowed_switch_source = status == "paused_account_mismatch"
+                    && allow_account_switch_from.is_some_and(|prev| {
+                        prev.provider == provider
+                            && prev.account_id == account_id
+                            && prev.library_id.as_str() == library_id
+                    });
+                if is_allowed_switch_source {
+                    // Pending unpublished staged generation on the previous
+                    // account MUST remain preserved and still blocks switching!
+                    let has_unresolved_stage: bool = {
+                        let conn = db.reader();
+                        conn.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM sync_staged_generations
+                                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                            )",
+                            rusqlite::params![&provider, &account_id, &library_id],
+                            |r| r.get(0),
+                        )?
+                    };
+                    if !has_unresolved_stage {
+                        continue;
+                    }
+                    blockers.push(RecoveryBlocker::PausedDestinationBlocksBinding {
+                        provider,
+                        account_id,
+                        library_id,
+                        status,
+                        reason: Some("other_destination_has_unresolved_stage".to_string()),
+                    });
+                    continue;
+                }
                 blockers.push(RecoveryBlocker::PausedDestinationBlocksBinding {
                     provider,
                     account_id,
@@ -518,6 +587,10 @@ pub fn preview_recovery<P: SyncObjectProvider>(
             listing_hasher.update(entry.meta.digest.as_bytes());
         }
         discovered_sibling_libraries = sibling_set.into_iter().collect();
+        for sib in &discovered_sibling_libraries {
+            listing_hasher.update(b"sibling:");
+            listing_hasher.update(sib.as_str().as_bytes());
+        }
         let l_digest = listing_hasher.finalize();
         let l_hex: String = l_digest.iter().map(|b| format!("{b:02x}")).collect();
         remote_listing_fp = Some(Sha256Digest::parse_canonical(&format!("sha256:{l_hex}"))?);
@@ -619,10 +692,10 @@ pub fn preview_recovery<P: SyncObjectProvider>(
             if !local_file_ok {
                 let digest = Sha256Digest::parse_canonical(&bp.file_ref.digest)?;
                 let blob_key = ObjectKey::blob(dest.library_id.clone(), digest.clone());
-                match prov.head(&blob_key)? {
-                    Some(meta)
+                match prov.head(&blob_key) {
+                    Ok(Some(meta))
                         if meta.byte_length == bp.file_ref.byte_length && meta.digest == digest => {}
-                    Some(meta) => {
+                    Ok(Some(meta)) => {
                         missing_remote_book_ids.push(book_id.clone());
                         unresolved.push(UnresolvedItem::UnavailableBookOriginal {
                             book_id: book_id.clone(),
@@ -632,12 +705,20 @@ pub fn preview_recovery<P: SyncObjectProvider>(
                             ),
                         });
                     }
-                    None => {
+                    Ok(None) => {
                         missing_remote_book_ids.push(book_id.clone());
                         unresolved.push(UnresolvedItem::MissingBookOriginal {
                             book_id: book_id.clone(),
                         });
                     }
+                    Err(ProviderError::Transient { reason, .. }) => {
+                        missing_remote_book_ids.push(book_id.clone());
+                        unresolved.push(UnresolvedItem::UnavailableBookOriginal {
+                            book_id: book_id.clone(),
+                            reason,
+                        });
+                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
             if let Some(ref cref) = bp.cover_ref {
@@ -651,10 +732,16 @@ pub fn preview_recovery<P: SyncObjectProvider>(
                 if !local_cov_ok {
                     let digest = Sha256Digest::parse_canonical(&cref.digest)?;
                     let blob_key = ObjectKey::blob(dest.library_id.clone(), digest.clone());
-                    match prov.head(&blob_key)? {
-                        Some(meta)
+                    match prov.head(&blob_key) {
+                        Ok(Some(meta))
                             if meta.byte_length == cref.byte_length && meta.digest == digest => {}
-                        _ => {
+                        Err(ProviderError::Transient { reason, .. }) => {
+                            unresolved.push(UnresolvedItem::UnavailableCoverOriginal {
+                                book_id: book_id.clone(),
+                                reason,
+                            });
+                        }
+                        Ok(_) => {
                             unresolved.push(UnresolvedItem::UnavailableCoverOriginal {
                                 book_id: book_id.clone(),
                                 reason: format!(
@@ -663,6 +750,7 @@ pub fn preview_recovery<P: SyncObjectProvider>(
                                 ),
                             });
                         }
+                        Err(err) => return Err(err.into()),
                     }
                 }
             }
@@ -765,23 +853,104 @@ pub fn preview_recovery<P: SyncObjectProvider>(
         RemoteBaselineDiscovery::None => {
             // If joining an existing non-empty v2 library WITHOUT any baseline,
             // and the local library has legacy evidence, refuse to silently
-            // treat stale legacy rows as brand-new local edits!
+            // treat stale legacy rows as brand-new local edits — EXCEPT when
+            // this device is ALREADY a provable, isolated non-baseline v2
+            // member returning to THIS exact destination (for example,
+            // reconnecting to its own `empty_destination` library after
+            // Disconnect even though untouched legacy `updated_by_device`
+            // markers remain on local rows).
             if request.scenario == RecoveryScenario::JoinExistingV2
                 && !remote_writer_ids.is_empty()
                 && local.has_legacy_evidence()
                 && !local.is_empty()
             {
-                blockers.push(RecoveryBlocker::MissingOrDelayedBaseline {
-                    detail: "local library carries legacy sync evidence but remote v2 library has no verified migration baseline".to_string(),
-                });
+                let already_non_baseline_member = match request.destination.as_ref() {
+                    Some(dest) => {
+                        let conn = db.reader();
+                        is_existing_non_baseline_v2_member_on(
+                            &conn,
+                            dest,
+                            &local,
+                            &remote_writer_ids,
+                            destination_isolation_safe,
+                        )?
+                    }
+                    None => false,
+                };
+                if !already_non_baseline_member {
+                    blockers.push(RecoveryBlocker::MissingOrDelayedBaseline {
+                        detail: "local library carries legacy sync evidence but remote v2 library has no verified migration baseline".to_string(),
+                    });
+                }
             }
         }
     }
 
-    // Check subsequent legacy writes whenever BOTH an existing remote baseline
-    // and a legacy source inventory are available.
-    if let (Some(ref enc), Some(ref linv)) = (&encoded_baseline, &legacy_inv) {
-        subsequent_legacy_writes = detect_subsequent_legacy_writes(&enc.baseline, linv);
+    // Check subsequent legacy writes whenever an existing remote baseline is
+    // present alongside either a required `legacy_inv` or an optional read-only
+    // `legacy_source` during `JoinExistingV2` (audit-only, never auto-merged!).
+    // Also audit unmigrated older-client legacy writers when joining a v2
+    // library that has no migration baseline (e.g. originally created via
+    // `EmptyDestination` while an older client still writes legacy files).
+    // Propagate read errors, surface incomplete audit metadata, and keep the
+    // audit inventory fingerprint so commit-time recheck detects any legacy
+    // log/snapshot change between preview and confirm!
+    let mut audit_legacy_inv: Option<LegacySourceInventory> = None;
+    if let Some(ref enc) = encoded_baseline {
+        if let Some(ref linv) = legacy_inv {
+            subsequent_legacy_writes = detect_subsequent_legacy_writes(&enc.baseline, linv);
+        } else if request.scenario == RecoveryScenario::JoinExistingV2 {
+            if let Some(src) = legacy_source {
+                let safe_non_aliasing = src.source_root_path().is_none_or(|src_root| {
+                    !paths_alias_or_nest(src_root, &db.data_dir)
+                });
+                if safe_non_aliasing {
+                    let audit_inv = inventory_legacy_source(src)?;
+                    subsequent_legacy_writes =
+                        detect_subsequent_legacy_writes(&enc.baseline, &audit_inv);
+                    audit_legacy_inv = Some(audit_inv);
+                }
+            }
+        }
+    } else if request.scenario == RecoveryScenario::JoinExistingV2 {
+        if let Some(src) = legacy_source {
+            let safe_non_aliasing = src.source_root_path().is_none_or(|src_root| {
+                !paths_alias_or_nest(src_root, &db.data_dir)
+            });
+            if safe_non_aliasing {
+                let audit_inv = inventory_legacy_source(src)?;
+                for (dev_hash, cov) in &audit_inv.writer_coverage {
+                    subsequent_legacy_writes.push(SubsequentLegacyWrite::NewLegacyDevice {
+                        device_id_hash: dev_hash.clone(),
+                        event_count: cov.event_count,
+                        has_snapshot: cov.snapshot_id.is_some(),
+                    });
+                }
+                audit_legacy_inv = Some(audit_inv);
+            }
+        }
+    }
+    if let Some(ref audit_inv) = audit_legacy_inv {
+        let mut audit_meta_issues = 0usize;
+        for item in &audit_inv.unresolved {
+            if matches!(
+                item,
+                UnresolvedItem::IncompleteSourceListing { .. }
+                    | UnresolvedItem::EvictedLegacyMetadata { .. }
+                    | UnresolvedItem::UnavailableLegacyMetadata { .. }
+                    | UnresolvedItem::MalformedLegacyMetadata { .. }
+                    | UnresolvedItem::MalformedLegacyLogLine { .. }
+                    | UnresolvedItem::MalformedLegacyEvent { .. }
+            ) {
+                audit_meta_issues += 1;
+                unresolved.push(item.clone());
+            }
+        }
+        if audit_meta_issues > 0 {
+            blockers.push(RecoveryBlocker::UnresolvedLegacyMetadata {
+                count: audit_meta_issues,
+            });
+        }
     }
 
     // Build a new deterministic baseline if we are establishing one from a
@@ -928,6 +1097,9 @@ pub fn preview_recovery<P: SyncObjectProvider>(
     // Track local books/covers that already exist in legacy/remote vs local-only.
     // Once a device is already actively capturing v2 history, NEVER replay
     // pre-migration legacy `_pending_publish` or legacy `_tombstones`!
+    // When destination isolation failed (`!destination_isolation_safe`), NEVER
+    // treat another destination's `dirty_revisions` as proven edits against
+    // this target destination!
     let local_already_v2 = local
         .local_sync_state
         .as_ref()
@@ -937,7 +1109,11 @@ pub fn preview_recovery<P: SyncObjectProvider>(
     } else {
         index_pending_events(&local.pending_events)
     };
-    let dirty_index = index_dirty_revisions(&local.dirty_revisions);
+    let dirty_index = if destination_isolation_safe {
+        index_dirty_revisions(&local.dirty_revisions)
+    } else {
+        DirtyIndex::default()
+    };
     let baseline_writer = baseline_ref
         .map(MigrationBaseline::parsed_baseline_writer_id)
         .transpose()?;
@@ -1403,10 +1579,11 @@ pub fn preview_recovery<P: SyncObjectProvider>(
         .map(|s| s.counter)
         .unwrap_or(0);
     let mut preview_state = candidate_state.clone();
-    if local
-        .local_sync_state
-        .as_ref()
-        .is_some_and(|s| s.capture_state != CaptureState::Inactive)
+    if destination_isolation_safe
+        && local
+            .local_sync_state
+            .as_ref()
+            .is_some_and(|s| s.capture_state != CaptureState::Inactive)
     {
         if let Err(err) = preview_state.merge_into(&local.replica_state) {
             blockers.push(RecoveryBlocker::IncompatibleRemoteBaseline {
@@ -1504,13 +1681,18 @@ pub fn preview_recovery<P: SyncObjectProvider>(
     counts.diagnostics = diagnostics.len();
     counts.subsequent_legacy_writes = subsequent_legacy_writes.len();
 
+    let effective_legacy_fp = legacy_inv
+        .as_ref()
+        .or(audit_legacy_inv.as_ref())
+        .map(|l| &l.source_fingerprint);
     let preview_fingerprint = compute_preview_fingerprint(
         request,
         &local.db_fingerprint,
         &local.files_fingerprint,
-        legacy_inv.as_ref().map(|l| &l.source_fingerprint),
+        effective_legacy_fp,
         remote_listing_fp.as_ref(),
         encoded_baseline.as_ref().map(|e| &e.baseline_id),
+        allow_account_switch_from,
     )?;
 
     let can_commit = blockers.is_empty()
@@ -1534,6 +1716,22 @@ pub fn preview_recovery<P: SyncObjectProvider>(
             )
         });
 
+    let local_book_ids: BTreeSet<String> = local.library.books.keys().cloned().collect();
+    let mut source_or_remote_book_ids: BTreeSet<String> = remote_state
+        .project()
+        .books
+        .keys()
+        .cloned()
+        .collect();
+    if let Some(ref linv) = legacy_inv {
+        source_or_remote_book_ids.extend(linv.library.books.keys().cloned());
+    }
+    if source_or_remote_book_ids.is_empty() {
+        if let Some(ref enc) = encoded_baseline {
+            source_or_remote_book_ids.extend(enc.baseline.books.keys().cloned());
+        }
+    }
+
     Ok(RecoveryPreview {
         scenario: request.scenario,
         destination: request.destination.clone(),
@@ -1542,7 +1740,9 @@ pub fn preview_recovery<P: SyncObjectProvider>(
         preview_fingerprint,
         local_db_fingerprint: local.db_fingerprint,
         local_files_fingerprint: local.files_fingerprint,
-        legacy_source_fingerprint: legacy_inv.map(|l| l.source_fingerprint),
+        legacy_source_fingerprint: legacy_inv
+            .or(audit_legacy_inv)
+            .map(|l| l.source_fingerprint),
         remote_listing_fingerprint: remote_listing_fp,
         counts,
         discovered_sibling_libraries,
@@ -1559,6 +1759,8 @@ pub fn preview_recovery<P: SyncObjectProvider>(
         subsequent_legacy_writes,
         blockers,
         can_commit,
+        local_book_ids,
+        source_or_remote_book_ids,
         projected_preview,
         encoded_baseline,
         planned_asset_copies,
@@ -1574,6 +1776,7 @@ fn compute_preview_fingerprint(
     legacy_fp: Option<&Sha256Digest>,
     remote_fp: Option<&Sha256Digest>,
     baseline_id: Option<&Sha256Digest>,
+    allow_account_switch_from: Option<&DestinationKey>,
 ) -> RecoveryResult<Sha256Digest> {
     let mut hasher = Sha256::new();
     hasher.update(b"quill-recovery-preview-v1:");
@@ -1593,6 +1796,15 @@ fn compute_preview_fingerprint(
     hasher.update(b"|");
     hasher.update(request.protection_mode.as_str().as_bytes());
     hasher.update(b"|");
+    if let Some(prev) = allow_account_switch_from {
+        hasher.update(b"SWITCH:");
+        hasher.update(prev.provider.as_bytes());
+        hasher.update(b"/");
+        hasher.update(prev.account_id.as_bytes());
+        hasher.update(b"/");
+        hasher.update(prev.library_id.as_str().as_bytes());
+        hasher.update(b"|");
+    }
     hasher.update(local_db_fp.as_bytes());
     hasher.update(local_files_fp.as_bytes());
     if let Some(l) = legacy_fp {
@@ -4738,6 +4950,637 @@ pub(crate) struct LayeredLocalEditsOutcome {
 /// Layer proven unpublished local edits and explicit conflict decisions onto
 /// `state` without minting fresh versions for stale rows already covered by
 /// `baseline` or already identical to `state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DestinationIsolationReport {
+    pub safe: bool,
+    pub foreign_library_ids: Vec<String>,
+    pub reason: Option<String>,
+}
+
+fn is_foreign_destination_provably_data_free_on(
+    conn: &Connection,
+    provider: &str,
+    account_id: &str,
+    library_id: &str,
+    empty_state_digest: &str,
+    has_any_single_library_history: bool,
+) -> RecoveryResult<bool> {
+    let has_staged: bool = conn.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM sync_staged_generations WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)
+            OR EXISTS(SELECT 1 FROM sync_staged_objects WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)
+            OR EXISTS(SELECT 1 FROM sync_staged_revisions WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)",
+        params![provider, account_id, library_id],
+        |r| r.get(0),
+    )?;
+    if has_staged {
+        return Ok(false);
+    }
+
+    let has_remote_or_transfer_state: bool = conn.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM sync_known_remote_blobs WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)
+            OR EXISTS(SELECT 1 FROM sync_writer_receive_state WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)
+            OR EXISTS(SELECT 1 FROM sync_download_queue WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3)",
+        params![provider, account_id, library_id],
+        |r| r.get(0),
+    )?;
+    if has_remote_or_transfer_state {
+        return Ok(false);
+    }
+
+    let has_non_self_receipt: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_writer_manifest_receipts
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND receipt_kind != 'self_confirmed'
+        )",
+        params![provider, account_id, library_id],
+        |r| r.get(0),
+    )?;
+    if has_non_self_receipt {
+        return Ok(false);
+    }
+
+    let has_non_completed_run: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_recovery_runs
+            WHERE scenario != 'legacy_local_copy_back'
+              AND provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND phase IN ('db_committed', 'publishing', 'rolling_back', 'cancelled', 'failed')
+        )",
+        params![provider, account_id, library_id],
+        |r| r.get(0),
+    )?;
+    if has_non_completed_run {
+        return Ok(false);
+    }
+
+    let dest_row: Option<(String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT status, is_active, last_synced_state_digest
+             FROM sync_destinations
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+            params![provider, account_id, library_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((status, is_active, digest)) = dest_row {
+        if let Some(ref d) = digest {
+            if d != empty_state_digest {
+                return Ok(false);
+            }
+        }
+        if has_any_single_library_history && (status != "disconnected" || is_active != 0) {
+            return Ok(false);
+        }
+    }
+
+    let parsed_lib_id = match LibraryId::parse(library_id) {
+        Ok(id) => id,
+        Err(_) => return Ok(false),
+    };
+
+    let mut confirmed_gen_by_writer: BTreeMap<String, i64> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT writer_id, last_allocated_generation, last_confirmed_generation,
+                    last_confirmed_manifest_key, last_confirmed_manifest_bytes
+             FROM sync_destination_writers
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![provider, account_id, library_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (writer_raw, alloc_gen, conf_gen, manifest_key_opt, manifest_bytes_opt) in rows {
+            if alloc_gen != conf_gen || conf_gen < 0 {
+                return Ok(false);
+            }
+            if conf_gen > 0 {
+                let Ok(wid) = WriterId::parse(&writer_raw) else {
+                    return Ok(false);
+                };
+                let Some(key_raw) = manifest_key_opt else {
+                    return Ok(false);
+                };
+                let Ok(key) = ObjectKey::parse(&key_raw) else {
+                    return Ok(false);
+                };
+                let Some(bytes) = manifest_bytes_opt else {
+                    return Ok(false);
+                };
+                let Ok(manifest) = decode_manifest(&parsed_lib_id, Some(wid), &key, &bytes) else {
+                    return Ok(false);
+                };
+                if manifest.generation != conf_gen as u64
+                    || !manifest.chunks.all_refs().is_empty()
+                    || !manifest.blobs.is_empty()
+                {
+                    return Ok(false);
+                }
+            }
+            confirmed_gen_by_writer.insert(writer_raw, conf_gen);
+        }
+    }
+
+    // Every `'self_confirmed'` receipt must belong to a verified empty writer
+    // generation recorded above; otherwise ownership/emptiness is unprovable.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT writer_id, generation
+             FROM sync_writer_manifest_receipts
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND receipt_kind = 'self_confirmed'",
+        )?;
+        let receipts = stmt
+            .query_map(params![provider, account_id, library_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (writer_raw, gen_val) in receipts {
+            let Some(&max_empty_gen) = confirmed_gen_by_writer.get(&writer_raw) else {
+                return Ok(false);
+            };
+            if gen_val <= 0 || gen_val > max_empty_gen {
+                return Ok(false);
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Fail-closed isolation check for Quill's single-library local sync history
+/// tables (`sync_books`..`sync_chat_messages`, `sync_dirty_revisions`, and
+/// non-local `sync_migration_baselines`).
+///
+/// Guarantees a different `(provider, account_id, library_id)` — including a
+/// different account sharing the same `library_id` — NEVER receives hidden
+/// deleted notes, tombstones, dirty edits, or foreign causal clocks, and NEVER
+/// drops another destination's history to make a switch pass.
+///
+/// Empty `sync_dirty_revisions` and the most recent `sync_destinations` row
+/// alone NEVER prove isolation: every foreign destination in SQLite must be
+/// mathematically proven data-free (zero staged work, zero blobs/downloads/
+/// received peers, zero non-completed runs, zero non-local baselines, empty
+/// confirmed manifests), and any retained single-library history must be
+/// provably owned by `target`.
+pub(crate) fn check_destination_isolation_on(
+    conn: &Connection,
+    target: &DestinationKey,
+) -> RecoveryResult<DestinationIsolationReport> {
+    let has_replica_rows: bool = conn.query_row(
+        "SELECT
+            EXISTS(SELECT 1 FROM sync_books)
+            OR EXISTS(SELECT 1 FROM sync_reading_states)
+            OR EXISTS(SELECT 1 FROM sync_highlights)
+            OR EXISTS(SELECT 1 FROM sync_bookmarks)
+            OR EXISTS(SELECT 1 FROM sync_vocab_words)
+            OR EXISTS(SELECT 1 FROM sync_collections)
+            OR EXISTS(SELECT 1 FROM sync_collection_memberships)
+            OR EXISTS(SELECT 1 FROM sync_chats)
+            OR EXISTS(SELECT 1 FROM sync_chat_messages)",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_dirty_revisions: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_dirty_revisions)",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_any_single_library_history = has_replica_rows || has_dirty_revisions;
+
+    let target_tuple = (
+        target.provider.clone(),
+        target.account_id.clone(),
+        target.library_id.as_str().to_string(),
+    );
+
+    let mut blocking_library_ids: Vec<String> = Vec::new();
+    let mut blocked_reason: Option<String> = None;
+    let mut push_lib = |lib: &str| {
+        if !blocking_library_ids.iter().any(|existing| existing == lib) {
+            blocking_library_ids.push(lib.to_string());
+        }
+    };
+
+    // 1. Every non-local migration baseline must belong provably to `target`!
+    {
+        let mut stmt = conn.prepare(
+            "SELECT library_id, applied_run_id
+             FROM sync_migration_baselines
+             WHERE origin_kind != 'local_copy_back'",
+        )?;
+        let baselines = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (bl_lib_id, run_id) in baselines {
+            let run_owner: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT provider, account_id, library_id
+                     FROM sync_recovery_runs
+                     WHERE run_id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let owned_by_target = match run_owner {
+                Some((Some(p), Some(a), Some(l))) => {
+                    bl_lib_id == target.library_id.as_str() && (p, a, l) == target_tuple
+                }
+                _ => false,
+            };
+            if !owned_by_target {
+                push_lib(&bl_lib_id);
+                if blocked_reason.is_none() {
+                    blocked_reason = Some(
+                        "retained migration baseline belongs to another library/account or cannot be verified"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Gather EVERY `(provider, account_id, library_id)` across all
+    //    destination-scoped tables so no stale or non-latest owner is missed.
+    let mut all_dests: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let dest_queries = [
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_destinations",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_destination_writers",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_writer_manifest_receipts",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_known_remote_blobs",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_staged_generations",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_staged_objects",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_staged_revisions",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_writer_receive_state",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_download_queue",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_reconcile_state",
+        "SELECT DISTINCT provider, account_id, library_id FROM sync_recovery_runs
+         WHERE scenario != 'legacy_local_copy_back'
+           AND provider IS NOT NULL AND account_id IS NOT NULL AND library_id IS NOT NULL
+           AND phase IN ('db_committed', 'publishing', 'completed', 'rolling_back', 'cancelled', 'failed')",
+    ];
+    for sql in dest_queries {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in rows {
+            all_dests.insert(row);
+        }
+    }
+
+    let empty_state_digest =
+        compute_state_fingerprint(&ReplicaState::default())?.as_prefixed_str();
+
+    for (p, a, l) in &all_dests {
+        if (p.as_str(), a.as_str(), l.as_str())
+            == (
+                target_tuple.0.as_str(),
+                target_tuple.1.as_str(),
+                target_tuple.2.as_str(),
+            )
+        {
+            continue;
+        }
+        if !is_foreign_destination_provably_data_free_on(
+            conn,
+            p,
+            a,
+            l,
+            &empty_state_digest,
+            has_any_single_library_history,
+        )? {
+            push_lib(l);
+            if blocked_reason.is_none() {
+                blocked_reason = Some(
+                    "local single-library sync history or transfer state belongs to another library or account"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 3. Any retained single-library history (or non-inactive capture state with
+    //    no destination owner at all) MUST have positive, unambiguous ownership
+    //    evidence for `target` (never unowned/orphaned rows, and when multiple
+    //    previously empty destinations exist, the latest committed setup run
+    //    and destination timestamps must positively identify `target` as owner!).
+    let capture_not_inactive: bool = conn
+        .query_row(
+            "SELECT capture_state != 'inactive' FROM sync_local_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_any_single_library_history {
+        let target_dest_row: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT status, is_active, updated_at
+                 FROM sync_destinations
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                params![target.provider, target.account_id, target.library_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((_target_status, _target_active, target_updated_at)) = target_dest_row else {
+            if blocked_reason.is_none() {
+                blocked_reason = Some(
+                    "local single-library sync history cannot be proved isolated for this destination"
+                        .to_string(),
+                );
+            }
+            let safe = blocked_reason.is_none();
+            return Ok(DestinationIsolationReport {
+                safe,
+                foreign_library_ids: blocking_library_ids,
+                reason: blocked_reason,
+            });
+        };
+
+        // When more than one destination exists in SQLite (e.g., two previously
+        // empty disconnected destinations B then A followed by offline capture),
+        // require POSITIVE, unambiguous committed-setup ownership for `target`:
+        // 1. The last eligible committed setup run in `sync_recovery_runs` by
+        //    strict append-only insertion order (`ORDER BY rowid DESC`) MUST
+        //    exist and match `target` regardless of wall-clock skew, AND
+        // 2. No foreign destination in `sync_destinations` may be active or
+        //    have a strictly newer `updated_at` timestamp than `target`
+        //    (failing closed on conflicting evidence).
+        if all_dests.len() > 1 {
+            let latest_committed_run: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT provider, account_id, library_id
+                     FROM sync_recovery_runs
+                     WHERE scenario != 'legacy_local_copy_back'
+                       AND provider IS NOT NULL
+                       AND account_id IS NOT NULL
+                       AND library_id IS NOT NULL
+                       AND phase IN ('db_committed', 'publishing', 'completed', 'rolling_back', 'cancelled', 'failed')
+                     ORDER BY rowid DESC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match latest_committed_run {
+                Some((rp, ra, rl))
+                    if (rp.as_str(), ra.as_str(), rl.as_str())
+                        == (
+                            target_tuple.0.as_str(),
+                            target_tuple.1.as_str(),
+                            target_tuple.2.as_str(),
+                        ) => {}
+                Some((_, _, rl)) => {
+                    push_lib(&rl);
+                    if blocked_reason.is_none() {
+                        blocked_reason = Some(
+                            "local capture history belongs to a more recently committed destination"
+                                .to_string(),
+                        );
+                    }
+                }
+                None => {
+                    for (p, a, l) in &all_dests {
+                        if (p.as_str(), a.as_str(), l.as_str())
+                            != (
+                                target_tuple.0.as_str(),
+                                target_tuple.1.as_str(),
+                                target_tuple.2.as_str(),
+                            )
+                        {
+                            push_lib(l);
+                        }
+                    }
+                    if blocked_reason.is_none() {
+                        blocked_reason = Some(
+                            "multiple prior destinations exist without committed setup ownership proof"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            let newer_or_active_foreign: Option<String> = conn
+                .query_row(
+                    "SELECT library_id
+                     FROM sync_destinations
+                     WHERE NOT (provider = ?1 AND account_id = ?2 AND library_id = ?3)
+                       AND (is_active != 0 OR updated_at > ?4)
+                     ORDER BY is_active DESC, updated_at DESC
+                     LIMIT 1",
+                    params![
+                        target.provider,
+                        target.account_id,
+                        target.library_id.as_str(),
+                        target_updated_at,
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(foreign_lib) = newer_or_active_foreign {
+                push_lib(&foreign_lib);
+                if blocked_reason.is_none() {
+                    blocked_reason = Some(
+                        "another destination was active or updated more recently than this target"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    } else if capture_not_inactive && all_dests.is_empty() && blocked_reason.is_none() {
+        blocked_reason = Some(
+            "local sync capture state has no verifiable destination owner".to_string(),
+        );
+    }
+
+    let safe = blocked_reason.is_none();
+    Ok(DestinationIsolationReport {
+        safe,
+        foreign_library_ids: blocking_library_ids,
+        reason: blocked_reason,
+    })
+}
+
+/// Returns `true` ONLY when this local library is ALREADY a provable, isolated
+/// v2 member of `target` that never established or joined a remote migration
+/// baseline (for example, a device returning to its own `empty_destination`
+/// library after Disconnect even though legacy SQLite `updated_by_device`
+/// columns remain on book rows).
+///
+/// Fails closed (`false`) for unmigrated legacy devices, local-copy-back-only
+/// devices, destinations with any stored non-local migration baseline or
+/// baseline-bearing recovery run, cross-destination switches, and remote trees
+/// whose writers do not corroborate this device's prior non-baseline membership.
+fn is_existing_non_baseline_v2_member_on(
+    conn: &Connection,
+    target: &DestinationKey,
+    local: &LocalInventory,
+    remote_writer_ids: &BTreeSet<WriterId>,
+    destination_isolation_safe: bool,
+) -> RecoveryResult<bool> {
+    if !destination_isolation_safe {
+        return Ok(false);
+    }
+    let Some(local_sync) = local.local_sync_state.as_ref() else {
+        return Ok(false);
+    };
+    if local_sync.capture_state == CaptureState::Inactive {
+        return Ok(false);
+    }
+    let has_target_dest: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_destinations
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+        )",
+        params![target.provider, target.account_id, target.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if !has_target_dest {
+        return Ok(false);
+    }
+    let has_non_local_baseline: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_migration_baselines
+            WHERE origin_kind != 'local_copy_back' AND library_id = ?1
+        )",
+        params![target.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if has_non_local_baseline {
+        return Ok(false);
+    }
+    let has_baseline_run: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_recovery_runs
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND (scenario = 'legacy_migrate_to_v2' OR baseline_id IS NOT NULL)
+              AND phase IN ('db_committed', 'publishing', 'completed', 'rolling_back', 'cancelled', 'failed')
+        )",
+        params![target.provider, target.account_id, target.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if has_baseline_run {
+        return Ok(false);
+    }
+
+    let has_committed_empty_dest_run: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_recovery_runs
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND scenario = 'empty_destination'
+              AND baseline_id IS NULL
+              AND phase IN ('db_committed', 'publishing', 'completed', 'cancelled', 'failed')
+        )",
+        params![target.provider, target.account_id, target.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    let has_committed_non_baseline_join_run: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_recovery_runs
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND scenario = 'join_existing_v2'
+              AND baseline_id IS NULL
+              AND phase IN ('db_committed', 'publishing', 'completed', 'cancelled', 'failed')
+        )",
+        params![target.provider, target.account_id, target.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if !has_committed_empty_dest_run && !has_committed_non_baseline_join_run {
+        return Ok(false);
+    }
+
+    let mut local_writer_in_remote = remote_writer_ids.contains(&local_sync.writer_id);
+    let mut has_confirmed_writer_for_target = false;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT writer_id, last_confirmed_generation
+             FROM sync_destination_writers
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![target.provider, target.account_id, target.library_id.as_str()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (writer_raw, confirmed_gen) in rows {
+            if confirmed_gen > 0 {
+                has_confirmed_writer_for_target = true;
+                if let Ok(wid) = WriterId::parse(&writer_raw) {
+                    if remote_writer_ids.contains(&wid) {
+                        local_writer_in_remote = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Require our own writer in the remote tree whenever this device created
+    // `target` via `empty_destination` or already confirmed a local writer for
+    // `target` (never weakened even if a later `join_existing_v2` run exists).
+    if has_committed_empty_dest_run || has_confirmed_writer_for_target {
+        return Ok(local_writer_in_remote);
+    }
+
+    // Join-only peer with no confirmed local writer yet: corroborate continuity
+    // with the original remote library either via our own writer already
+    // appearing remotely or via overlap between `remote_writer_ids` and a
+    // previously received/referenced peer writer for `target`. Fail closed when
+    // no writer overlaps (for example, an unrelated replacement tree under the
+    // same library ID).
+    if local_writer_in_remote {
+        return Ok(true);
+    }
+
+    let mut known_peer_writers: BTreeSet<WriterId> =
+        super::baseline::collect_referenced_writers(&local.replica_state)
+            .into_iter()
+            .filter(|w| *w != local_sync.writer_id)
+            .collect();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT writer_id
+             FROM sync_writer_receive_state
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND last_applied_generation > 0",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![target.provider, target.account_id, target.library_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for writer_raw in rows {
+            if let Ok(wid) = WriterId::parse(&writer_raw) {
+                if wid != local_sync.writer_id {
+                    known_peer_writers.insert(wid);
+                }
+            }
+        }
+    }
+
+    Ok(known_peer_writers
+        .iter()
+        .any(|w| remote_writer_ids.contains(w)))
+}
+
 pub(crate) fn apply_classified_local_edits_to_state(
     state: &mut ReplicaState,
     local: &LocalInventory,

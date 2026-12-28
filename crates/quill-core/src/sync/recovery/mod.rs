@@ -43,13 +43,15 @@ pub use baseline::{
     MIGRATION_BASELINE_VERSION,
 };
 pub use executor::{
-    cancel_recovery_run, commit_recovery, load_recovery_runs, resume_recovery,
-    rollback_recovery_run, rollback_recovery_run_with_hook, AccountIdentityObserver,
-    AvailableSpaceProvider, CancellationToken, CommitRecoveryReport, CopyFailureHook,
-    DefaultSpaceProvider, FixedSpaceProvider, RecoveryBoundary, RecoveryBoundaryHook,
-    RecoveryConfirmation, RecoveryJournal, RecoveryRunRecord, ResumeRecoveryReport,
-    RollbackBoundary, RollbackBoundaryHook, RollbackManifest, RollbackReport,
-    SharedAccountObserver, StaticAccountObserver,
+    cancel_recovery_run, commit_recovery, commit_recovery_with_account_switch, load_recovery_runs,
+    mark_pending_publication_cancelled_on_disconnect, precheck_rollback_eligibility,
+    resume_recovery, resume_recovery_cancellable, rollback_recovery_run,
+    rollback_recovery_run_with_hook,
+    validate_canonical_run_id, AccountIdentityObserver, AvailableSpaceProvider, CancellationToken,
+    CommitRecoveryReport, CopyFailureHook, DefaultSpaceProvider, FixedSpaceProvider,
+    RecoveryBoundary, RecoveryBoundaryHook, RecoveryConfirmation, RecoveryJournal,
+    RecoveryRunRecord, ResumeRecoveryReport, RollbackBoundary, RollbackBoundaryHook,
+    RollbackManifest, RollbackReport, SharedAccountObserver, StaticAccountObserver,
 };
 pub use inventory::{
     inventory_legacy_source, inventory_local_library, LegacySourceInventory, LegacyWriterCoverage,
@@ -71,9 +73,9 @@ pub use legacy_source::{
     LEGACY_SNAPSHOT_SCHEMA_VERSION,
 };
 pub use planner::{
-    preview_recovery, ConflictDecisionChoice, ConflictItem, ConflictKind, PreviewRequest,
-    PreviewSummaryCounts, ProvenLocalEditSummary, RecoveryBlocker, RecoveryPreview,
-    RecoveryScenario,
+    preview_recovery, preview_recovery_with_account_switch, ConflictDecisionChoice, ConflictItem,
+    ConflictKind, PreviewRequest, PreviewSummaryCounts, ProvenLocalEditSummary, RecoveryBlocker,
+    RecoveryPreview, RecoveryScenario,
 };
 
 /// Minimum SQLite schema version required by M5a durable recovery tables.
@@ -286,6 +288,8 @@ pub enum RecoveryError {
         run_id: String,
         reason: String,
     },
+    #[error("cross-destination single-library history conflict: {reason}")]
+    CrossDestinationHistoryConflict { reason: String },
     #[error("sync consent revoked or destination changed: {reason}")]
     ConsentRevoked { reason: String },
     #[error("missing required recovery input: {detail}")]

@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { getAppVersion } from "../../platform";
+import {
+  getLibrarySyncStatus,
+  onLibrarySyncStatusChanged,
+  type LibrarySyncStatusSnapshot,
+} from "../../platform/sync";
 import { useSettings } from "../../hooks/useSettings";
 import {
   clearThemeSaveError,
@@ -14,6 +19,7 @@ import GeneralSettings from "./GeneralSettings";
 import AppearanceSettings from "./AppearanceSettings";
 import ReadingSettings from "./ReadingSettings";
 import DictionarySettings from "./DictionarySettings";
+import LibrarySyncSettings, { type LibrarySyncInitialAction } from "./LibrarySyncSettings";
 import AiSettings from "./AiSettings";
 import ToolsSettings from "./ToolsSettings";
 import McpSettings from "./McpSettings";
@@ -25,6 +31,11 @@ interface SettingsViewProps {
   section: SettingsSection;
   visitSeq?: number;
   initialAiConnection?: ConnectionKind;
+  librarySyncStatus?: LibrarySyncStatusSnapshot | null;
+  initialLibrarySyncAction?: LibrarySyncInitialAction;
+  onInitialLibrarySyncActionConsumed?: () => void;
+  onLibrarySyncStatusChange?: (status: LibrarySyncStatusSnapshot) => void;
+  onLibraryUpdated?: () => void;
   onSelectSection: (section: SettingsSection) => void;
   onClose: () => void;
   suppressEscape?: boolean;
@@ -51,6 +62,10 @@ const SECTION_META: Record<SettingsSection, { titleKey: string; subtitleKey: str
     titleKey: "settings.tools.title",
     subtitleKey: "settings.tools.subtitle",
   },
+  librarySync: {
+    titleKey: "settings.librarySync.title",
+    subtitleKey: "settings.librarySync.subtitle",
+  },
   ai: {
     titleKey: "settings.ai.shortTitle",
     subtitleKey: "settings.ai.subtitle",
@@ -73,12 +88,65 @@ export default function SettingsView({
   section,
   visitSeq = 0,
   initialAiConnection,
+  librarySyncStatus: externalLibrarySyncStatus,
+  initialLibrarySyncAction = null,
+  onInitialLibrarySyncActionConsumed,
+  onLibrarySyncStatusChange,
+  onLibraryUpdated,
   onSelectSection,
   onClose,
   suppressEscape = false,
 }: SettingsViewProps) {
   const { t } = useTranslation();
-  const activeSection = normalizeSettingsSection(section);
+  const [localSyncStatus, setLocalSyncStatus] = useState<LibrarySyncStatusSnapshot | null>(
+    externalLibrarySyncStatus ?? null,
+  );
+  const [innerDialogOpen, setInnerDialogOpen] = useState(false);
+
+  useEffect(() => {
+    if (externalLibrarySyncStatus !== undefined) {
+      setLocalSyncStatus(externalLibrarySyncStatus);
+    }
+  }, [externalLibrarySyncStatus]);
+
+  const onLibrarySyncStatusChangeRef = useRef(onLibrarySyncStatusChange);
+  useEffect(() => {
+    onLibrarySyncStatusChangeRef.current = onLibrarySyncStatusChange;
+  }, [onLibrarySyncStatusChange]);
+
+  const hasExternalSyncStatus = externalLibrarySyncStatus !== undefined;
+
+  useEffect(() => {
+    if (hasExternalSyncStatus) return;
+    let active = true;
+    const loadStatus = () => {
+      void getLibrarySyncStatus()
+        .then((next) => {
+          if (active && next && typeof next.controlsEnabled === "boolean") {
+            setLocalSyncStatus(next);
+            onLibrarySyncStatusChangeRef.current?.(next);
+          }
+        })
+        .catch(() => {});
+    };
+    loadStatus();
+    let unlisten: (() => void) | undefined;
+    void onLibrarySyncStatusChanged(() => {
+      if (active) loadStatus();
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [hasExternalSyncStatus]);
+
+  const librarySyncEnabled = Boolean(localSyncStatus?.controlsEnabled);
+  const activeSection = normalizeSettingsSection(section, { librarySyncEnabled });
   const { settings, loading, save, saveBulk } = useSettings();
   const [appVersion, setAppVersion] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -116,13 +184,13 @@ export default function SettingsView({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (e.defaultPrevented || suppressEscape) return;
+      if (e.defaultPrevented || suppressEscape || innerDialogOpen) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [suppressEscape, onClose]);
+  }, [suppressEscape, innerDialogOpen, onClose]);
 
   const showSavedToast = useCallback(
     (msg?: string) => {
@@ -139,7 +207,7 @@ export default function SettingsView({
   );
 
   const handleSelectSection = (next: SettingsSection) => {
-    onSelectSection(normalizeSettingsSection(next));
+    onSelectSection(normalizeSettingsSection(next, { librarySyncEnabled }));
   };
 
   const sectionMeta = SECTION_META[activeSection];
@@ -164,6 +232,7 @@ export default function SettingsView({
           activeSection={activeSection}
           onSelectSection={handleSelectSection}
           appVersion={appVersion}
+          librarySyncEnabled={librarySyncEnabled}
         />
 
         <div
@@ -171,20 +240,35 @@ export default function SettingsView({
           className="flex-1 min-w-0 h-full dawn-glass rounded-surface overflow-y-auto px-8 py-9"
         >
           <div className="w-full max-w-[720px] mx-auto flex flex-col gap-7">
-            <div className="flex flex-col gap-1">
-              <h2 className="text-[22px] font-semibold tracking-[-0.4px] leading-tight text-text-primary">
-                {t(sectionMeta.titleKey)}
-              </h2>
-              <p className="text-[14px] text-text-tertiary">
-                {t(sectionMeta.subtitleKey)}
-              </p>
-            </div>
+            {activeSection !== "librarySync" && (
+              <div className="flex flex-col gap-1">
+                <h2 className="text-[22px] font-semibold tracking-[-0.4px] leading-tight text-text-primary">
+                  {t(sectionMeta.titleKey)}
+                </h2>
+                <p className="text-[14px] text-text-tertiary">
+                  {t(sectionMeta.subtitleKey)}
+                </p>
+              </div>
+            )}
 
             {activeSection === "general" && <GeneralSettings {...sectionProps} />}
             {activeSection === "appearance" && <AppearanceSettings {...sectionProps} />}
             {activeSection === "reading" && <ReadingSettings {...sectionProps} />}
             {activeSection === "dictionary" && <DictionarySettings {...sectionProps} />}
             {activeSection === "tools" && <ToolsSettings {...sectionProps} />}
+            {activeSection === "librarySync" && (
+              <LibrarySyncSettings
+                initialStatus={localSyncStatus}
+                initialAction={initialLibrarySyncAction}
+                onInitialActionConsumed={onInitialLibrarySyncActionConsumed}
+                onStatusChange={(next) => {
+                  setLocalSyncStatus(next);
+                  onLibrarySyncStatusChange?.(next);
+                }}
+                onLibraryUpdated={onLibraryUpdated}
+                onInnerDialogChange={setInnerDialogOpen}
+              />
+            )}
             {activeSection === "ai" && (
               <AiSettings
                 {...sectionProps}

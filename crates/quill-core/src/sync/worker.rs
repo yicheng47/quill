@@ -480,7 +480,7 @@ impl SyncWorker {
         })
     }
 
-    fn has_lingering_runtime(&self) -> bool {
+    pub fn has_lingering_runtime(&self) -> bool {
         let mut lingering = self
             .lingering_exits
             .lock()
@@ -490,6 +490,32 @@ impl SyncWorker {
             !*done
         });
         !lingering.is_empty()
+    }
+
+    /// Wait boundedly for any previously timed-out lingering runtime threads to
+    /// exit. Returns `ShutdownOutcome::NotRunning` when none exist,
+    /// `ShutdownOutcome::Clean` once all have exited, or
+    /// `ShutdownOutcome::TimedOut` if any lingering thread is still running.
+    pub fn wait_lingering_runtimes(&self, timeout: Duration) -> ShutdownOutcome {
+        let deadline = Instant::now() + timeout;
+        let signals: Vec<ExitSignal> = {
+            let mut lingering = self
+                .lingering_exits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            lingering.retain(|sig| !*sig.0.lock().unwrap_or_else(|e| e.into_inner()));
+            lingering.clone()
+        };
+        if signals.is_empty() {
+            return ShutdownOutcome::NotRunning;
+        }
+        for sig in &signals {
+            if !Self::wait_exit_signal_until(sig, deadline) {
+                return ShutdownOutcome::TimedOut;
+            }
+        }
+        let _ = self.has_lingering_runtime();
+        ShutdownOutcome::Clean
     }
 
     fn record_lingering(&self, sig: ExitSignal) {
@@ -1318,9 +1344,13 @@ impl SyncWorker {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     // No active runtime and no pending disconnect retry ->
-                    // strict no-op, never emit `Disconnected`.
+                    // still wait boundedly for any lingering thread from an
+                    // earlier timed-out stop before claiming NotRunning!
                     let Some(tok) = pending_tok else {
-                        return Ok(ShutdownOutcome::NotRunning);
+                        drop(guard);
+                        return Ok(self.wait_lingering_runtimes(
+                            deadline.saturating_duration_since(Instant::now()),
+                        ));
                     };
                     let gen = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
                     *guard = RuntimeSlot::Stopping { session_gen: gen };
@@ -1529,7 +1559,12 @@ impl SyncWorker {
                     (ShutdownTarget::Attaching(attach_exited), gen)
                 }
                 RuntimeSlot::Stopping { .. } => return ShutdownOutcome::TimedOut,
-                RuntimeSlot::Idle => return ShutdownOutcome::NotRunning,
+                RuntimeSlot::Idle => {
+                    drop(guard);
+                    return self.wait_lingering_runtimes(
+                        deadline.saturating_duration_since(Instant::now()),
+                    );
+                }
             }
         };
 

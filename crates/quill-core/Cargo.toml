@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# Opt-in test-only local directory substitution for isolated macOS QA.
+# Never enabled in ordinary releases, nightlies, development builds, or Windows;
+# never touches native Apple APIs or personal/installed app data.
+sync-local-test-backend = []
+
 [dependencies]
 log = "0.4"
 fern = "0.7"

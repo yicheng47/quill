@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# Forward opt-in test-only synthetic backend for isolated macOS QA builds only.
+sync-local-test-backend = ["quill-core/sync-local-test-backend"]
+
 [lib]
 crate-type = ["cdylib"]
 

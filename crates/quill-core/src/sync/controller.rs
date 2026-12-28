@@ -1,0 +1,5971 @@
+//! Local-first Library Sync orchestration controller (#370 M5b).
+//!
+//! Owns:
+//! - Backend activation guard (`MAC_REAL_ICLOUD_QUALIFIED = false` pending M6
+//!   two-Mac signed qualification; Windows always excluded; isolated opt-in
+//!   synthetic local directory substitution ONLY via non-default Cargo feature
+//!   `sync-local-test-backend` on macOS dev builds with a validated sibling
+//!   `com.wycstudios.quill-dev-sync-harness/harness.json`, never via env vars,
+//!   URLs, renderer flags, or arbitrary paths).
+//! - Local-only persisted upload consent in `secrets.db`, bound strictly to
+//!   `(disclosure_id, device_uuid, provider, account_id, library_id)` and
+//!   revoked on disconnect / rollback / local reset.
+//! - Strictly read-only inspection (`ReadOnlyIcloudInspector` +
+//!   `ReadOnlyIcloudProvider` + `IcloudLegacySource`) separated from upload
+//!   permission (`IcloudProvider`).
+//! - Opaque in-memory inspection and preview handles with cancellation and
+//!   strict commit-time freshness + live-account + consent revalidation.
+//! - Redacted, localized-key IPC snapshots (`LibrarySyncStatusSnapshot`,
+//!   `CheckIcloudResult`, `SyncPreviewView`, `ConfirmSyncResult`, etc.) —
+//!   never leaking filesystem paths, raw Apple tokens/emails, credentials,
+//!   private library payloads, or internal OS errors.
+//! - Non-blocking startup resume of confirmed destinations only, single-worker
+//!   exclusivity, safe disconnect, recovery resume/rollback/cancel, and
+//!   pre-reset worker/callback invalidation (`prepare_for_local_reset`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+use crate::host::ShellHost;
+use crate::secrets::Secrets;
+use crate::sync::device::DeviceIdentity;
+use crate::sync::format::{
+    LibraryId, ProtectionMode, Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
+};
+use crate::sync::icloud::{
+    load_bound_account_token, resolve_icloud_container, resume_icloud_if_same_account,
+    save_bound_account_token, verify_or_pause_exact_binding, AccountSwitchConfirmation,
+    AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError, IcloudObserverHandle,
+    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, ListingResult, OpaqueAccountToken,
+    ReadOnlyIcloudInspector, ResolvedIcloudContainer, UbiquitousItemState,
+    DEFAULT_MIN_FREE_SPACE_BYTES, ICLOUD_PROVIDER_NAME,
+};
+use crate::sync::icloud_probe::DEFAULT_PROBE_TIMEOUT;
+use crate::sync::merge::SyncDomain;
+use crate::sync::publish::{
+    disconnect_destination, load_active_destination, BindingToken, DestinationKey,
+    DestinationRecord, DestinationStatus, PublicationRuntimeMode,
+};
+use crate::sync::reconcile::{
+    load_download_queue, retry_all_downloads, retry_download, AssetKind, DownloadStatus,
+};
+use crate::sync::recovery::planner::check_destination_isolation_on;
+use crate::sync::recovery::{
+    cancel_recovery_run, commit_recovery_with_account_switch, detect_local_evidence,
+    load_recovery_runs, mark_pending_publication_cancelled_on_disconnect,
+    precheck_rollback_eligibility, preview_recovery_with_account_switch, resume_recovery,
+    resume_recovery_cancellable, rollback_recovery_run, validate_canonical_run_id, AccountIdentityObserver,
+    AvailableSpaceProvider, CancellationToken, ConflictDecisionChoice, ConflictItem, ConflictKind,
+    DefaultSpaceProvider, FixedSpaceProvider, LocalRecoveryEvidence, PreviewRequest,
+    RecoveryBlocker, RecoveryConfirmation, RecoveryError, RecoveryPreview, RecoveryRunPhase,
+    RecoveryRunRecord, RecoveryScenario, UnresolvedItem,
+};
+use crate::sync::worker::{
+    AffectedIdsEventPayload, ShutdownOutcome, SyncWorker, SyncWorkerConfig, WorkerState,
+    DEFAULT_SHUTDOWN_TIMEOUT, SYNC_LIBRARY_UPDATED_EVENT, SYNC_STATUS_CHANGED_EVENT,
+};
+
+/// Real macOS Apple iCloud activation stays locked in the backend pending M6
+/// signed two-Mac qualification. Never controlled by URL, renderer flag,
+/// environment variable, or arbitrary path.
+pub const MAC_REAL_ICLOUD_QUALIFIED: bool = false;
+
+const SECRET_CONSENT_PREFIX: &str = "sync:consent:";
+const SECRET_ACCOUNT_TOKEN_PREFIX: &str = "sync:icloud:account_token:";
+const MAX_CACHED_HANDLES: usize = 8;
+
+/// Sanitized sync error helper: ALWAYS returns `"sync_error:<code>"` so no
+/// internal path, token, or raw OS error crosses IPC.
+pub fn sync_err(code: &str) -> AppError {
+    AppError::Other(format!("sync_error:{code}"))
+}
+
+fn map_icloud_err_code(err: &IcloudError) -> &'static str {
+    match err {
+        IcloudError::RefusedInDev => "refused_in_dev",
+        IcloudError::RefusedUnbundled => "refused_unbundled",
+        IcloudError::UnsupportedPlatform => "unsupported_platform",
+        IcloudError::ConsentRequired => "consent_required",
+        IcloudError::DisclosureNotAcknowledged => "disclosure_not_acknowledged",
+        IcloudError::MainThreadForbidden => "internal_error",
+        IcloudError::ContainerUnavailable | IcloudError::ContainerTimedOut => {
+            "container_unavailable"
+        }
+        IcloudError::AccountSignedOut => "account_signed_out",
+        IcloudError::AccountMismatch => "account_mismatch",
+        IcloudError::AccountSwitchConfirmationRequired => "account_switch_confirmation_required",
+        IcloudError::QuotaExceeded => "quota_exceeded",
+        IcloudError::Offline => "offline",
+        IcloudError::LowDiskSpace => "low_disk_space",
+        IcloudError::SymlinkRejected | IcloudError::PathAliasingRejected => "invalid_active_path",
+        IcloudError::UnresolvedConflict => "verification_failed",
+        IcloudError::PlaceholderPending => "placeholder_pending",
+        IcloudError::CoordinatorFailed { .. } => "verification_failed",
+        IcloudError::PermissionDenied => "permission_denied",
+        IcloudError::Cancelled => "cancelled",
+        IcloudError::TokenArchiveError { .. } => "account_mismatch",
+        IcloudError::Io { code } if code == "other_destination_has_unresolved_stage" => {
+            "other_destination_has_unresolved_stage"
+        }
+        IcloudError::DurableState { code } if code == "other_destination_has_unresolved_stage" => {
+            "other_destination_has_unresolved_stage"
+        }
+        IcloudError::DurableState { code } if code == "another_destination_active" => {
+            "another_destination_active"
+        }
+        IcloudError::DurableState { code } if code == "worker_already_active" => {
+            "worker_already_active"
+        }
+        IcloudError::Io { code } if code == "worker_already_active" => "worker_already_active",
+        IcloudError::Io { .. } | IcloudError::InvalidKey { .. } | IcloudError::DurableState { .. } => {
+            "sync_failed"
+        }
+    }
+}
+
+fn map_recovery_err_code(err: &RecoveryError) -> &'static str {
+    match err {
+        RecoveryError::Cancelled { .. } => "cancelled",
+        RecoveryError::StalePreview { .. } => "stale_preview",
+        RecoveryError::AccountChanged { observed: None, .. } => "account_signed_out",
+        RecoveryError::AccountChanged { .. } => "account_mismatch",
+        RecoveryError::LibraryMismatch { .. } => "library_mismatch",
+        RecoveryError::InsufficientSpace { .. } => "low_disk_space",
+        RecoveryError::Blocked { .. } => "blocked",
+        RecoveryError::MissingDecision { .. } => "missing_decision",
+        RecoveryError::InvalidDecision { .. } => "invalid_decision",
+        RecoveryError::InvalidActivePath { .. } => "invalid_active_path",
+        RecoveryError::UnresolvedOriginals { .. } => "unresolved_originals",
+        RecoveryError::PublishNotApproved => "disclosure_not_acknowledged",
+        RecoveryError::PublishForbiddenForLocalOnly => "publish_forbidden_for_local_only",
+        RecoveryError::RollbackRejectedStale { .. } => "rollback_rejected_stale",
+        RecoveryError::RollbackVerificationFailed { .. } => "rollback_verification_failed",
+        RecoveryError::CrossDestinationHistoryConflict { .. } => {
+            "cross_destination_history_blocked"
+        }
+        RecoveryError::ConsentRevoked { .. } => "consent_revoked",
+        RecoveryError::RunNotFound { .. } => "run_not_found",
+        RecoveryError::DurablePublish(
+            crate::sync::publish::DurablePublishError::OtherDestinationHasUnresolvedStage { .. },
+        ) => "other_destination_has_unresolved_stage",
+        RecoveryError::DurablePublish(
+            crate::sync::publish::DurablePublishError::AnotherDestinationActive { .. },
+        ) => "another_destination_active",
+        RecoveryError::Provider(p) => {
+            let s = p.to_string().to_ascii_lowercase();
+            if s.contains("account_signed_out") {
+                "account_signed_out"
+            } else if s.contains("account_mismatch") {
+                "account_mismatch"
+            } else if s.contains("quota_exceeded") {
+                "quota_exceeded"
+            } else if s.contains("offline") {
+                "offline"
+            } else if s.contains("low_disk_space") {
+                "low_disk_space"
+            } else if s.contains("cancelled") {
+                "cancelled"
+            } else if s.contains("container_unavailable") {
+                "container_unavailable"
+            } else {
+                "verification_failed"
+            }
+        }
+        _ => "recovery_failed",
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Backend Enum (macOS production / isolated QA synthetic / unit-test injected)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub enum SyncBackend {
+    Unsupported,
+    #[cfg(target_os = "macos")]
+    MacOs(Arc<crate::sync::icloud::native_macos::MacOsIcloudBackend>),
+    #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+    SyntheticQa(Arc<crate::sync::test_harness::SyntheticQaIcloudBackend>),
+    #[cfg(test)]
+    Injected(Arc<crate::sync::icloud::simulated_backend::InjectedIcloudBackend>),
+}
+
+impl SyncBackend {
+    fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    fn resolve_is_dev(&self, core_is_dev: bool, _test_is_dev_override: Option<bool>) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Injected(_) => _test_is_dev_override.unwrap_or(false),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(_) => core_is_dev,
+            #[cfg(target_os = "macos")]
+            Self::MacOs(_) => core_is_dev,
+            Self::Unsupported => core_is_dev,
+        }
+    }
+}
+
+#[allow(unused_variables)]
+impl IcloudSystemBackend for SyncBackend {
+    fn is_native_production_backend(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.is_native_production_backend(),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.is_native_production_backend(),
+            #[cfg(test)]
+            Self::Injected(b) => b.is_native_production_backend(),
+            Self::Unsupported => false,
+        }
+    }
+
+    fn resolve_container_root(
+        &self,
+        is_dev: bool,
+        consent: &IcloudConsent,
+        timeout: Duration,
+    ) -> Result<PathBuf, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.resolve_container_root(is_dev, consent, timeout),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.resolve_container_root(is_dev, consent, timeout),
+            #[cfg(test)]
+            Self::Injected(b) => b.resolve_container_root(is_dev, consent, timeout),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn current_account_token(&self) -> Result<Option<Arc<dyn OpaqueAccountToken>>, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.current_account_token(),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.current_account_token(),
+            #[cfg(test)]
+            Self::Injected(b) => b.current_account_token(),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn unarchive_account_token(
+        &self,
+        archived_bytes: &[u8],
+    ) -> Result<Arc<dyn OpaqueAccountToken>, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.unarchive_account_token(archived_bytes),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.unarchive_account_token(archived_bytes),
+            #[cfg(test)]
+            Self::Injected(b) => b.unarchive_account_token(archived_bytes),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn item_state(&self, path: &Path) -> Result<UbiquitousItemState, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.item_state(path),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.item_state(path),
+            #[cfg(test)]
+            Self::Injected(b) => b.item_state(path),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn start_downloading(&self, path: &Path) -> Result<(), IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.start_downloading(path),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.start_downloading(path),
+            #[cfg(test)]
+            Self::Injected(b) => b.start_downloading(path),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn coordinate_read(
+        &self,
+        path: &Path,
+        without_changes: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.coordinate_read(path, without_changes, accessor),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.coordinate_read(path, without_changes, accessor),
+            #[cfg(test)]
+            Self::Injected(b) => b.coordinate_read(path, without_changes, accessor),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn coordinate_write(
+        &self,
+        path: &Path,
+        for_deleting: bool,
+        accessor: &mut dyn FnMut(&Path) -> Result<(), IcloudError>,
+    ) -> Result<(), IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.coordinate_write(path, for_deleting, accessor),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.coordinate_write(path, for_deleting, accessor),
+            #[cfg(test)]
+            Self::Injected(b) => b.coordinate_write(path, for_deleting, accessor),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn list_tree(
+        &self,
+        container_root: &Path,
+        dir_path: &Path,
+    ) -> Result<ListingResult, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.list_tree(container_root, dir_path),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.list_tree(container_root, dir_path),
+            #[cfg(test)]
+            Self::Injected(b) => b.list_tree(container_root, dir_path),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn available_disk_bytes(&self, path: &Path) -> Result<Option<u64>, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.available_disk_bytes(path),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.available_disk_bytes(path),
+            #[cfg(test)]
+            Self::Injected(b) => b.available_disk_bytes(path),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn start_observers(
+        &self,
+        container_root: &Path,
+        on_account_change: Arc<dyn Fn() + Send + Sync>,
+        on_remote_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.start_observers(container_root, on_account_change, on_remote_change),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => {
+                b.start_observers(container_root, on_account_change, on_remote_change)
+            }
+            #[cfg(test)]
+            Self::Injected(b) => {
+                b.start_observers(container_root, on_account_change, on_remote_change)
+            }
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+
+    fn ensure_metadata_gathered(
+        &self,
+        container_root: &Path,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<(), IcloudError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacOs(b) => b.ensure_metadata_gathered(container_root, cancel, timeout),
+            #[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+            Self::SyntheticQa(b) => b.ensure_metadata_gathered(container_root, cancel, timeout),
+            #[cfg(test)]
+            Self::Injected(b) => b.ensure_metadata_gathered(container_root, cancel, timeout),
+            Self::Unsupported => Err(IcloudError::UnsupportedPlatform),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Live Account Observer (verifies native `token_equals` on every commit step)
+// -----------------------------------------------------------------------------
+
+struct LiveIcloudAccountObserver {
+    backend: Arc<SyncBackend>,
+    expected_token: Arc<dyn OpaqueAccountToken>,
+    expected_opaque_account_id: String,
+}
+
+impl AccountIdentityObserver for LiveIcloudAccountObserver {
+    fn current_account_id(&self, _provider: &str) -> crate::sync::recovery::RecoveryResult<Option<String>> {
+        match self.backend.current_account_token() {
+            Ok(Some(live)) if live.token_equals(self.expected_token.as_ref()) => {
+                Ok(Some(self.expected_opaque_account_id.clone()))
+            }
+            Ok(Some(_)) => Ok(Some("icloud-unmatched-account".to_string())),
+            Ok(None) => Ok(None),
+            Err(err) => Err(RecoveryError::CorruptState(err.category_code().to_string())),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Local-Only Persisted Consent Bound to (Disclosure, Device, Account, Library)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSyncConsent {
+    pub disclosure_id: String,
+    pub device_uuid: String,
+    pub provider: String,
+    pub account_id: String,
+    pub library_id: String,
+    pub acknowledged_at: i64,
+}
+
+fn consent_secret_key(dest: &DestinationKey) -> String {
+    format!(
+        "{SECRET_CONSENT_PREFIX}{}:{}:{}",
+        dest.provider,
+        dest.account_id,
+        dest.library_id.as_str()
+    )
+}
+
+pub fn save_persisted_sync_consent(
+    secrets: &Secrets,
+    device_uuid: &str,
+    dest: &DestinationKey,
+    disclosure_id: &str,
+    now_ms: i64,
+) -> Result<(), IcloudError> {
+    if disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID {
+        return Err(IcloudError::DisclosureNotAcknowledged);
+    }
+    let record = PersistedSyncConsent {
+        disclosure_id: disclosure_id.to_string(),
+        device_uuid: device_uuid.to_string(),
+        provider: dest.provider.clone(),
+        account_id: dest.account_id.clone(),
+        library_id: dest.library_id.as_str().to_string(),
+        acknowledged_at: now_ms,
+    };
+    let json = serde_json::to_string(&record).map_err(|_| IcloudError::DurableState {
+        code: "consent_serialize_failed".to_string(),
+    })?;
+    secrets
+        .set(&consent_secret_key(dest), &json)
+        .map_err(|_| IcloudError::DurableState {
+            code: "consent_write_failed".to_string(),
+        })
+}
+
+pub fn load_persisted_sync_consent(
+    secrets: &Secrets,
+    dest: &DestinationKey,
+) -> Option<PersistedSyncConsent> {
+    let raw = secrets.get(&consent_secret_key(dest))?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn verify_persisted_sync_consent(
+    secrets: &Secrets,
+    device_uuid: &str,
+    dest: &DestinationKey,
+) -> Result<IcloudConsent, IcloudError> {
+    let Some(record) = load_persisted_sync_consent(secrets, dest) else {
+        return Err(IcloudError::DisclosureNotAcknowledged);
+    };
+    if record.disclosure_id != PROVIDER_MANAGED_DISCLOSURE_ID
+        || record.device_uuid != device_uuid
+        || record.provider != dest.provider
+        || record.account_id != dest.account_id
+        || record.library_id != dest.library_id.as_str()
+    {
+        return Err(IcloudError::DisclosureNotAcknowledged);
+    }
+    IcloudConsent::for_provider_managed_sync(&record.disclosure_id)
+}
+
+pub fn delete_persisted_sync_consent(secrets: &Secrets, dest: &DestinationKey) -> AppResult<()> {
+    let key = consent_secret_key(dest);
+    let conn = secrets
+        .conn
+        .lock()
+        .map_err(|_| sync_err("secrets_lock_failed"))?;
+    conn.execute("DELETE FROM secrets WHERE key = ?1", params![key])
+        .map_err(|_| sync_err("secrets_write_failed"))?;
+    Ok(())
+}
+
+fn delete_account_token_secret(secrets: &Secrets, account_id: &str) {
+    let key = format!("{SECRET_ACCOUNT_TOKEN_PREFIX}{account_id}");
+    if let Ok(conn) = secrets.conn.lock() {
+        let _ = conn.execute("DELETE FROM secrets WHERE key = ?1", params![key]);
+    }
+}
+
+/// Strictly redacted broadcast signal emitted on `sync:status-changed`.
+/// Contains ZERO book titles, paths, library/account IDs, tokens, or raw errors.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedactedStatusChangedSignal {
+    controls_enabled: bool,
+    state: String,
+    has_error: bool,
+    pending_uploads: usize,
+    pending_downloads: usize,
+    last_verified_sync_at: Option<i64>,
+}
+
+// -----------------------------------------------------------------------------
+// Redacted IPC DTOs (zero paths, zero raw tokens/emails, zero private payloads)
+// -----------------------------------------------------------------------------
+
+pub fn display_code_for_library_id(library_id: &str) -> String {
+    let alnum: String = library_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if alnum.len() <= 6 {
+        alnum.to_ascii_uppercase()
+    } else {
+        alnum[alnum.len() - 6..].to_ascii_uppercase()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySyncStatusSnapshot {
+    pub platform_supported: bool,
+    pub controls_enabled: bool,
+    pub disabled_reason: Option<String>,
+    pub state: String,
+    pub connected_library: Option<ConnectedLibrarySummary>,
+    pub paused_account_info: Option<PausedAccountSummary>,
+    pub recovery: LocalRecoverySummary,
+    pub error_code: Option<String>,
+    pub disclosure_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedLibrarySummary {
+    pub library_id: String,
+    pub display_code: String,
+    pub last_verified_sync_at: Option<i64>,
+    pub pending_uploads: usize,
+    pub pending_downloads: usize,
+    pub pending_cover_downloads: usize,
+    pub failed_downloads: Vec<FailedBookDownloadItem>,
+    pub total_books: usize,
+    pub available_offline_books: usize,
+    pub sibling_libraries: Vec<SiblingLibrarySummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedBookDownloadItem {
+    pub book_id: String,
+    pub title: String,
+    pub error_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiblingLibrarySummary {
+    pub library_id: String,
+    pub display_code: String,
+    pub is_connected: bool,
+    pub has_placeholders: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PausedAccountSummary {
+    pub library_id: String,
+    pub display_code: String,
+    pub pending_upload_count: usize,
+    pub has_unresolved_stage: bool,
+    pub reason: String,
+    pub requires_fresh_setup: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRecoverySummary {
+    pub needs_attention: bool,
+    pub missing_book_count: usize,
+    pub invalid_book_count: usize,
+    pub total_local_books: usize,
+    pub readable_local_books: usize,
+    pub has_legacy_evidence: bool,
+    pub incomplete_run: Option<IncompleteRecoveryRunSummary>,
+    pub last_completed_recovery: Option<CompletedRecoverySummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncompleteRecoveryRunSummary {
+    pub run_id: String,
+    pub scenario: String,
+    pub phase: String,
+    pub can_resume: bool,
+    pub can_rollback: bool,
+    pub can_cancel: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedRecoverySummary {
+    pub run_id: String,
+    pub scenario: String,
+    pub has_verified_backup: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckIcloudResult {
+    /// `"preview_ready"` | `"choose_recovery_mode"` | `"multiple_libraries"` |
+    /// `"same_account_resumable"` | `"account_switch_confirmation_needed"`
+    pub outcome: String,
+    pub inspection_handle: String,
+    pub libraries: Vec<SiblingLibrarySummary>,
+    pub has_legacy_files: bool,
+    pub legacy_book_count: usize,
+    pub missing_local_book_count: usize,
+    pub preview: Option<SyncPreviewView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPreviewView {
+    pub preview_handle: String,
+    pub scenario: String,
+    pub library_id: Option<String>,
+    pub library_display_code: Option<String>,
+    /// True when `library_id` was freshly minted by core for a brand-new remote
+    /// destination (e.g. `empty_destination` or fresh `legacy_migrate_to_v2`
+    /// with no remote v2 library yet), so the UI should NOT send it back as an
+    /// explicit existing `targetLibraryId` on retry/refresh.
+    pub target_library_is_new: bool,
+    pub requires_upload_consent: bool,
+    pub disclosure_id: Option<String>,
+    pub counts: PreviewCountsView,
+    pub can_commit: bool,
+    pub already_migrated_repeat_join: bool,
+    pub will_publish_new_baseline: bool,
+    pub missing_originals: Vec<MissingOriginalItem>,
+    pub conflicts: Vec<PreviewConflictItem>,
+    pub blockers: Vec<PreviewBlockerItem>,
+    pub subsequent_legacy_writes_count: usize,
+    pub sibling_libraries: Vec<SiblingLibrarySummary>,
+    pub account_switch_notice: bool,
+    pub has_retryable_evicted_items: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCountsView {
+    pub total_books_after: usize,
+    pub local_books: usize,
+    pub readable_local_books: usize,
+    pub remote_or_source_books: usize,
+    pub to_upload: usize,
+    pub to_download: usize,
+    pub in_both: usize,
+    pub missing_local_books: usize,
+    pub unavailable_originals: usize,
+    pub conflicts_requiring_decision: usize,
+    pub stale_deleted_books_suppressed: usize,
+    pub proven_local_unpublished_edits: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingOriginalItem {
+    pub book_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    /// `"waiting"` | `"missing"` | `"unavailable"`
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewConflictItem {
+    pub conflict_id: String,
+    pub kind: String,
+    pub domain: String,
+    pub entity_id: String,
+    pub book_title: Option<String>,
+    pub book_author: Option<String>,
+    pub item_label: Option<String>,
+    pub field: Option<String>,
+    pub local_summary: String,
+    pub remote_summary: String,
+    /// Structured semantic kind for localized UI formatting without mangling
+    /// literal user strings (e.g., a book literally titled `"None"`):
+    /// `"literal"` | `"empty"` | `"reading_state"` | `"kept_with_local_edits"` |
+    /// `"deleted_in_icloud"` | `"anchor_mismatch"` | `"vocab_schedule"` |
+    /// `"pinned"` | `"unpinned"`.
+    pub local_value_kind: Option<String>,
+    pub remote_value_kind: Option<String>,
+    pub local_status: Option<String>,
+    pub remote_status: Option<String>,
+    pub local_progress: Option<u8>,
+    pub remote_progress: Option<u8>,
+    pub requires_decision: bool,
+    pub allowed_choices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBlockerItem {
+    pub code: String,
+    pub affected_items: Vec<String>,
+    pub candidate_ids: Vec<String>,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmSyncResult {
+    pub run_id: String,
+    pub scenario: String,
+    pub phase: String,
+    pub library_id: Option<String>,
+    pub library_display_code: Option<String>,
+    pub books_copied_locally: usize,
+    pub total_local_books: usize,
+    pub awaiting_remote_confirmation: bool,
+    pub has_verified_backup: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryActionResult {
+    pub run_id: String,
+    pub previous_phase: Option<String>,
+    pub final_phase: String,
+    pub restored_from_rollback: bool,
+    pub restored_file_count: usize,
+    pub removed_new_file_count: usize,
+    pub total_local_books: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalResetPrepReport {
+    pub worker_stopped: bool,
+    pub destinations_detached: usize,
+    pub consent_cleared: bool,
+    pub preview_handles_invalidated: usize,
+}
+
+// -----------------------------------------------------------------------------
+// In-Memory Opaque Handles
+// -----------------------------------------------------------------------------
+
+struct StoredInspection {
+    observed_token: Arc<dyn OpaqueAccountToken>,
+    opaque_account_id: String,
+    v2_libraries: Vec<DiscoveredLibrary>,
+    has_legacy_files: bool,
+    minted_create_library_id: Option<LibraryId>,
+    account_switch_from: Option<DestinationKey>,
+}
+
+struct StoredPreview {
+    request: PreviewRequest,
+    preview_fingerprint: Sha256Digest,
+    observed_token: Arc<dyn OpaqueAccountToken>,
+    account_switch_from: Option<DestinationKey>,
+    allowed_decisions: BTreeMap<String, Vec<ConflictDecisionChoice>>,
+    uses_legacy_source: bool,
+    audit_legacy_source: bool,
+    library_display_code: Option<String>,
+    discovered_v2_library_ids: BTreeSet<String>,
+    discovered_has_legacy_files: bool,
+}
+
+#[derive(Clone)]
+struct ActiveControllerOp {
+    id: u64,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_token: CancellationToken,
+}
+
+#[derive(Default)]
+struct OpSyncState {
+    generation: u64,
+    next_op_id: u64,
+    active: Option<ActiveControllerOp>,
+    teardown_in_progress: bool,
+}
+
+#[derive(Default)]
+struct PendingPubFollowupState {
+    generation: u64,
+    running: bool,
+    target: Option<DestinationKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizationOutcome {
+    Completed,
+    StillPending,
+    PausedNeedsUser,
+}
+
+struct ExclusiveOpGuard {
+    op_sync: Arc<(Mutex<OpSyncState>, Condvar)>,
+    op_id: u64,
+    generation: u64,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_token: CancellationToken,
+}
+
+impl ExclusiveOpGuard {
+    fn is_cancelled(&self) -> bool {
+        if self.cancel_flag.load(Ordering::Acquire) || self.cancel_token.is_cancelled() {
+            return true;
+        }
+        let guard = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation != self.generation || guard.teardown_in_progress
+    }
+}
+
+impl Drop for ExclusiveOpGuard {
+    fn drop(&mut self) {
+        let mut guard = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.as_ref().is_some_and(|a| a.id == self.op_id) {
+            guard.active = None;
+            self.op_sync.1.notify_all();
+        }
+    }
+}
+
+/// Reserves teardown ownership in `OpSyncState` from before draining in-flight
+/// operations until disconnect / local-reset preparation finishes (or unwinds),
+/// blocking any concurrent check/preview/confirm/retry/resume from acquiring
+/// the slot or inserting fresh handles during teardown.
+struct TeardownGuard {
+    op_sync: Arc<(Mutex<OpSyncState>, Condvar)>,
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        let mut guard = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.teardown_in_progress = false;
+        self.op_sync.1.notify_all();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryActionKind {
+    Resume,
+    Rollback,
+    Cancel,
+}
+
+const EVIDENCE_CACHE_TTL: Duration = Duration::from_secs(15);
+
+// -----------------------------------------------------------------------------
+// LibrarySyncController
+// -----------------------------------------------------------------------------
+
+pub struct LibrarySyncController {
+    local_dir: PathBuf,
+    is_dev: bool,
+    db: Db,
+    secrets: Arc<Secrets>,
+    device: DeviceIdentity,
+    host: Arc<dyn ShellHost>,
+    sync_worker: Arc<SyncWorker>,
+    backend: Mutex<SyncBackend>,
+    #[cfg(test)]
+    test_is_dev_override: Mutex<Option<bool>>,
+    #[cfg(test)]
+    test_space_override: Mutex<Option<u64>>,
+    #[cfg(test)]
+    test_worker_config: Mutex<Option<SyncWorkerConfig>>,
+    op_sync: Arc<(Mutex<OpSyncState>, Condvar)>,
+    pending_pub_followup: Arc<(Mutex<PendingPubFollowupState>, Condvar)>,
+    pending_pub_siblings: Mutex<Vec<String>>,
+    pending_pub_pause_error: Mutex<Option<String>>,
+    inspections: Mutex<HashMap<String, StoredInspection>>,
+    previews: Mutex<HashMap<String, StoredPreview>>,
+    cached_evidence: Mutex<Option<(Instant, Option<SystemTime>, LocalRecoveryEvidence)>>,
+    startup_error_code: Mutex<Option<String>>,
+    boot_resume_started: AtomicBool,
+    shutting_down: AtomicBool,
+}
+
+impl LibrarySyncController {
+    pub fn new(
+        local_dir: PathBuf,
+        is_dev: bool,
+        db: Db,
+        secrets: Arc<Secrets>,
+        device: DeviceIdentity,
+        host: Arc<dyn ShellHost>,
+        sync_worker: Arc<SyncWorker>,
+    ) -> Arc<Self> {
+        let initial_backend = Self::select_default_backend(&local_dir, is_dev);
+        Arc::new(Self {
+            local_dir,
+            is_dev,
+            db,
+            secrets,
+            device,
+            host,
+            sync_worker,
+            backend: Mutex::new(initial_backend),
+            #[cfg(test)]
+            test_is_dev_override: Mutex::new(None),
+            #[cfg(test)]
+            test_space_override: Mutex::new(None),
+            #[cfg(test)]
+            test_worker_config: Mutex::new(None),
+            op_sync: Arc::new((Mutex::new(OpSyncState::default()), Condvar::new())),
+            pending_pub_followup: Arc::new((
+                Mutex::new(PendingPubFollowupState::default()),
+                Condvar::new(),
+            )),
+            pending_pub_siblings: Mutex::new(Vec::new()),
+            pending_pub_pause_error: Mutex::new(None),
+            inspections: Mutex::new(HashMap::new()),
+            previews: Mutex::new(HashMap::new()),
+            cached_evidence: Mutex::new(None),
+            startup_error_code: Mutex::new(None),
+            boot_resume_started: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    #[allow(unused_variables)]
+    fn select_default_backend(local_dir: &Path, is_dev: bool) -> SyncBackend {
+        #[cfg(not(target_os = "macos"))]
+        {
+            SyncBackend::Unsupported
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(feature = "sync-local-test-backend")]
+            {
+                if let Some(synth) =
+                    crate::sync::test_harness::SyntheticQaIcloudBackend::try_load(local_dir, is_dev)
+                {
+                    return SyncBackend::SyntheticQa(synth);
+                }
+            }
+            if MAC_REAL_ICLOUD_QUALIFIED && !is_dev {
+                return SyncBackend::MacOs(Arc::new(
+                    crate::sync::icloud::native_macos::MacOsIcloudBackend::new(),
+                ));
+            }
+            SyncBackend::Unsupported
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inject_test_backend(
+        &self,
+        backend: Arc<crate::sync::icloud::simulated_backend::InjectedIcloudBackend>,
+        is_dev_override: Option<bool>,
+    ) {
+        *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = SyncBackend::Injected(backend);
+        *self
+            .test_is_dev_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = is_dev_override;
+    }
+
+    #[cfg(test)]
+    pub fn set_test_space_override(&self, available_bytes: Option<u64>) {
+        *self
+            .test_space_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = available_bytes;
+    }
+
+    #[cfg(test)]
+    pub fn set_test_worker_config(&self, config: Option<SyncWorkerConfig>) {
+        *self
+            .test_worker_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    fn current_backend(&self) -> SyncBackend {
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn resolve_is_dev_flag(&self, backend: &SyncBackend) -> bool {
+        #[cfg(test)]
+        let ov = *self
+            .test_is_dev_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(not(test))]
+        let ov: Option<bool> = None;
+        backend.resolve_is_dev(self.is_dev, ov)
+    }
+
+    fn worker_config(&self) -> SyncWorkerConfig {
+        #[cfg(test)]
+        if let Some(cfg) = self
+            .test_worker_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return cfg;
+        }
+        SyncWorkerConfig::default()
+    }
+
+    fn space_provider(&self) -> Box<dyn AvailableSpaceProvider> {
+        #[cfg(test)]
+        if let Some(bytes) = *self
+            .test_space_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Box::new(FixedSpaceProvider {
+                available_bytes: bytes,
+            });
+        }
+        let backend = self.current_backend();
+        if let Ok(Some(avail)) = backend.available_disk_bytes(&self.local_dir) {
+            return Box::new(FixedSpaceProvider {
+                available_bytes: avail,
+            });
+        }
+        Box::new(DefaultSpaceProvider)
+    }
+
+    pub fn platform_supported(&self) -> bool {
+        #[cfg(test)]
+        if self.current_backend().is_supported() {
+            return true;
+        }
+        cfg!(target_os = "macos")
+    }
+
+    pub fn is_controls_enabled(&self) -> bool {
+        self.current_backend().is_supported()
+    }
+
+    pub fn disabled_reason(&self) -> Option<&'static str> {
+        if self.is_controls_enabled() {
+            return None;
+        }
+        if !self.platform_supported() {
+            Some("unsupported_platform")
+        } else {
+            Some("pending_qualification")
+        }
+    }
+
+    fn require_enabled_backend(&self) -> AppResult<Arc<SyncBackend>> {
+        let backend = self.current_backend();
+        if !backend.is_supported() {
+            return Err(sync_err(
+                self.disabled_reason().unwrap_or("pending_qualification"),
+            ));
+        }
+        Ok(Arc::new(backend))
+    }
+
+    fn invalidate_evidence_cache(&self) {
+        *self
+            .cached_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn get_local_evidence_cached(&self, force_refresh: bool) -> AppResult<LocalRecoveryEvidence> {
+        let runs_mtime = std::fs::metadata(self.local_dir.join(".sync-recovery/runs"))
+            .and_then(|m| m.modified())
+            .ok();
+        if !force_refresh {
+            let guard = self
+                .cached_evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((captured_at, cached_mtime, ref ev)) = *guard {
+                if captured_at.elapsed() < EVIDENCE_CACHE_TTL && cached_mtime == runs_mtime {
+                    return Ok(ev.clone());
+                }
+            }
+        }
+        let fresh =
+            detect_local_evidence(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        *self
+            .cached_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), runs_mtime, fresh.clone()));
+        Ok(fresh)
+    }
+
+    fn try_begin_exclusive_op(&self) -> AppResult<ExclusiveOpGuard> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+        let (lock, _) = &*self.op_sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.teardown_in_progress || state.active.is_some() {
+            return Err(sync_err("operation_in_progress"));
+        }
+        state.next_op_id = state.next_op_id.saturating_add(1);
+        let op_id = state.next_op_id;
+        let generation = state.generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_token = CancellationToken::new();
+        state.active = Some(ActiveControllerOp {
+            id: op_id,
+            cancel_flag: Arc::clone(&cancel_flag),
+            cancel_token: cancel_token.clone(),
+        });
+        Ok(ExclusiveOpGuard {
+            op_sync: Arc::clone(&self.op_sync),
+            op_id,
+            generation,
+            cancel_flag,
+            cancel_token,
+        })
+    }
+
+    pub fn cancel_active_operations(&self) {
+        let (lock, _) = &*self.op_sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.saturating_add(1);
+        if let Some(ref active) = state.active {
+            active.cancel_flag.store(true, Ordering::Release);
+            active.cancel_token.cancel();
+        }
+    }
+
+    fn cancel_pending_pub_followup(&self) {
+        let (lock, cvar) = &*self.pending_pub_followup;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.saturating_add(1);
+        st.target = None;
+        cvar.notify_all();
+    }
+
+    fn clear_pending_pub_pause_state(&self) {
+        self.pending_pub_siblings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .pending_pub_pause_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn record_reconcile_pause_state(&self, rec: &crate::sync::reconcile::ReconcileReport) -> bool {
+        if !rec.sibling_libraries.is_empty() {
+            let sibs: Vec<String> = rec
+                .sibling_libraries
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect();
+            *self
+                .pending_pub_siblings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = sibs;
+            *self
+                .pending_pub_pause_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some("ambiguous_sibling_libraries".to_string());
+            return true;
+        }
+        self.pending_pub_siblings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(ref err_str) = rec.unresolved_discovery_reason {
+            let lower = err_str.to_ascii_lowercase();
+            let code = if lower.contains("quota") {
+                Some("quota_exceeded")
+            } else if lower.contains("low_disk_space") || lower.contains("enospc") {
+                Some("low_disk_space")
+            } else if lower.contains("offline") {
+                Some("offline")
+            } else if lower.contains("unsupported") {
+                Some("remote_format_unsupported")
+            } else {
+                Some("incomplete_discovery")
+            };
+            *self
+                .pending_pub_pause_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = code.map(str::to_string);
+            return matches!(code, Some("remote_format_unsupported"));
+        }
+        *self
+            .pending_pub_pause_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        false
+    }
+
+    fn clear_cached_handles(&self) -> usize {
+        let prev_count = {
+            let mut p = self.previews.lock().unwrap_or_else(|e| e.into_inner());
+            let n = p.len();
+            p.clear();
+            n
+        };
+        self.inspections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        prev_count
+    }
+
+    fn invalidate_all_handles(&self) -> usize {
+        self.cancel_active_operations();
+        self.clear_cached_handles()
+    }
+
+    /// Reserve teardown ownership in `OpSyncState` BEFORE draining in-flight
+    /// work so no new check/preview/confirm/retry/resume can acquire the slot
+    /// or insert fresh handles while teardown runs. Clears handles before AND
+    /// after draining, returning an RAII `TeardownGuard` that keeps teardown
+    /// reserved until the caller completes (or unwinds).
+    fn begin_teardown_and_wait_for_active_ops(
+        &self,
+        timeout: Duration,
+    ) -> AppResult<(TeardownGuard, usize)> {
+        self.cancel_pending_pub_followup();
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.op_sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.teardown_in_progress {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(sync_err("operation_busy_timeout"));
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, res) = cvar
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if res.timed_out() && state.teardown_in_progress {
+                return Err(sync_err("operation_busy_timeout"));
+            }
+        }
+        state.teardown_in_progress = true;
+        state.generation = state.generation.saturating_add(1);
+        if let Some(ref active) = state.active {
+            active.cancel_flag.store(true, Ordering::Release);
+            active.cancel_token.cancel();
+        }
+        drop(state);
+
+        let guard = TeardownGuard {
+            op_sync: Arc::clone(&self.op_sync),
+        };
+        let mut invalidated = self.clear_cached_handles();
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.active.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(sync_err("operation_busy_timeout"));
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (g, res) = cvar
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            state = g;
+            if res.timed_out() && state.active.is_some() {
+                return Err(sync_err("operation_busy_timeout"));
+            }
+        }
+        drop(state);
+
+        invalidated += self.clear_cached_handles();
+        Ok((guard, invalidated))
+    }
+
+    pub fn shutdown_signals(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.cancel_pending_pub_followup();
+        self.invalidate_all_handles();
+    }
+
+    /// Signal shutdown, cancel any pending follow-up and in-flight controller
+    /// operations, and wait boundedly for an active operation to unwind before
+    /// `Core::shutdown` tears down SQLite/worker resources.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        let _ = self.begin_teardown_and_wait_for_active_ops(timeout);
+    }
+
+    /// Resolve the iCloud container AND ensure bounded cancellable native
+    /// metadata gathering completes before any directory walk, inventory, or
+    /// worker handoff (since macOS resets gathering readiness on every resolve).
+    fn resolve_and_gather(
+        &self,
+        backend: &SyncBackend,
+        is_dev: bool,
+        consent: &IcloudConsent,
+        cancel: &AtomicBool,
+    ) -> AppResult<ResolvedIcloudContainer> {
+        if cancel.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+        let resolved = resolve_icloud_container(backend, is_dev, consent, DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if cancel.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+        backend
+            .ensure_metadata_gathered(resolved.root(), cancel, DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if cancel.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+        Ok(resolved)
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.local_dir.join(".sync-staging").join("icloud")
+    }
+
+    /// Emit ONLY a minimal redacted signal on the general `sync:status-changed`
+    /// broadcast channel (ZERO book titles, paths, library/account IDs, or raw
+    /// errors). UI surfaces fetch scoped details via `library_sync_get_status`.
+    pub(crate) fn emit_status_changed(&self) {
+        let signal = match self.get_status() {
+            Ok(snap) => RedactedStatusChangedSignal {
+                controls_enabled: snap.controls_enabled,
+                state: snap.state,
+                has_error: snap.error_code.is_some(),
+                pending_uploads: snap
+                    .connected_library
+                    .as_ref()
+                    .map(|c| c.pending_uploads)
+                    .or_else(|| snap.paused_account_info.as_ref().map(|p| p.pending_upload_count))
+                    .unwrap_or(0),
+                pending_downloads: snap
+                    .connected_library
+                    .as_ref()
+                    .map(|c| c.pending_downloads)
+                    .unwrap_or(0),
+                last_verified_sync_at: snap
+                    .connected_library
+                    .as_ref()
+                    .and_then(|c| c.last_verified_sync_at),
+            },
+            Err(_) => RedactedStatusChangedSignal {
+                controls_enabled: self.is_controls_enabled(),
+                state: "error".to_string(),
+                has_error: true,
+                pending_uploads: 0,
+                pending_downloads: 0,
+                last_verified_sync_at: None,
+            },
+        };
+        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &signal);
+    }
+
+    /// True if ANY persisted destination (including inactive `paused_*` or
+    /// `disconnected` rows) or non-local committed recovery run references
+    /// `(icloud, account_id)`. Used so failed post-commit first setups keep
+    /// their opaque account identity mapping intact for safe same-account retry
+    /// while still revoking upload consent.
+    fn account_has_any_persisted_destination_or_run(&self, account_id: &str) -> AppResult<bool> {
+        let conn = self.db.reader();
+        conn.query_row(
+            "SELECT
+                EXISTS(
+                    SELECT 1 FROM sync_destinations
+                    WHERE provider = ?1 AND account_id = ?2
+                )
+                OR EXISTS(
+                    SELECT 1 FROM sync_recovery_runs
+                    WHERE provider = ?1 AND account_id = ?2
+                      AND scenario != 'legacy_local_copy_back'
+                )",
+            params![ICLOUD_PROVIDER_NAME, account_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| sync_err("recovery_failed"))
+    }
+
+    fn verify_destination_isolation(&self, dest: &DestinationKey) -> AppResult<()> {
+        let iso = check_destination_isolation_on(&self.db.reader(), dest)
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        if !iso.safe {
+            return Err(sync_err("cross_destination_history_blocked"));
+        }
+        Ok(())
+    }
+
+    /// When iCloud Drive has no v2 libraries yet, reuse the single local
+    /// disconnected library ID for THIS EXACT `(icloud, opaque_account_id)` if
+    /// destination isolation proves it owns local history safely (e.g., fresh
+    /// retry of a cancelled unfinished setup after confirmed Disconnect without
+    /// dropping any local edits or history). Otherwise mint a new `LibraryId`.
+    fn mint_or_reuse_same_account_library_id(
+        &self,
+        opaque_account_id: &str,
+    ) -> AppResult<LibraryId> {
+        let candidates: Vec<String> = {
+            let conn = self.db.reader();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT library_id FROM sync_destinations
+                     WHERE provider = ?1 AND account_id = ?2
+                       AND status = 'disconnected' AND is_active = 0
+                     ORDER BY updated_at DESC, rowid DESC",
+                )
+                .map_err(|_| sync_err("recovery_failed"))?;
+            let rows = stmt
+                .query_map(params![ICLOUD_PROVIDER_NAME, opaque_account_id], |r| {
+                    r.get(0)
+                })
+                .map_err(|_| sync_err("recovery_failed"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| sync_err("recovery_failed"))?;
+            rows
+        };
+        if candidates.len() == 1 {
+            if let Ok(lib_id) = LibraryId::parse(&candidates[0]) {
+                if let Ok(dest) = DestinationKey::new(
+                    ICLOUD_PROVIDER_NAME,
+                    opaque_account_id.to_string(),
+                    lib_id.clone(),
+                ) {
+                    if self.verify_destination_isolation(&dest).is_ok() {
+                        return Ok(lib_id);
+                    }
+                }
+            }
+        }
+        Ok(generate_new_library_id())
+    }
+
+    fn has_rolling_back_run(&self) -> AppResult<bool> {
+        let ev = self.get_local_evidence_cached(true)?;
+        Ok(ev.incomplete_recovery_run_ids.iter().any(|run_id| {
+            self.read_validated_disk_journal(run_id)
+                .is_ok_and(|j| j.phase == RecoveryRunPhase::RollingBack)
+        }))
+    }
+
+    fn destination_has_unfinished_cancelled_setup_in_runs(
+        &self,
+        runs: &[RecoveryRunRecord],
+        dest: &DestinationKey,
+    ) -> bool {
+        let latest = runs.iter().rev().find(|r| {
+            !r.scenario.is_local_only()
+                && r.provider.as_deref() == Some(dest.provider.as_str())
+                && r.account_id.as_deref() == Some(dest.account_id.as_str())
+                && r.library_id.as_deref() == Some(dest.library_id.as_str())
+        });
+        latest.is_some_and(|r| {
+            let effective_phase = self
+                .read_validated_disk_journal(&r.run_id)
+                .ok()
+                .filter(|j| j.phase == RecoveryRunPhase::RollingBack)
+                .map(|j| j.phase)
+                .unwrap_or(r.phase);
+            matches!(
+                effective_phase,
+                RecoveryRunPhase::Cancelled
+                    | RecoveryRunPhase::Failed
+                    | RecoveryRunPhase::RollingBack
+                    | RecoveryRunPhase::RolledBack
+            )
+        })
+    }
+
+    /// True when the latest recovery run for `dest` ended in a cancelled /
+    /// failed / rolled-back state without completing initial setup. Such a
+    /// destination must require explicit disconnect + fresh preview & approval
+    /// instead of bypassing unfinished baseline publication via
+    /// `same_account_resumable`. Fails closed if recovery run inventory cannot
+    /// be loaded cleanly.
+    fn destination_has_unfinished_cancelled_setup(
+        &self,
+        dest: &DestinationKey,
+    ) -> AppResult<bool> {
+        let runs = load_recovery_runs(&self.db)
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        Ok(self.destination_has_unfinished_cancelled_setup_in_runs(&runs, dest))
+    }
+
+    fn find_pending_publication_run_in_runs(
+        &self,
+        runs: &[RecoveryRunRecord],
+        dest: &DestinationKey,
+    ) -> Option<RecoveryRunRecord> {
+        runs.iter()
+            .rev()
+            .find(|r| {
+                let disk_rolling_back = self
+                    .read_validated_disk_journal(&r.run_id)
+                    .is_ok_and(|j| j.phase == RecoveryRunPhase::RollingBack);
+                !disk_rolling_back
+                    && !r.scenario.is_local_only()
+                    && matches!(
+                        r.phase,
+                        RecoveryRunPhase::DbCommitted | RecoveryRunPhase::Publishing
+                    )
+                    && r.provider.as_deref() == Some(dest.provider.as_str())
+                    && r.account_id.as_deref() == Some(dest.account_id.as_str())
+                    && r.library_id.as_deref() == Some(dest.library_id.as_str())
+            })
+            .cloned()
+    }
+
+    fn find_pending_publication_run(
+        &self,
+        dest: &DestinationKey,
+    ) -> AppResult<Option<RecoveryRunRecord>> {
+        let runs = load_recovery_runs(&self.db)
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        Ok(self.find_pending_publication_run_in_runs(&runs, dest))
+    }
+
+    /// When a confirmed active destination still has an unfinalized M5a
+    /// `Publishing` / `DbCommitted` run, M5a `resume_recovery_cancellable`
+    /// remains the sole publication owner until remote confirmation succeeds
+    /// and finalizes the run + migration baseline.
+    ///
+    /// Performs guarded container resolution + gathering BEFORE reading
+    /// `current_account_token()` (so cold macOS backends authorize cleanly),
+    /// then checks live account identity BEFORE constructing `IcloudProvider`
+    /// so sign-out or account swap reaches M5a's durable no-provider pause path.
+    fn finalize_pending_publication_if_needed(
+        &self,
+        backend: &Arc<SyncBackend>,
+        active_dest: &DestinationRecord,
+        consent: &IcloudConsent,
+        op_guard: &ExclusiveOpGuard,
+    ) -> AppResult<FinalizationOutcome> {
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+        self.verify_destination_isolation(&active_dest.destination)?;
+        let Some(pending_run) = self.find_pending_publication_run(&active_dest.destination)? else {
+            return Ok(FinalizationOutcome::Completed);
+        };
+        if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+
+        // Resolve & gather FIRST (using already-verified persisted consent) so
+        // a cold `MacOsIcloudBackend` authorizes container access BEFORE reading
+        // `current_account_token()`, while still NOT constructing `IcloudProvider`
+        // until live account equality is verified!
+        let is_dev = self.resolve_is_dev_flag(backend);
+        let resolved =
+            self.resolve_and_gather(backend.as_ref(), is_dev, consent, &op_guard.cancel_flag)?;
+        if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+
+        let bound_token = load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &active_dest.destination.account_id,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        let observed_id = match live_token {
+            Some(ref live) if live.token_equals(bound_token.as_ref()) => {
+                Some(active_dest.destination.account_id.as_str())
+            }
+            Some(_) => Some("icloud-unmatched-account"),
+            None => None,
+        };
+
+        if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+
+        // Handle sign-out / account swap BEFORE constructing `IcloudProvider`
+        // (which would otherwise fail before M5a can durably pause the binding!).
+        if observed_id != Some(active_dest.destination.account_id.as_str()) {
+            drop(resolved);
+            let err_code = if observed_id.is_none() {
+                "account_signed_out"
+            } else {
+                "account_mismatch"
+            };
+            match resume_recovery_cancellable::<
+                crate::sync::icloud::ReadOnlyIcloudProvider<SyncBackend>,
+            >(
+                &self.db,
+                &pending_run.run_id,
+                None,
+                PublicationRuntimeMode::Production,
+                observed_id,
+                Some(&op_guard.cancel_token),
+                None,
+            ) {
+                Err(RecoveryError::AccountChanged { .. }) | Ok(_) => {
+                    self.clear_pending_pub_pause_state();
+                    *self
+                        .startup_error_code
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err_code.to_string());
+                    self.invalidate_evidence_cache();
+                    if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+                        self.emit_status_changed();
+                    }
+                    return Ok(FinalizationOutcome::PausedNeedsUser);
+                }
+                Err(other) => {
+                    // Surface any durable pause failure instead of silently
+                    // treating the binding as paused!
+                    return Err(sync_err(map_recovery_err_code(&other)));
+                }
+            }
+        }
+
+        let mut provider = IcloudProvider::new(
+            Arc::clone(backend),
+            resolved,
+            active_dest.destination.library_id.clone(),
+            bound_token,
+            self.staging_dir(),
+            IcloudProviderConfig::default(),
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+
+        let rep = resume_recovery_cancellable(
+            &self.db,
+            &pending_run.run_id,
+            Some(&mut provider),
+            PublicationRuntimeMode::Production,
+            observed_id,
+            Some(&op_guard.cancel_token),
+            None,
+        )
+        .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        self.invalidate_evidence_cache();
+
+        if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+
+        if rep.final_phase == RecoveryRunPhase::Completed {
+            self.clear_pending_pub_pause_state();
+            return Ok(FinalizationOutcome::Completed);
+        }
+
+        if let Some(ref rec) = rep.reconcile_report {
+            if self.record_reconcile_pause_state(rec) {
+                return Ok(FinalizationOutcome::PausedNeedsUser);
+            }
+        }
+        Ok(FinalizationOutcome::StillPending)
+    }
+
+    /// Arrange a single-owner, cancellable background follow-up that retries
+    /// M5a's verified publication finalization while the approved binding
+    /// remains active and the app stays open — without requiring another
+    /// button click or app relaunch. Automatically attaches the single
+    /// `SyncWorker` once M5a reaches `Completed`, pauses cleanly if user
+    /// action is required (siblings/account), and stops immediately on
+    /// disconnect, local reset, rollback, or shutdown.
+    fn schedule_pending_publication_followup(self: &Arc<Self>, dest: DestinationKey) {
+        if self.shutting_down.load(Ordering::Acquire)
+            || !self.is_controls_enabled()
+            || self.sync_worker.is_active()
+        {
+            return;
+        }
+        let my_gen = {
+            let (lock, cvar) = &*self.pending_pub_followup;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.running && st.target.as_ref() == Some(&dest) {
+                return;
+            }
+            st.generation = st.generation.saturating_add(1);
+            st.running = true;
+            st.target = Some(dest.clone());
+            cvar.notify_all();
+            st.generation
+        };
+
+        let ctrl = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("quill-sync-pending-pub-followup".into())
+            .spawn(move || {
+                ctrl.run_pending_publication_followup_loop(dest, my_gen);
+            })
+            .is_err()
+        {
+            let (lock, _) = &*self.pending_pub_followup;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == my_gen {
+                st.running = false;
+                st.target = None;
+            }
+        }
+    }
+
+    fn run_pending_publication_followup_loop(self: &Arc<Self>, dest: DestinationKey, my_gen: u64) {
+        let base_interval = self
+            .worker_config()
+            .local_edit_debounce
+            .clamp(Duration::from_millis(25), Duration::from_secs(2));
+        let mut wait_dur = base_interval;
+
+        loop {
+            {
+                let (lock, cvar) = &*self.pending_pub_followup;
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != my_gen || self.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let (st_after, _) = cvar
+                    .wait_timeout(st, wait_dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                if st_after.generation != my_gen || self.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+
+            if self.sync_worker.is_active() || self.has_rolling_back_run().unwrap_or(true) {
+                break;
+            }
+            let Ok(op_guard) = self.try_begin_exclusive_op() else {
+                // Another op or teardown is running; recheck next tick (teardown
+                // cancels `my_gen` so the next wait exits immediately).
+                wait_dur = base_interval;
+                continue;
+            };
+
+            let active_opt = load_active_destination(&self.db)
+                .ok()
+                .flatten()
+                .filter(|d| d.destination == dest && d.status == DestinationStatus::Active && d.is_active);
+            let Some(active_dest) = active_opt else {
+                break;
+            };
+            if let Err(err) = self.verify_destination_isolation(&dest) {
+                let code = err
+                    .to_string()
+                    .strip_prefix("sync_error:")
+                    .unwrap_or("cross_destination_history_blocked")
+                    .to_string();
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
+                *self
+                    .pending_pub_pause_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(code);
+                self.emit_status_changed();
+                break;
+            }
+            match self.find_pending_publication_run(&dest) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+            let Ok(consent) = verify_persisted_sync_consent(
+                &self.secrets,
+                &self.device.device_uuid,
+                &active_dest.destination,
+            ) else {
+                break;
+            };
+
+            let outcome = self.resume_confirmed_destination_blocking(
+                active_dest,
+                consent,
+                false,
+                &op_guard,
+                false,
+            );
+            drop(op_guard);
+
+            match outcome {
+                FinalizationOutcome::Completed | FinalizationOutcome::PausedNeedsUser => break,
+                FinalizationOutcome::StillPending => {
+                    wait_dur = (wait_dur * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+
+        let (lock, _) = &*self.pending_pub_followup;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == my_gen {
+            st.running = false;
+            st.target = None;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Non-blocking startup resume (confirmed destination + verified consent ONLY)
+    // -------------------------------------------------------------------------
+
+    /// Spawn at most ONE background thread to resume a previously confirmed,
+    /// active iCloud destination with valid local persisted consent.
+    ///
+    /// Performs ZERO synchronous disk/file probes during `Core::boot` — all
+    /// SQLite/disk checks and provider resolution run off the startup thread.
+    /// Strictly inert (spawns ZERO threads, makes ZERO provider calls) when
+    /// controls are disabled (ordinary builds, Windows).
+    pub fn maybe_resume_confirmed_destination_async(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::Acquire) || !self.is_controls_enabled() {
+            return;
+        }
+        if self.sync_worker.is_active() {
+            return;
+        }
+        if self
+            .boot_resume_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let ctrl = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("quill-sync-boot-resume".into())
+            .spawn(move || {
+                ctrl.run_boot_resume_off_startup();
+            })
+            .is_err()
+        {
+            self.boot_resume_started.store(false, Ordering::Release);
+        }
+    }
+
+    fn run_boot_resume_off_startup(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::Acquire) || self.sync_worker.is_active() {
+            return;
+        }
+        // Acquire exclusive op guard BEFORE inspecting cached binding/consent
+        // so teardown (disconnect / reset) can never race with boot resume!
+        let Ok(op_guard) = self.try_begin_exclusive_op() else {
+            self.boot_resume_started.store(false, Ordering::Release);
+            return;
+        };
+        let Ok(Some(active_dest)) = load_active_destination(&self.db) else {
+            self.boot_resume_started.store(false, Ordering::Release);
+            return;
+        };
+        if active_dest.destination.provider != ICLOUD_PROVIDER_NAME
+            || active_dest.status != DestinationStatus::Active
+            || !active_dest.is_active
+        {
+            self.boot_resume_started.store(false, Ordering::Release);
+            return;
+        }
+        // Fail closed on ANY recovery inventory / DB error OR cross-destination
+        // single-library history isolation conflict BEFORE attaching a worker!
+        if let Err(err) = self.verify_destination_isolation(&active_dest.destination) {
+            let code = err
+                .to_string()
+                .strip_prefix("sync_error:")
+                .unwrap_or("cross_destination_history_blocked")
+                .to_string();
+            *self
+                .startup_error_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(code);
+            self.boot_resume_started.store(false, Ordering::Release);
+            self.emit_status_changed();
+            return;
+        }
+        let runs = match load_recovery_runs(&self.db) {
+            Ok(r) => r,
+            Err(err) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(map_recovery_err_code(&err).to_string());
+                self.boot_resume_started.store(false, Ordering::Release);
+                self.emit_status_changed();
+                return;
+            }
+        };
+        let ev = match self.get_local_evidence_cached(true) {
+            Ok(e) => e,
+            Err(_) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some("recovery_failed".to_string());
+                self.boot_resume_started.store(false, Ordering::Release);
+                self.emit_status_changed();
+                return;
+            }
+        };
+        if self
+            .find_incomplete_run_requiring_user(
+                &ev.incomplete_recovery_run_ids,
+                &runs,
+                Some(&active_dest.destination),
+            )
+            .is_some()
+        {
+            self.boot_resume_started.store(false, Ordering::Release);
+            return;
+        }
+        let Ok(consent) = verify_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &active_dest.destination,
+        ) else {
+            self.boot_resume_started.store(false, Ordering::Release);
+            return;
+        };
+        let dest_for_followup = active_dest.destination.clone();
+        let outcome =
+            self.resume_confirmed_destination_blocking(active_dest, consent, true, &op_guard, true);
+        drop(op_guard);
+        if outcome == FinalizationOutcome::StillPending {
+            self.schedule_pending_publication_followup(dest_for_followup);
+        }
+    }
+
+    fn resume_confirmed_destination_blocking(
+        self: &Arc<Self>,
+        active_dest: DestinationRecord,
+        consent: IcloudConsent,
+        run_launch_pass: bool,
+        op_guard: &ExclusiveOpGuard,
+        allow_boot_reset_on_pause: bool,
+    ) -> FinalizationOutcome {
+        if self.shutting_down.load(Ordering::Acquire)
+            || op_guard.is_cancelled()
+            || self.sync_worker.is_active()
+        {
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+        let Ok(backend) = self.require_enabled_backend() else {
+            return FinalizationOutcome::PausedNeedsUser;
+        };
+
+        // Keep one publication owner: if M5a's initial publication is still in
+        // `Publishing`/`DbCommitted`, finalize it via M5a FIRST before ever
+        // attaching `SyncWorker`!
+        match self.finalize_pending_publication_if_needed(
+            &backend,
+            &active_dest,
+            &consent,
+            op_guard,
+        ) {
+            Ok(FinalizationOutcome::Completed) => {}
+            Ok(FinalizationOutcome::StillPending) => {
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::StillPending;
+            }
+            Ok(FinalizationOutcome::PausedNeedsUser) => {
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+            Err(err) => {
+                if op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+                    return FinalizationOutcome::PausedNeedsUser;
+                }
+                let code = err
+                    .to_string()
+                    .strip_prefix("sync_error:")
+                    .unwrap_or("sync_failed")
+                    .to_string();
+                if code == "cancelled" {
+                    return FinalizationOutcome::PausedNeedsUser;
+                }
+                let is_retryable = matches!(
+                    code.as_str(),
+                    "offline" | "container_unavailable" | "placeholder_pending"
+                );
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
+                if !is_retryable {
+                    *self
+                        .pending_pub_pause_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(code);
+                }
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return if is_retryable {
+                    FinalizationOutcome::StillPending
+                } else {
+                    FinalizationOutcome::PausedNeedsUser
+                };
+            }
+        }
+
+        if self.shutting_down.load(Ordering::Acquire) || op_guard.is_cancelled() {
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+
+        let Ok(Some(fresh_active)) = load_active_destination(&self.db) else {
+            if allow_boot_reset_on_pause {
+                self.boot_resume_started.store(false, Ordering::Release);
+            }
+            self.emit_status_changed();
+            return FinalizationOutcome::PausedNeedsUser;
+        };
+        if fresh_active.destination != active_dest.destination
+            || fresh_active.status != DestinationStatus::Active
+            || !fresh_active.is_active
+        {
+            if allow_boot_reset_on_pause {
+                self.boot_resume_started.store(false, Ordering::Release);
+            }
+            self.emit_status_changed();
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+
+        if let Err(err) = self.verify_destination_isolation(&fresh_active.destination) {
+            let code = err
+                .to_string()
+                .strip_prefix("sync_error:")
+                .unwrap_or("cross_destination_history_blocked")
+                .to_string();
+            *self
+                .startup_error_code
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(code);
+            if allow_boot_reset_on_pause {
+                self.boot_resume_started.store(false, Ordering::Release);
+            }
+            self.emit_status_changed();
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+
+        let token = BindingToken {
+            destination: fresh_active.destination.clone(),
+            binding_epoch: fresh_active.binding_epoch,
+        };
+        let is_dev = self.resolve_is_dev_flag(&backend);
+        let resolved = match self.resolve_and_gather(
+            backend.as_ref(),
+            is_dev,
+            &consent,
+            &op_guard.cancel_flag,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let code = err
+                    .to_string()
+                    .strip_prefix("sync_error:")
+                    .unwrap_or("container_unavailable")
+                    .to_string();
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(code);
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) || op_guard.is_cancelled() {
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+
+        match verify_or_pause_exact_binding(&self.db, &self.secrets, backend.as_ref(), &token) {
+            Ok(AccountVerification::Matched) => {}
+            Ok(AccountVerification::SignedOut) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some("account_signed_out".to_string());
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+            Ok(AccountVerification::MismatchedAccount) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some("account_mismatch".to_string());
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+            Err(err) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(map_icloud_err_code(&err).to_string());
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+        }
+
+        let bound_token = match load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &token.destination.account_id,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(map_icloud_err_code(&err).to_string());
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+        };
+
+        let provider = match IcloudProvider::new(
+            Arc::clone(&backend),
+            resolved,
+            token.destination.library_id.clone(),
+            bound_token,
+            self.staging_dir(),
+            IcloudProviderConfig::default(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(map_icloud_err_code(&err).to_string());
+                if allow_boot_reset_on_pause {
+                    self.boot_resume_started.store(false, Ordering::Release);
+                }
+                self.emit_status_changed();
+                return FinalizationOutcome::PausedNeedsUser;
+            }
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) || op_guard.is_cancelled() {
+            return FinalizationOutcome::PausedNeedsUser;
+        }
+
+        let mut cfg = self.worker_config();
+        cfg.run_launch_pass = run_launch_pass;
+        match self.sync_worker.attach(
+            token,
+            PublicationRuntimeMode::Production,
+            &consent,
+            provider,
+            cfg,
+        ) {
+            Ok(_) => {
+                self.clear_pending_pub_pause_state();
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.emit_status_changed();
+                FinalizationOutcome::Completed
+            }
+            Err(err) => {
+                let code = map_icloud_err_code(&err);
+                if code != "worker_already_active" {
+                    *self
+                        .startup_error_code
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(code.to_string());
+                    if allow_boot_reset_on_pause {
+                        self.boot_resume_started.store(false, Ordering::Release);
+                    }
+                    self.emit_status_changed();
+                }
+                FinalizationOutcome::PausedNeedsUser
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Local-only status snapshot (ZERO provider calls!)
+    // -------------------------------------------------------------------------
+
+    pub fn get_status(&self) -> AppResult<LibrarySyncStatusSnapshot> {
+        let platform_supported = self.platform_supported();
+        let controls_enabled = self.is_controls_enabled();
+        let disabled_reason = self.disabled_reason().map(str::to_string);
+
+        // Short-circuit immediately on disabled builds & Windows with ZERO
+        // filesystem probes and ZERO SQLite recovery scans!
+        if !controls_enabled {
+            return Ok(LibrarySyncStatusSnapshot {
+                platform_supported,
+                controls_enabled: false,
+                disabled_reason,
+                state: "disabled".to_string(),
+                connected_library: None,
+                paused_account_info: None,
+                recovery: LocalRecoverySummary {
+                    needs_attention: false,
+                    missing_book_count: 0,
+                    invalid_book_count: 0,
+                    total_local_books: 0,
+                    readable_local_books: 0,
+                    has_legacy_evidence: false,
+                    incomplete_run: None,
+                    last_completed_recovery: None,
+                },
+                error_code: None,
+                disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
+            });
+        }
+
+        let evidence = self.get_local_evidence_cached(false)?;
+        let mut inventory_err: Option<String> = None;
+        let runs = match load_recovery_runs(&self.db) {
+            Ok(r) => r,
+            Err(err) => {
+                inventory_err = Some(map_recovery_err_code(&err).to_string());
+                Vec::new()
+            }
+        };
+
+        let active_dest = match load_active_destination(&self.db) {
+            Ok(opt) => opt.filter(|d| d.destination.provider == ICLOUD_PROVIDER_NAME),
+            Err(_) => {
+                if inventory_err.is_none() {
+                    inventory_err = Some("recovery_failed".to_string());
+                }
+                None
+            }
+        };
+        let paused_dest = if active_dest.is_none() {
+            match self.load_latest_paused_icloud_destination() {
+                Ok(opt) => opt,
+                Err(_) => {
+                    if inventory_err.is_none() {
+                        inventory_err = Some("recovery_failed".to_string());
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let active_dest_key = active_dest.as_ref().map(|d| &d.destination);
+        let incomplete_run = self.find_incomplete_run_requiring_user(
+            &evidence.incomplete_recovery_run_ids,
+            &runs,
+            active_dest_key,
+        );
+        let last_completed_recovery = runs
+            .iter()
+            .rev()
+            .find(|r| {
+                r.rollback_rel_dir.is_some()
+                    && (r.phase == RecoveryRunPhase::Completed
+                        || (r.phase == RecoveryRunPhase::Cancelled
+                            && self.read_validated_disk_journal(&r.run_id).is_ok_and(|j| {
+                                j.post_commit_db_fingerprint.is_some()
+                            })))
+            })
+            .map(|r| CompletedRecoverySummary {
+                run_id: r.run_id.clone(),
+                scenario: r.scenario.as_str().to_string(),
+                has_verified_backup: r.rollback_rel_dir.as_ref().is_some_and(|rel| {
+                    self.local_dir.join(rel).join("manifest.json").is_file()
+                }),
+            });
+
+        let has_legacy_evidence = evidence.has_legacy_icloud_setting
+            || evidence.legacy_replay_state_rows > 0
+            || evidence.legacy_tombstone_rows > 0
+            || evidence.legacy_pending_publish_rows > 0
+            || !evidence.missing_local_book_ids.is_empty();
+
+        // Distinguish completed unchanged local recovery from new problems:
+        // after a successful local copy-back with zero missing/invalid books
+        // and no pending legacy publish rows, retaining the old `.icloud_setting`
+        // file must NOT re-trigger the missing-books prompt on relaunch.
+        let has_completed_recovery = runs.iter().any(|r| r.phase == RecoveryRunPhase::Completed);
+        let has_missing_or_invalid = !evidence.missing_local_book_ids.is_empty()
+            || !evidence.invalid_local_book_ids.is_empty();
+        let needs_attention = incomplete_run.is_some()
+            || (active_dest.is_none()
+                && (has_missing_or_invalid
+                    || evidence.legacy_pending_publish_rows > 0
+                    || (!has_completed_recovery && evidence.needs_recovery_attention)));
+
+        let recovery = LocalRecoverySummary {
+            needs_attention,
+            missing_book_count: evidence.missing_local_book_ids.len(),
+            invalid_book_count: evidence.invalid_local_book_ids.len(),
+            total_local_books: evidence.total_local_books,
+            readable_local_books: evidence.readable_local_books,
+            has_legacy_evidence,
+            incomplete_run,
+            last_completed_recovery,
+        };
+
+        let worker_status = self.sync_worker.status();
+        let startup_err = self
+            .startup_error_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if let Some(dest_rec) = active_dest {
+            let dest = &dest_rec.destination;
+            let isolation_err = match check_destination_isolation_on(&self.db.reader(), dest) {
+                Ok(iso) if iso.safe => None,
+                Ok(_) => Some("cross_destination_history_blocked".to_string()),
+                Err(e) => Some(map_recovery_err_code(&e).to_string()),
+            };
+            let (
+                pending_uploads,
+                pending_downloads,
+                pending_cover_downloads,
+                failed_downloads,
+                db_last_verified_at,
+                has_low_space_download,
+            ) = self.read_durable_destination_metrics(dest);
+
+            let pending_pub_run = self.find_pending_publication_run_in_runs(&runs, dest);
+            let has_pending_pub_run = pending_pub_run.is_some();
+            let pending_pub_sibs = self
+                .pending_pub_siblings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let pending_pub_err = self
+                .pending_pub_pause_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut merged_sibling_ids: Vec<String> = worker_status.sibling_library_ids.clone();
+            for s in pending_pub_sibs {
+                if !merged_sibling_ids.contains(&s) {
+                    merged_sibling_ids.push(s);
+                }
+            }
+            let has_siblings = !merged_sibling_ids.is_empty();
+
+            // Never fabricate a fictitious pending upload when uploads are
+            // already settled and only sibling ambiguity or another pause
+            // blocked `verified_complete`!
+            let has_unresolved_stage = self.has_unresolved_stage_for(dest);
+            let effective_pending_uploads = if has_pending_pub_run
+                && pending_uploads == 0
+                && !has_siblings
+                && pending_pub_err.is_none()
+                && (has_unresolved_stage
+                    || pending_pub_run
+                        .as_ref()
+                        .is_some_and(|r| r.baseline_id.is_some()))
+            {
+                1
+            } else {
+                pending_uploads
+            };
+
+            let last_verified_sync_at =
+                db_last_verified_at.or(worker_status.last_verified_sync_at);
+            let effective_err = inventory_err
+                .clone()
+                .or_else(|| isolation_err.clone())
+                .or_else(|| worker_status.last_error_code.clone())
+                .or(pending_pub_err)
+                .or(startup_err)
+                .or_else(|| has_low_space_download.then(|| "low_disk_space".to_string()));
+
+            let lib_id_str = dest.library_id.as_str().to_string();
+            let display_code = display_code_for_library_id(&lib_id_str);
+
+            let mut sibling_libraries: Vec<SiblingLibrarySummary> = Vec::new();
+            if has_siblings {
+                sibling_libraries.push(SiblingLibrarySummary {
+                    library_id: lib_id_str.clone(),
+                    display_code: display_code.clone(),
+                    is_connected: true,
+                    has_placeholders: false,
+                });
+                for sib in &merged_sibling_ids {
+                    if sib != &lib_id_str {
+                        sibling_libraries.push(SiblingLibrarySummary {
+                            library_id: sib.clone(),
+                            display_code: display_code_for_library_id(sib),
+                            is_connected: false,
+                            has_placeholders: false,
+                        });
+                    }
+                }
+            }
+
+            let state = if inventory_err.is_some() || isolation_err.is_some() {
+                "error"
+            } else if has_siblings {
+                "paused_siblings"
+            } else if has_pending_pub_run && effective_err.is_none() {
+                "pending_confirmation"
+            } else {
+                classify_connected_ui_state(
+                    worker_status.state,
+                    worker_status.verified_complete,
+                    effective_err.as_deref(),
+                    effective_pending_uploads,
+                    pending_downloads,
+                    has_siblings,
+                    has_low_space_download,
+                    last_verified_sync_at.is_some(),
+                )
+            };
+
+            return Ok(LibrarySyncStatusSnapshot {
+                platform_supported,
+                controls_enabled: true,
+                disabled_reason: None,
+                state: state.to_string(),
+                connected_library: Some(ConnectedLibrarySummary {
+                    library_id: lib_id_str,
+                    display_code,
+                    last_verified_sync_at,
+                    pending_uploads: effective_pending_uploads,
+                    pending_downloads,
+                    pending_cover_downloads,
+                    failed_downloads,
+                    total_books: evidence.total_local_books,
+                    available_offline_books: evidence.readable_local_books,
+                    sibling_libraries,
+                }),
+                paused_account_info: None,
+                recovery,
+                error_code: effective_err,
+                disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
+            });
+        }
+
+        if let Some(paused) = paused_dest {
+            let lib_id_str = paused.destination.library_id.as_str().to_string();
+            let display_code = display_code_for_library_id(&lib_id_str);
+            let (pending_uploads, pending_downloads, pending_cover_downloads, failed_downloads, db_last_verified_at, _) =
+                self.read_durable_destination_metrics(&paused.destination);
+            let has_unresolved_stage = self.has_unresolved_stage_for(&paused.destination);
+
+            let requires_fresh_setup = inventory_err.is_some()
+                || self.destination_has_unfinished_cancelled_setup_in_runs(&runs, &paused.destination);
+
+            let (state, paused_info, err_code) = match paused.status {
+                DestinationStatus::PausedAccountMismatch => {
+                    let reason = if paused.pause_reason.as_deref().is_some_and(|r| {
+                        let lower = r.to_ascii_lowercase();
+                        lower.contains("signed out")
+                            || lower.contains("signed_out")
+                            || lower.contains("none")
+                    }) {
+                        "signed_out"
+                    } else {
+                        "account_changed"
+                    };
+                    (
+                        if inventory_err.is_some() {
+                            "error".to_string()
+                        } else {
+                            "paused_account_mismatch".to_string()
+                        },
+                        Some(PausedAccountSummary {
+                            library_id: lib_id_str.clone(),
+                            display_code: display_code.clone(),
+                            pending_upload_count: pending_uploads,
+                            has_unresolved_stage,
+                            reason: reason.to_string(),
+                            requires_fresh_setup,
+                        }),
+                        inventory_err.clone().or_else(|| {
+                            Some(if reason == "signed_out" {
+                                "account_signed_out".to_string()
+                            } else {
+                                "account_mismatch".to_string()
+                            })
+                        }),
+                    )
+                }
+                DestinationStatus::PausedUnsupported => (
+                    if inventory_err.is_some() {
+                        "error".to_string()
+                    } else {
+                        "paused_unsupported".to_string()
+                    },
+                    None,
+                    inventory_err
+                        .clone()
+                        .or_else(|| Some("remote_format_unsupported".to_string())),
+                ),
+                _ => (
+                    if inventory_err.is_some() {
+                        "error".to_string()
+                    } else {
+                        "off".to_string()
+                    },
+                    None,
+                    inventory_err.clone().or(startup_err),
+                ),
+            };
+
+            return Ok(LibrarySyncStatusSnapshot {
+                platform_supported,
+                controls_enabled: true,
+                disabled_reason: None,
+                state,
+                connected_library: Some(ConnectedLibrarySummary {
+                    library_id: lib_id_str,
+                    display_code,
+                    last_verified_sync_at: db_last_verified_at,
+                    pending_uploads,
+                    pending_downloads,
+                    pending_cover_downloads,
+                    failed_downloads,
+                    total_books: evidence.total_local_books,
+                    available_offline_books: evidence.readable_local_books,
+                    sibling_libraries: Vec::new(),
+                }),
+                paused_account_info: paused_info,
+                recovery,
+                error_code: err_code,
+                disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
+            });
+        }
+
+        Ok(LibrarySyncStatusSnapshot {
+            platform_supported,
+            controls_enabled: true,
+            disabled_reason: None,
+            state: if inventory_err.is_some() {
+                "error".to_string()
+            } else {
+                "off".to_string()
+            },
+            connected_library: None,
+            paused_account_info: None,
+            recovery,
+            error_code: inventory_err.or(startup_err),
+            disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
+        })
+    }
+
+    fn find_incomplete_run_requiring_user(
+        &self,
+        incomplete_ids: &[String],
+        db_runs: &[RecoveryRunRecord],
+        active_dest: Option<&DestinationKey>,
+    ) -> Option<IncompleteRecoveryRunSummary> {
+        for run_id in incomplete_ids {
+            if validate_canonical_run_id(run_id).is_err() {
+                continue;
+            }
+            // An interrupted `RollingBack` disk journal ALWAYS takes precedence
+            // over any still-present DB row!
+            let disk_journal = self.read_validated_disk_journal(run_id).ok();
+            if let Some(ref journal) = disk_journal {
+                if journal.phase == RecoveryRunPhase::RollingBack {
+                    return Some(IncompleteRecoveryRunSummary {
+                        run_id: journal.run_id.clone(),
+                        scenario: journal.scenario.as_str().to_string(),
+                        phase: journal.phase.as_str().to_string(),
+                        can_resume: true,
+                        can_rollback: journal.rollback_rel_dir.is_some(),
+                        can_cancel: false,
+                    });
+                }
+            }
+            let has_pending_pub_err = self
+                .pending_pub_pause_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if let Some(rec) = db_runs.iter().find(|r| &r.run_id == run_id) {
+                // Only hide a healthy active destination's `Publishing` run
+                // (owned by the background follow-up / status card). Always
+                // surface failed `DbCommitted` OR errored `Publishing` runs
+                // (e.g. failed first PUT) so the reader gets explicit Retry +
+                // Restore backup actions!
+                let is_healthy_active_pending_pub = !rec.scenario.is_local_only()
+                    && rec.phase == RecoveryRunPhase::Publishing
+                    && rec.last_error.is_none()
+                    && !has_pending_pub_err
+                    && active_dest.is_some_and(|ad| {
+                        rec.provider.as_deref() == Some(ad.provider.as_str())
+                            && rec.account_id.as_deref() == Some(ad.account_id.as_str())
+                            && rec.library_id.as_deref() == Some(ad.library_id.as_str())
+                    });
+                if is_healthy_active_pending_pub {
+                    continue;
+                }
+                return Some(IncompleteRecoveryRunSummary {
+                    run_id: rec.run_id.clone(),
+                    scenario: rec.scenario.as_str().to_string(),
+                    phase: rec.phase.as_str().to_string(),
+                    can_resume: true,
+                    can_rollback: rec.rollback_rel_dir.is_some(),
+                    can_cancel: matches!(
+                        rec.phase,
+                        RecoveryRunPhase::Staging
+                            | RecoveryRunPhase::RollbackVerified
+                            | RecoveryRunPhase::ApplyingFiles
+                    ),
+                });
+            }
+            if let Some(journal) = disk_journal {
+                if !matches!(
+                    journal.phase,
+                    RecoveryRunPhase::Completed
+                        | RecoveryRunPhase::Cancelled
+                        | RecoveryRunPhase::RolledBack
+                ) {
+                    return Some(IncompleteRecoveryRunSummary {
+                        run_id: journal.run_id,
+                        scenario: journal.scenario.as_str().to_string(),
+                        phase: journal.phase.as_str().to_string(),
+                        can_resume: true,
+                        can_rollback: journal.rollback_rel_dir.is_some(),
+                        can_cancel: matches!(
+                            journal.phase,
+                            RecoveryRunPhase::Staging
+                                | RecoveryRunPhase::RollbackVerified
+                                | RecoveryRunPhase::ApplyingFiles
+                        ),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn read_validated_disk_journal(
+        &self,
+        run_id: &str,
+    ) -> AppResult<crate::sync::recovery::RecoveryJournal> {
+        validate_canonical_run_id(run_id).map_err(|_| sync_err("invalid_recovery_run"))?;
+        let runs_root = self.local_dir.join(".sync-recovery/runs");
+        let root_meta = std::fs::symlink_metadata(&runs_root)
+            .map_err(|_| sync_err("invalid_recovery_run"))?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(sync_err("invalid_recovery_run"));
+        }
+        let canon_root =
+            std::fs::canonicalize(&runs_root).map_err(|_| sync_err("invalid_recovery_run"))?;
+        let run_dir = runs_root.join(run_id);
+        let run_meta =
+            std::fs::symlink_metadata(&run_dir).map_err(|_| sync_err("invalid_recovery_run"))?;
+        if run_meta.file_type().is_symlink() || !run_meta.is_dir() {
+            return Err(sync_err("invalid_recovery_run"));
+        }
+        let canon_run =
+            std::fs::canonicalize(&run_dir).map_err(|_| sync_err("invalid_recovery_run"))?;
+        if !canon_run.starts_with(&canon_root) || canon_run == canon_root {
+            return Err(sync_err("invalid_recovery_run"));
+        }
+        let journal_path = run_dir.join("journal.json");
+        let j_meta = std::fs::symlink_metadata(&journal_path)
+            .map_err(|_| sync_err("invalid_recovery_run"))?;
+        if j_meta.file_type().is_symlink() || !j_meta.is_file() {
+            return Err(sync_err("invalid_recovery_run"));
+        }
+        let bytes = std::fs::read(&journal_path).map_err(|_| sync_err("invalid_recovery_run"))?;
+        let journal: crate::sync::recovery::RecoveryJournal =
+            serde_json::from_slice(&bytes).map_err(|_| sync_err("invalid_recovery_run"))?;
+        if journal.run_id != run_id {
+            return Err(sync_err("invalid_recovery_run"));
+        }
+        Ok(journal)
+    }
+
+    fn validate_recovery_run_for_action(
+        &self,
+        run_id: &str,
+        action: RecoveryActionKind,
+    ) -> AppResult<(Option<RecoveryRunRecord>, RecoveryRunPhase)> {
+        validate_canonical_run_id(run_id).map_err(|_| sync_err("invalid_recovery_run"))?;
+        let runs = load_recovery_runs(&self.db)
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        let db_rec = runs.into_iter().find(|r| r.run_id == run_id);
+        let journal = self.read_validated_disk_journal(run_id)?;
+        let effective_phase = if journal.phase == RecoveryRunPhase::RollingBack {
+            RecoveryRunPhase::RollingBack
+        } else {
+            db_rec.as_ref().map(|r| r.phase).unwrap_or(journal.phase)
+        };
+
+        match action {
+            RecoveryActionKind::Resume => {
+                if matches!(
+                    effective_phase,
+                    RecoveryRunPhase::Completed
+                        | RecoveryRunPhase::Cancelled
+                        | RecoveryRunPhase::RolledBack
+                ) {
+                    return Err(sync_err("invalid_recovery_run"));
+                }
+            }
+            RecoveryActionKind::Cancel => {
+                if !matches!(
+                    effective_phase,
+                    RecoveryRunPhase::Staging
+                        | RecoveryRunPhase::RollbackVerified
+                        | RecoveryRunPhase::ApplyingFiles
+                ) {
+                    return Err(sync_err("invalid_recovery_run"));
+                }
+            }
+            RecoveryActionKind::Rollback => {
+                // Only reject already-`RolledBack` upfront. For a fresh
+                // rollback (`effective_phase != RollingBack`), run the
+                // read-only precheck BEFORE stopping any healthy active worker.
+                // For an ALREADY-interrupted `RollingBack` journal, skip the
+                // read-only precheck so `rollback_recovery_run` can reset a
+                // stale `BeforeDbRestore` journal back to its pre-rollback
+                // phase instead of wedging sync permanently!
+                if effective_phase == RecoveryRunPhase::RolledBack {
+                    return Err(sync_err("invalid_recovery_run"));
+                }
+                if effective_phase != RecoveryRunPhase::RollingBack {
+                    precheck_rollback_eligibility(&self.db, run_id)
+                        .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+                }
+            }
+        }
+
+        Ok((db_rec, effective_phase))
+    }
+
+    fn load_latest_paused_icloud_destination(&self) -> AppResult<Option<DestinationRecord>> {
+        struct PausedDestRow {
+            provider: String,
+            account_id: String,
+            lib_raw: String,
+            epoch: i64,
+            status_raw: String,
+            is_active: i64,
+            mode: String,
+            pause_reason: Option<String>,
+            updated_at: i64,
+        }
+        let conn = self.db.reader();
+        let row_opt = conn
+            .query_row(
+                "SELECT provider, account_id, library_id, binding_epoch, status, is_active,
+                        protection_mode, pause_reason, updated_at
+                 FROM sync_destinations
+                 WHERE provider = ?1
+                   AND status IN ('paused_account_mismatch', 'paused_unsupported')
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![ICLOUD_PROVIDER_NAME],
+                |r| {
+                    Ok(PausedDestRow {
+                        provider: r.get(0)?,
+                        account_id: r.get(1)?,
+                        lib_raw: r.get(2)?,
+                        epoch: r.get(3)?,
+                        status_raw: r.get(4)?,
+                        is_active: r.get(5)?,
+                        mode: r.get(6)?,
+                        pause_reason: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| sync_err("recovery_failed"))?;
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        let library_id =
+            LibraryId::parse(&row.lib_raw).map_err(|_| sync_err("recovery_failed"))?;
+        let destination = DestinationKey::new(row.provider, row.account_id, library_id)
+            .map_err(|_| sync_err("recovery_failed"))?;
+        let status =
+            DestinationStatus::parse(&row.status_raw).map_err(|_| sync_err("recovery_failed"))?;
+        let binding_epoch =
+            u64::try_from(row.epoch).map_err(|_| sync_err("recovery_failed"))?;
+        Ok(Some(DestinationRecord {
+            destination,
+            binding_epoch,
+            status,
+            is_active: row.is_active != 0,
+            protection_mode: row.mode,
+            pause_reason: row.pause_reason,
+            updated_at: row.updated_at,
+        }))
+    }
+
+    fn has_unresolved_stage_for(&self, dest: &DestinationKey) -> bool {
+        let conn = self.db.reader();
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sync_staged_generations
+                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+            )",
+            params![dest.provider, dest.account_id, dest.library_id.as_str()],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    fn read_durable_destination_metrics(
+        &self,
+        dest: &DestinationKey,
+    ) -> (usize, usize, usize, Vec<FailedBookDownloadItem>, Option<i64>, bool) {
+        let conn = self.db.reader();
+        let unconfirmed_staged: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_staged_objects
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND upload_state != 'confirmed'",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let dirty_entities: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT domain || ':' || entity_id || ':' || secondary_id)
+                 FROM sync_dirty_revisions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let staged_revisions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_staged_revisions
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let pending_uploads = if unconfirmed_staged > 0 {
+            let extra = (dirty_entities - staged_revisions).max(0);
+            usize::try_from(unconfirmed_staged + extra).unwrap_or(0)
+        } else {
+            usize::try_from(dirty_entities).unwrap_or(0)
+        };
+
+        let last_verified_sync_at: Option<i64> = conn
+            .query_row(
+                "SELECT last_verified_sync_at FROM sync_reconcile_state
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+
+        let book_titles: HashMap<String, String> = conn
+            .prepare("SELECT id, title FROM books")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+        drop(conn);
+
+        let queue = load_download_queue(&self.db, dest).unwrap_or_default();
+        let mut pending_downloads = 0usize;
+        let mut pending_cover_downloads = 0usize;
+        let mut failed_downloads = Vec::new();
+        let mut has_low_space_download = false;
+
+        for entry in queue {
+            if entry.status == DownloadStatus::Cancelled {
+                continue;
+            }
+            match entry.asset_kind {
+                AssetKind::BookFile => {
+                    pending_downloads += 1;
+                    let err_raw = entry.last_error.as_deref().unwrap_or("");
+                    let err_lower = err_raw.to_ascii_lowercase();
+                    if err_lower.contains("low_disk_space") || err_lower.contains("enospc") {
+                        has_low_space_download = true;
+                    }
+                    if entry.status == DownloadStatus::Failed || !err_raw.is_empty() {
+                        let code = classify_download_error_code(&err_lower);
+                        let title = book_titles
+                            .get(&entry.book_id)
+                            .cloned()
+                            .unwrap_or_else(|| entry.book_id.clone());
+                        failed_downloads.push(FailedBookDownloadItem {
+                            book_id: entry.book_id,
+                            title,
+                            error_code: code.to_string(),
+                        });
+                    }
+                }
+                AssetKind::Cover => {
+                    pending_cover_downloads += 1;
+                }
+            }
+        }
+
+        (
+            pending_uploads,
+            pending_downloads,
+            pending_cover_downloads,
+            failed_downloads,
+            last_verified_sync_at,
+            has_low_space_download,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Explicit Read-Only Inspection ("Check iCloud…")
+    // -------------------------------------------------------------------------
+
+    pub fn check_icloud(
+        &self,
+        mode: Option<String>,
+        target_library_id: Option<String>,
+        materialize_evicted: bool,
+    ) -> AppResult<CheckIcloudResult> {
+        let backend = self.require_enabled_backend()?;
+        // Never run a read-only container resolution on the same native backend
+        // while an active non-paused worker is running (resolving resets native
+        // authorization / gathering readiness).
+        if self.sync_worker.is_active()
+            && self.sync_worker.status().state != WorkerState::PausedAccountMismatch
+        {
+            return Err(sync_err("worker_already_active"));
+        }
+        let op_guard = self.try_begin_exclusive_op()?;
+        let cancel = Arc::clone(&op_guard.cancel_flag);
+        let is_dev = self.resolve_is_dev_flag(&backend);
+
+        // STRICTLY READ-ONLY container resolution + bounded gathering!
+        let ro_consent = IcloudConsent::read_only_discovery();
+        let resolved = self.resolve_and_gather(backend.as_ref(), is_dev, &ro_consent, &cancel)?;
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+            .ok_or_else(|| sync_err("account_signed_out"))?;
+
+        let mode_str = mode.as_deref().unwrap_or("auto");
+
+        // Check if an existing `paused_account_mismatch` destination exists.
+        let mut account_switch_from: Option<DestinationKey> = None;
+        if let Some(paused) = self.load_latest_paused_icloud_destination()? {
+            if paused.status == DestinationStatus::PausedAccountMismatch {
+                let same_account = load_bound_account_token(
+                    &self.secrets,
+                    backend.as_ref(),
+                    &paused.destination.account_id,
+                )
+                .ok()
+                .is_some_and(|bound| live_token.token_equals(bound.as_ref()));
+
+                if same_account {
+                    // Never offer `same_account_resumable` if the latest setup
+                    // for this paused destination was cancelled before
+                    // completing initial baseline/publication — require explicit
+                    // confirmed Disconnect + fresh preview & approval instead of
+                    // returning an unusable same-account switch preview!
+                    if !self.destination_has_unfinished_cancelled_setup(&paused.destination)? {
+                        let handle = self.store_inspection(
+                            &op_guard,
+                            StoredInspection {
+                                observed_token: Arc::clone(&live_token),
+                                opaque_account_id: paused.destination.account_id.clone(),
+                                v2_libraries: Vec::new(),
+                                has_legacy_files: false,
+                                minted_create_library_id: None,
+                                account_switch_from: None,
+                            },
+                        )?;
+                        return Ok(CheckIcloudResult {
+                            outcome: "same_account_resumable".to_string(),
+                            inspection_handle: handle,
+                            libraries: vec![SiblingLibrarySummary {
+                                library_id: paused.destination.library_id.as_str().to_string(),
+                                display_code: display_code_for_library_id(
+                                    paused.destination.library_id.as_str(),
+                                ),
+                                is_connected: true,
+                                has_placeholders: false,
+                            }],
+                            has_legacy_files: false,
+                            legacy_book_count: 0,
+                            missing_local_book_count: 0,
+                            preview: None,
+                        });
+                    }
+                    return Ok(CheckIcloudResult {
+                        outcome: "reapproval_required".to_string(),
+                        inspection_handle: String::new(),
+                        libraries: vec![SiblingLibrarySummary {
+                            library_id: paused.destination.library_id.as_str().to_string(),
+                            display_code: display_code_for_library_id(
+                                paused.destination.library_id.as_str(),
+                            ),
+                            is_connected: true,
+                            has_placeholders: false,
+                        }],
+                        has_legacy_files: false,
+                        legacy_book_count: 0,
+                        missing_local_book_count: 0,
+                        preview: None,
+                    });
+                } else if mode_str != "account_switch" {
+                    let handle = self.store_inspection(
+                        &op_guard,
+                        StoredInspection {
+                            observed_token: Arc::clone(&live_token),
+                            opaque_account_id: self.resolve_opaque_account_id_read_only(
+                                backend.as_ref(),
+                                live_token.as_ref(),
+                            ),
+                            v2_libraries: Vec::new(),
+                            has_legacy_files: false,
+                            minted_create_library_id: None,
+                            account_switch_from: Some(paused.destination.clone()),
+                        },
+                    )?;
+                    return Ok(CheckIcloudResult {
+                        outcome: "account_switch_confirmation_needed".to_string(),
+                        inspection_handle: handle,
+                        libraries: Vec::new(),
+                        has_legacy_files: false,
+                        legacy_book_count: 0,
+                        missing_local_book_count: 0,
+                        preview: None,
+                    });
+                } else {
+                    account_switch_from = Some(paused.destination);
+                }
+            }
+        }
+
+        let inspector = ReadOnlyIcloudInspector::new(
+            Arc::clone(&backend),
+            resolved,
+            Arc::clone(&live_token),
+            Arc::clone(&cancel),
+            DEFAULT_MIN_FREE_SPACE_BYTES,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let discovery = inspector
+            .discover_container(DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        // NEVER infer empty from unavailable or incomplete listing!
+        if !discovery.listing_complete {
+            return Err(sync_err("incomplete_discovery"));
+        }
+
+        let evidence = self.get_local_evidence_cached(true)?;
+        let opaque_account_id =
+            self.resolve_opaque_account_id_read_only(backend.as_ref(), live_token.as_ref());
+
+        let lib_summaries: Vec<SiblingLibrarySummary> = discovery
+            .v2_libraries
+            .iter()
+            .map(|l| SiblingLibrarySummary {
+                library_id: l.library_id.as_str().to_string(),
+                display_code: display_code_for_library_id(l.library_id.as_str()),
+                is_connected: false,
+                has_placeholders: l.has_placeholders,
+            })
+            .collect();
+
+        let minted_create_library_id = if discovery.v2_libraries.is_empty() {
+            Some(self.mint_or_reuse_same_account_library_id(&opaque_account_id)?)
+        } else {
+            None
+        };
+
+        let inspection_handle = self.store_inspection(
+            &op_guard,
+            StoredInspection {
+                observed_token: Arc::clone(&live_token),
+                opaque_account_id: opaque_account_id.clone(),
+                v2_libraries: discovery.v2_libraries.clone(),
+                has_legacy_files: discovery.has_legacy_files,
+                minted_create_library_id: minted_create_library_id.clone(),
+                account_switch_from: account_switch_from.clone(),
+            },
+        )?;
+
+        // Whenever legacy files exist with NO v2 library yet (even on a brand-new
+        // clean Mac with zero local books!), offer recovery mode explicitly instead
+        // of silently falling into EmptyDestination!
+        if discovery.has_legacy_files
+            && discovery.v2_libraries.is_empty()
+            && target_library_id.is_none()
+        {
+            return Ok(CheckIcloudResult {
+                outcome: "choose_recovery_mode".to_string(),
+                inspection_handle,
+                libraries: lib_summaries,
+                has_legacy_files: discovery.has_legacy_files,
+                legacy_book_count: discovery.legacy_book_count,
+                missing_local_book_count: evidence.missing_local_book_ids.len(),
+                preview: None,
+            });
+        }
+
+        if discovery.v2_libraries.len() > 1 && target_library_id.is_none() {
+            return Ok(CheckIcloudResult {
+                outcome: "multiple_libraries".to_string(),
+                inspection_handle,
+                libraries: lib_summaries,
+                has_legacy_files: discovery.has_legacy_files,
+                legacy_book_count: discovery.legacy_book_count,
+                missing_local_book_count: evidence.missing_local_book_ids.len(),
+                preview: None,
+            });
+        }
+
+        // If BOTH legacy files AND an existing v2 library exist and user asked
+        // for recovery_only, still offer the choice between copy-back and sync.
+        if discovery.has_legacy_files
+            && mode_str == "recovery_only"
+            && target_library_id.is_none()
+        {
+            return Ok(CheckIcloudResult {
+                outcome: "choose_recovery_mode".to_string(),
+                inspection_handle,
+                libraries: lib_summaries,
+                has_legacy_files: discovery.has_legacy_files,
+                legacy_book_count: discovery.legacy_book_count,
+                missing_local_book_count: evidence.missing_local_book_ids.len(),
+                preview: None,
+            });
+        }
+
+        let (scenario, chosen_lib_id) = if let Some(ref explicit_lib) = target_library_id {
+            let parsed = LibraryId::parse(explicit_lib)
+                .map_err(|_| sync_err("invalid_library_id"))?;
+            let exists_remotely = discovery
+                .v2_libraries
+                .iter()
+                .any(|l| l.library_id == parsed);
+            if !exists_remotely {
+                // Never accept an arbitrary unlisted caller ID as a create target!
+                return Err(sync_err("invalid_library_id"));
+            }
+            (RecoveryScenario::JoinExistingV2, Some(parsed))
+        } else if let Some(single) = discovery.v2_libraries.first() {
+            (RecoveryScenario::JoinExistingV2, Some(single.library_id.clone()))
+        } else {
+            let fresh_lib = minted_create_library_id.unwrap_or_else(generate_new_library_id);
+            (RecoveryScenario::EmptyDestination, Some(fresh_lib))
+        };
+
+        let discovered_v2_ids: BTreeSet<String> = discovery
+            .v2_libraries
+            .iter()
+            .map(|l| l.library_id.as_str().to_string())
+            .collect();
+
+        let preview = self.build_preview_with_inspector(
+            &op_guard,
+            &inspector,
+            scenario,
+            &opaque_account_id,
+            chosen_lib_id,
+            None,
+            account_switch_from,
+            materialize_evicted,
+            discovered_v2_ids,
+            discovery.has_legacy_files,
+        )?;
+
+        Ok(CheckIcloudResult {
+            outcome: "preview_ready".to_string(),
+            inspection_handle,
+            libraries: lib_summaries,
+            has_legacy_files: discovery.has_legacy_files,
+            legacy_book_count: discovery.legacy_book_count,
+            missing_local_book_count: evidence.missing_local_book_ids.len(),
+            preview: Some(preview),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Explicit Read-Only Preview for Specific Scenario / Retry
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_sync(
+        &self,
+        scenario_raw: &str,
+        inspection_handle: Option<String>,
+        target_library_id: Option<String>,
+        explicit_baseline_id: Option<String>,
+        account_switch_approved: bool,
+        materialize_evicted: bool,
+    ) -> AppResult<SyncPreviewView> {
+        let backend = self.require_enabled_backend()?;
+        if self.sync_worker.is_active()
+            && self.sync_worker.status().state != WorkerState::PausedAccountMismatch
+        {
+            return Err(sync_err("worker_already_active"));
+        }
+        let op_guard = self.try_begin_exclusive_op()?;
+        let cancel = Arc::clone(&op_guard.cancel_flag);
+        let is_dev = self.resolve_is_dev_flag(&backend);
+
+        let scenario =
+            RecoveryScenario::parse(scenario_raw).map_err(|_| sync_err("invalid_scenario"))?;
+
+        // Validate caller-supplied inspection handle strictly: unknown or
+        // cancelled handles MUST fail closed (never silently fall back to fresh!).
+        let stored_insp = match inspection_handle.as_deref() {
+            Some(h) => {
+                let guard = self.inspections.lock().unwrap_or_else(|e| e.into_inner());
+                let s = guard.get(h).ok_or_else(|| sync_err("stale_preview"))?;
+                Some((
+                    Arc::clone(&s.observed_token),
+                    s.opaque_account_id.clone(),
+                    s.v2_libraries.clone(),
+                    s.has_legacy_files,
+                    s.minted_create_library_id.clone(),
+                    s.account_switch_from.clone(),
+                ))
+            }
+            None => None,
+        };
+
+        let ro_consent = IcloudConsent::read_only_discovery();
+        let resolved = self.resolve_and_gather(backend.as_ref(), is_dev, &ro_consent, &cancel)?;
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+            .ok_or_else(|| sync_err("account_signed_out"))?;
+
+        let (
+            opaque_account_id,
+            pinned_libs,
+            pinned_has_legacy,
+            pinned_minted_create,
+            mut account_switch_from,
+        ) = match stored_insp {
+            Some((tok, acct_id, libs, has_legacy, minted, switch_from)) => {
+                if !live_token.token_equals(tok.as_ref()) {
+                    return Err(sync_err("account_mismatch"));
+                }
+                (acct_id, Some(libs), Some(has_legacy), minted, switch_from)
+            }
+            None => {
+                let acct_id =
+                    self.resolve_opaque_account_id_read_only(backend.as_ref(), live_token.as_ref());
+                (acct_id, None, None, None, None)
+            }
+        };
+
+        if account_switch_from.is_none() && account_switch_approved {
+            if let Some(paused) = self.load_latest_paused_icloud_destination()? {
+                if paused.status == DestinationStatus::PausedAccountMismatch {
+                    account_switch_from = Some(paused.destination);
+                }
+            }
+        }
+        if !account_switch_approved {
+            account_switch_from = None;
+        }
+
+        let inspector = ReadOnlyIcloudInspector::new(
+            Arc::clone(&backend),
+            resolved,
+            Arc::clone(&live_token),
+            Arc::clone(&cancel),
+            DEFAULT_MIN_FREE_SPACE_BYTES,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let discovery = inspector
+            .discover_container(DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if !discovery.listing_complete {
+            return Err(sync_err("incomplete_discovery"));
+        }
+
+        let discovered_v2_ids: BTreeSet<String> = discovery
+            .v2_libraries
+            .iter()
+            .map(|l| l.library_id.as_str().to_string())
+            .collect();
+
+        // If previewing from an inspection handle, verify the discovered
+        // library set and legacy evidence haven't drifted since inspection!
+        if let Some(ref expected_libs) = pinned_libs {
+            let expected_ids: BTreeSet<String> = expected_libs
+                .iter()
+                .map(|l| l.library_id.as_str().to_string())
+                .collect();
+            if expected_ids != discovered_v2_ids
+                || pinned_has_legacy.is_some_and(|h| h != discovery.has_legacy_files)
+            {
+                return Err(sync_err("stale_preview"));
+            }
+        }
+
+        let chosen_lib_id = match scenario {
+            RecoveryScenario::LegacyLocalCopyBack => None,
+            RecoveryScenario::EmptyDestination => {
+                if target_library_id.is_some() {
+                    // Create IDs are ALWAYS minted by core, never chosen by renderer!
+                    return Err(sync_err("invalid_library_id"));
+                }
+                if !discovery.v2_libraries.is_empty() || discovery.has_legacy_files {
+                    return Err(sync_err("destination_not_empty"));
+                }
+                Some(match pinned_minted_create {
+                    Some(id) => id,
+                    None => self.mint_or_reuse_same_account_library_id(&opaque_account_id)?,
+                })
+            }
+            RecoveryScenario::JoinExistingV2 => {
+                if let Some(ref explicit_lib) = target_library_id {
+                    let parsed = LibraryId::parse(explicit_lib)
+                        .map_err(|_| sync_err("invalid_library_id"))?;
+                    if !discovery.v2_libraries.iter().any(|l| l.library_id == parsed) {
+                        return Err(sync_err("invalid_library_id"));
+                    }
+                    Some(parsed)
+                } else if discovery.v2_libraries.len() > 1 {
+                    return Err(sync_err("ambiguous_sibling_libraries"));
+                } else if let Some(single) = discovery.v2_libraries.first() {
+                    Some(single.library_id.clone())
+                } else {
+                    return Err(sync_err("remote_library_missing"));
+                }
+            }
+            RecoveryScenario::LegacyMigrateToV2 => {
+                if let Some(ref explicit_lib) = target_library_id {
+                    let parsed = LibraryId::parse(explicit_lib)
+                        .map_err(|_| sync_err("invalid_library_id"))?;
+                    let matches_discovered =
+                        discovery.v2_libraries.iter().any(|l| l.library_id == parsed);
+                    let matches_core_minted = discovery.v2_libraries.is_empty()
+                        && pinned_minted_create.as_ref() == Some(&parsed);
+                    if !matches_discovered && !matches_core_minted {
+                        return Err(sync_err("invalid_library_id"));
+                    }
+                    Some(parsed)
+                } else if discovery.v2_libraries.len() > 1 {
+                    return Err(sync_err("ambiguous_sibling_libraries"));
+                } else if let Some(single) = discovery.v2_libraries.first() {
+                    Some(single.library_id.clone())
+                } else {
+                    Some(match pinned_minted_create {
+                        Some(id) => id,
+                        None => self.mint_or_reuse_same_account_library_id(&opaque_account_id)?,
+                    })
+                }
+            }
+        };
+
+        let explicit_baseline = match explicit_baseline_id {
+            Some(ref raw) => {
+                Some(Sha256Digest::parse_canonical(raw).map_err(|_| sync_err("invalid_baseline"))?)
+            }
+            None => None,
+        };
+
+        self.build_preview_with_inspector(
+            &op_guard,
+            &inspector,
+            scenario,
+            &opaque_account_id,
+            chosen_lib_id,
+            explicit_baseline,
+            account_switch_from,
+            materialize_evicted,
+            discovered_v2_ids,
+            discovery.has_legacy_files,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_preview_with_inspector(
+        &self,
+        op_guard: &ExclusiveOpGuard,
+        inspector: &ReadOnlyIcloudInspector<SyncBackend>,
+        scenario: RecoveryScenario,
+        opaque_account_id: &str,
+        library_id: Option<LibraryId>,
+        explicit_baseline_selection: Option<Sha256Digest>,
+        account_switch_from: Option<DestinationKey>,
+        materialize_evicted: bool,
+        discovered_v2_library_ids: BTreeSet<String>,
+        discovered_has_legacy_files: bool,
+    ) -> AppResult<SyncPreviewView> {
+        let destination = if scenario.is_local_only() {
+            None
+        } else {
+            let lib = library_id.ok_or_else(|| sync_err("invalid_library_id"))?;
+            Some(
+                DestinationKey::new(ICLOUD_PROVIDER_NAME, opaque_account_id, lib)
+                    .map_err(|_| sync_err("invalid_destination"))?,
+            )
+        };
+
+        let request = PreviewRequest {
+            scenario,
+            destination: destination.clone(),
+            observed_account_id: (!scenario.is_local_only())
+                .then(|| opaque_account_id.to_string()),
+            protection_mode: if scenario.is_local_only() {
+                ProtectionMode::UnencryptedTestDraft
+            } else {
+                ProtectionMode::ProviderManaged
+            },
+            runtime_mode: if scenario.is_local_only() {
+                PublicationRuntimeMode::OfflineSimulator
+            } else {
+                PublicationRuntimeMode::Production
+            },
+            explicit_baseline_selection,
+        };
+
+        let uses_legacy_source = matches!(
+            scenario,
+            RecoveryScenario::LegacyLocalCopyBack | RecoveryScenario::LegacyMigrateToV2
+        );
+        // For normal v2 join when legacy files are also present, pass legacy
+        // source strictly for read-only subsequent-legacy-write detection
+        // (planner NEVER merges legacy books on JoinExistingV2!).
+        let audit_legacy_source =
+            scenario == RecoveryScenario::JoinExistingV2 && discovered_has_legacy_files;
+        let legacy_src = (uses_legacy_source || audit_legacy_source)
+            .then(|| inspector.legacy_source(materialize_evicted));
+        let ro_provider = destination
+            .as_ref()
+            .map(|d| inspector.read_only_provider(d.library_id.clone(), materialize_evicted));
+
+        let preview = preview_recovery_with_account_switch(
+            &self.db,
+            &request,
+            legacy_src
+                .as_ref()
+                .map(|s| s as &dyn crate::sync::recovery::LegacySource),
+            ro_provider.as_ref(),
+            account_switch_from.as_ref(),
+        )
+        .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+
+        let display_code = destination
+            .as_ref()
+            .map(|d| display_code_for_library_id(d.library_id.as_str()));
+        let allowed_decisions: BTreeMap<String, Vec<ConflictDecisionChoice>> = preview
+            .conflicts
+            .iter()
+            .filter(|c| c.requires_decision)
+            .map(|c| (c.conflict_id.clone(), c.allowed_choices.clone()))
+            .collect();
+
+        let target_library_is_new = !scenario.is_local_only()
+            && destination
+                .as_ref()
+                .is_some_and(|d| !discovered_v2_library_ids.contains(d.library_id.as_str()));
+
+        let preview_handle = format!("prev-{}", Uuid::new_v4());
+        let view = self.format_preview_view(
+            &preview_handle,
+            &preview,
+            display_code.clone(),
+            target_library_is_new,
+            account_switch_from.is_some(),
+        );
+
+        self.store_preview(
+            op_guard,
+            preview_handle,
+            StoredPreview {
+                request,
+                preview_fingerprint: preview.preview_fingerprint,
+                observed_token: Arc::clone(inspector.observed_token()),
+                account_switch_from,
+                allowed_decisions,
+                uses_legacy_source,
+                audit_legacy_source,
+                library_display_code: display_code,
+                discovered_v2_library_ids,
+                discovered_has_legacy_files,
+            },
+        )?;
+
+        Ok(view)
+    }
+
+    fn format_preview_view(
+        &self,
+        preview_handle: &str,
+        preview: &RecoveryPreview,
+        display_code: Option<String>,
+        target_library_is_new: bool,
+        account_switch_notice: bool,
+    ) -> SyncPreviewView {
+        let evidence = self.get_local_evidence_cached(true).ok();
+        let entity_lookup = self.load_local_entity_lookup();
+        let local_book_meta = &entity_lookup.books;
+
+        // Compute exact set-based local/remote/overlap counts and planned
+        // transfer counts (no zero-overlap bug on conflicts, no double counting!).
+        let local_books = preview.local_book_ids.len();
+        let remote_or_source_books = preview.source_or_remote_book_ids.len();
+        let in_both = preview
+            .local_book_ids
+            .intersection(&preview.source_or_remote_book_ids)
+            .count();
+        let total_books_after = if !preview.projected_preview.books.is_empty() {
+            preview.projected_preview.books.len()
+        } else {
+            let mut union: BTreeSet<&str> = preview
+                .local_book_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            union.extend(preview.source_or_remote_book_ids.iter().map(String::as_str));
+            for del in &preview.suppressed_deleted_book_ids {
+                union.remove(del.as_str());
+            }
+            union.len()
+        };
+        let readable_local_books = evidence
+            .as_ref()
+            .map(|e| e.readable_local_books)
+            .unwrap_or(0);
+        let missing_local_books = evidence
+            .as_ref()
+            .map(|e| e.missing_local_book_ids.len())
+            .unwrap_or(0);
+
+        let mut download_book_ids: BTreeSet<String> =
+            preview.books_to_add_locally.iter().cloned().collect();
+        for copy in &preview.planned_asset_copies {
+            match copy {
+                crate::sync::recovery::planner::PlannedAssetCopy::BookFromLegacy {
+                    book_id,
+                    ..
+                }
+                | crate::sync::recovery::planner::PlannedAssetCopy::BookFromRemote {
+                    book_id,
+                    ..
+                } => {
+                    download_book_ids.insert(book_id.clone());
+                }
+                _ => {}
+            }
+        }
+        let to_download = download_book_ids.len();
+
+        let to_upload = if preview.scenario.is_local_only() {
+            0
+        } else if preview.scenario == RecoveryScenario::LegacyMigrateToV2
+            && preview.will_publish_new_baseline
+        {
+            total_books_after
+        } else {
+            preview.books_to_upload_from_local.len()
+        };
+
+        let mut missing_originals: Vec<MissingOriginalItem> = Vec::new();
+        let mut seen_missing = BTreeSet::new();
+        let mut has_retryable_evicted_items = false;
+        let mut evicted_metadata_count = 0usize;
+        let mut evicted_cover_books: Vec<String> = Vec::new();
+
+        for item in &preview.unresolved {
+            match item {
+                UnresolvedItem::EvictedBookOriginal { book_id } => {
+                    has_retryable_evicted_items = true;
+                    if seen_missing.insert(book_id.clone()) {
+                        let (title, author) =
+                            lookup_book_title_author(book_id, preview, local_book_meta);
+                        missing_originals.push(MissingOriginalItem {
+                            book_id: book_id.clone(),
+                            title,
+                            author,
+                            status: "waiting".to_string(),
+                        });
+                    }
+                }
+                UnresolvedItem::MissingBookOriginal { book_id } => {
+                    if seen_missing.insert(book_id.clone()) {
+                        let (title, author) =
+                            lookup_book_title_author(book_id, preview, local_book_meta);
+                        missing_originals.push(MissingOriginalItem {
+                            book_id: book_id.clone(),
+                            title,
+                            author,
+                            status: "missing".to_string(),
+                        });
+                    }
+                }
+                UnresolvedItem::UnavailableBookOriginal { book_id, reason } => {
+                    let lower = reason.to_ascii_lowercase();
+                    let is_waiting = lower.contains("placeholder")
+                        || lower.contains("evicted")
+                        || lower.contains("downloading");
+                    if is_waiting {
+                        has_retryable_evicted_items = true;
+                    }
+                    if seen_missing.insert(book_id.clone()) {
+                        let (title, author) =
+                            lookup_book_title_author(book_id, preview, local_book_meta);
+                        missing_originals.push(MissingOriginalItem {
+                            book_id: book_id.clone(),
+                            title,
+                            author,
+                            status: if is_waiting { "waiting" } else { "unavailable" }.to_string(),
+                        });
+                    }
+                }
+                UnresolvedItem::EvictedLegacyMetadata { .. }
+                | UnresolvedItem::IncompleteSourceListing { .. } => {
+                    has_retryable_evicted_items = true;
+                    evicted_metadata_count += 1;
+                }
+                UnresolvedItem::EvictedCoverOriginal { book_id } => {
+                    has_retryable_evicted_items = true;
+                    let (title, _) =
+                        lookup_book_title_author(book_id, preview, local_book_meta);
+                    if !evicted_cover_books.contains(&title) {
+                        evicted_cover_books.push(title);
+                    }
+                }
+                UnresolvedItem::UnavailableCoverOriginal { book_id, reason } => {
+                    let lower = reason.to_ascii_lowercase();
+                    if lower.contains("placeholder")
+                        || lower.contains("evicted")
+                        || lower.contains("downloading")
+                    {
+                        has_retryable_evicted_items = true;
+                        let (title, _) =
+                            lookup_book_title_author(book_id, preview, local_book_meta);
+                        if !evicted_cover_books.contains(&title) {
+                            evicted_cover_books.push(title);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let conflicts: Vec<PreviewConflictItem> = preview
+            .conflicts
+            .iter()
+            .map(|c| format_conflict_item(c, preview, &entity_lookup))
+            .collect();
+
+        let mut blockers: Vec<PreviewBlockerItem> = preview
+            .blockers
+            .iter()
+            .map(|b| format_blocker_item(b, preview, &entity_lookup, &conflicts))
+            .collect();
+
+        if evicted_metadata_count > 0
+            && !blockers
+                .iter()
+                .any(|b| b.code == "evicted_metadata_waiting" || b.code == "unresolved_legacy_metadata")
+        {
+            blockers.push(PreviewBlockerItem {
+                code: "evicted_metadata_waiting".to_string(),
+                affected_items: Vec::new(),
+                candidate_ids: Vec::new(),
+                retryable: true,
+            });
+        }
+        if !evicted_cover_books.is_empty() {
+            blockers.push(PreviewBlockerItem {
+                code: "evicted_covers_waiting".to_string(),
+                affected_items: evicted_cover_books,
+                candidate_ids: Vec::new(),
+                retryable: true,
+            });
+        }
+
+        let sibling_libraries: Vec<SiblingLibrarySummary> = preview
+            .discovered_sibling_libraries
+            .iter()
+            .map(|id| SiblingLibrarySummary {
+                library_id: id.as_str().to_string(),
+                display_code: display_code_for_library_id(id.as_str()),
+                is_connected: false,
+                has_placeholders: false,
+            })
+            .collect();
+
+        let requires_upload_consent = !preview.scenario.is_local_only();
+
+        SyncPreviewView {
+            preview_handle: preview_handle.to_string(),
+            scenario: preview.scenario.as_str().to_string(),
+            library_id: preview
+                .destination
+                .as_ref()
+                .map(|d| d.library_id.as_str().to_string()),
+            library_display_code: display_code,
+            target_library_is_new,
+            requires_upload_consent,
+            disclosure_id: requires_upload_consent
+                .then(|| PROVIDER_MANAGED_DISCLOSURE_ID.to_string()),
+            counts: PreviewCountsView {
+                total_books_after,
+                local_books,
+                readable_local_books,
+                remote_or_source_books,
+                to_upload,
+                to_download,
+                in_both,
+                missing_local_books,
+                unavailable_originals: missing_originals.len(),
+                conflicts_requiring_decision: preview.counts.conflicts_requiring_decision,
+                stale_deleted_books_suppressed: preview.counts.stale_deleted_books_suppressed,
+                proven_local_unpublished_edits: preview.counts.proven_local_unpublished_edits,
+            },
+            can_commit: preview.can_commit,
+            already_migrated_repeat_join: preview.already_migrated_repeat_join,
+            will_publish_new_baseline: preview.will_publish_new_baseline,
+            missing_originals,
+            conflicts,
+            blockers,
+            subsequent_legacy_writes_count: preview.subsequent_legacy_writes.len(),
+            sibling_libraries,
+            account_switch_notice,
+            has_retryable_evicted_items,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Cancel Preview / Inspection
+    // -------------------------------------------------------------------------
+
+    pub fn cancel_preview(&self, preview_handle: Option<String>) -> AppResult<()> {
+        self.cancel_active_operations();
+        if let Some(handle) = preview_handle {
+            self.previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle);
+            self.inspections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle);
+        } else {
+            self.clear_cached_handles();
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Explicit Confirmation (Local-Only Copy-Back OR Consented v2 Sync)
+    // -------------------------------------------------------------------------
+
+    pub fn confirm_sync(
+        self: &Arc<Self>,
+        preview_handle: &str,
+        raw_decisions: HashMap<String, String>,
+        acknowledged_disclosure_id: Option<String>,
+        account_switch_confirmed: bool,
+    ) -> AppResult<ConfirmSyncResult> {
+        let backend = self.require_enabled_backend()?;
+        let op_guard = self.try_begin_exclusive_op()?;
+
+        // Consume handle atomically so stale/reused handles always fail closed!
+        let stored = {
+            let mut guard = self.previews.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .remove(preview_handle)
+                .ok_or_else(|| sync_err("invalid_preview_handle"))?
+        };
+
+        let decisions = parse_and_validate_decisions(&raw_decisions, &stored.allowed_decisions)?;
+        let cancel_flag = Arc::clone(&op_guard.cancel_flag);
+        let cancel_token = op_guard.cancel_token.clone();
+        let is_dev = self.resolve_is_dev_flag(&backend);
+        let space = self.space_provider();
+
+        // PATH A: Local-only copy-back — ZERO upload consent, ZERO cloud writes,
+        // ZERO destination binding, ZERO worker attached!
+        if stored.request.scenario.is_local_only() {
+            let ro_consent = IcloudConsent::read_only_discovery();
+            let resolved =
+                self.resolve_and_gather(backend.as_ref(), is_dev, &ro_consent, &cancel_flag)?;
+
+            if op_guard.is_cancelled() {
+                return Err(sync_err("cancelled"));
+            }
+
+            let live_token = backend
+                .current_account_token()
+                .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+                .ok_or_else(|| sync_err("account_signed_out"))?;
+            if !live_token.token_equals(stored.observed_token.as_ref()) {
+                return Err(sync_err("account_mismatch"));
+            }
+
+            let inspector = ReadOnlyIcloudInspector::new(
+                Arc::clone(&backend),
+                resolved,
+                Arc::clone(&stored.observed_token),
+                Arc::clone(&cancel_flag),
+                DEFAULT_MIN_FREE_SPACE_BYTES,
+            )
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+            // Revalidate whole container discovery before copying!
+            let discovery = inspector
+                .discover_container(DEFAULT_PROBE_TIMEOUT)
+                .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+            if !discovery.listing_complete {
+                return Err(sync_err("incomplete_discovery"));
+            }
+            let current_v2_ids: BTreeSet<String> = discovery
+                .v2_libraries
+                .iter()
+                .map(|l| l.library_id.as_str().to_string())
+                .collect();
+            if current_v2_ids != stored.discovered_v2_library_ids
+                || discovery.has_legacy_files != stored.discovered_has_legacy_files
+            {
+                return Err(sync_err("stale_preview"));
+            }
+
+            if op_guard.is_cancelled() {
+                return Err(sync_err("cancelled"));
+            }
+
+            let legacy_source = inspector.legacy_source(true);
+
+            let confirmation = RecoveryConfirmation {
+                request: stored.request,
+                expected_preview_fingerprint: stored.preview_fingerprint,
+                decisions,
+                publish_approved: false,
+                now_ms: None,
+            };
+
+            let report = commit_recovery_with_account_switch::<
+                crate::sync::icloud::ReadOnlyIcloudProvider<SyncBackend>,
+            >(
+                &self.db,
+                &confirmation,
+                Some(&legacy_source),
+                None,
+                None,
+                &cancel_token,
+                space.as_ref(),
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+
+            self.invalidate_evidence_cache();
+            let evidence = self.get_local_evidence_cached(true).ok();
+            self.emit_library_refresh_all_books();
+            self.emit_status_changed();
+
+            return Ok(ConfirmSyncResult {
+                run_id: report.run_id,
+                scenario: report.scenario.as_str().to_string(),
+                phase: report.phase.as_str().to_string(),
+                library_id: None,
+                library_display_code: None,
+                books_copied_locally: report.books_staged_locally,
+                total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+                awaiting_remote_confirmation: false,
+                has_verified_backup: true,
+            });
+        }
+
+        // PATH B: v2 Sync (EmptyDestination, JoinExistingV2, LegacyMigrateToV2)
+        // Enforce mandatory pre-upload disclosure acknowledgement BEFORE ANY
+        // upload consent synthesis or writable provider creation!
+        let disclosure = acknowledged_disclosure_id
+            .as_deref()
+            .ok_or_else(|| sync_err("disclosure_not_acknowledged"))?;
+        let upload_consent = IcloudConsent::for_provider_managed_sync(disclosure)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let dest = stored
+            .request
+            .destination
+            .clone()
+            .ok_or_else(|| sync_err("invalid_destination"))?;
+
+        // Fail closed on cross-destination single-library history conflicts
+        // BEFORE stopping any worker, resolving iCloud, saving secrets, or
+        // mutating SQLite!
+        self.verify_destination_isolation(&dest)?;
+
+        if let Some(ref prev_dest) = stored.account_switch_from {
+            if !account_switch_confirmed {
+                return Err(sync_err("account_switch_confirmation_required"));
+            }
+            let _switch_confirm = AccountSwitchConfirmation::new(
+                prev_dest.account_id.clone(),
+                Arc::clone(&stored.observed_token),
+                dest.library_id.clone(),
+                disclosure,
+            )
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+            if self.sync_worker.is_active()
+                && self.sync_worker.status().state == WorkerState::PausedAccountMismatch
+                && self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut
+            {
+                return Err(sync_err("worker_stop_timeout"));
+            }
+        }
+
+        if self.sync_worker.is_active() {
+            return Err(sync_err("worker_already_active"));
+        }
+
+        let resolved =
+            self.resolve_and_gather(backend.as_ref(), is_dev, &upload_consent, &cancel_flag)?;
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        // Re-verify live account matches the exact previewed token via native `token_equals`.
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+            .ok_or_else(|| sync_err("account_signed_out"))?;
+        if !live_token.token_equals(stored.observed_token.as_ref()) {
+            return Err(sync_err("account_mismatch"));
+        }
+
+        // Revalidate WHOLE container discovery set BEFORE persisting consent or
+        // writing a single cloud byte (blocks concurrent sibling creation!).
+        let recheck_inspector = ReadOnlyIcloudInspector::new(
+            Arc::clone(&backend),
+            resolved.clone(),
+            Arc::clone(&stored.observed_token),
+            Arc::clone(&cancel_flag),
+            DEFAULT_MIN_FREE_SPACE_BYTES,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        let recheck_discovery = recheck_inspector
+            .discover_container(DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if !recheck_discovery.listing_complete {
+            return Err(sync_err("incomplete_discovery"));
+        }
+        let current_v2_ids: BTreeSet<String> = recheck_discovery
+            .v2_libraries
+            .iter()
+            .map(|l| l.library_id.as_str().to_string())
+            .collect();
+        if current_v2_ids != stored.discovered_v2_library_ids
+            || recheck_discovery.has_legacy_files != stored.discovered_has_legacy_files
+        {
+            return Err(sync_err("stale_preview"));
+        }
+        if stored.request.scenario == RecoveryScenario::EmptyDestination
+            && (!current_v2_ids.is_empty() || recheck_discovery.has_legacy_files)
+        {
+            return Err(sync_err("stale_preview"));
+        }
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let legacy_source = if stored.uses_legacy_source {
+            Some(recheck_inspector.legacy_source(true))
+        } else if stored.audit_legacy_source {
+            // Audit-only recheck on normal v2 join: strictly read-only without
+            // triggering materialization of unused legacy book originals!
+            Some(recheck_inspector.legacy_source(false))
+        } else {
+            None
+        };
+
+        let mut provider = IcloudProvider::new(
+            Arc::clone(&backend),
+            resolved,
+            dest.library_id.clone(),
+            Arc::clone(&stored.observed_token),
+            self.staging_dir(),
+            IcloudProviderConfig::default(),
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let live_observer = LiveIcloudAccountObserver {
+            backend: Arc::clone(&backend),
+            expected_token: Arc::clone(&stored.observed_token),
+            expected_opaque_account_id: dest.account_id.clone(),
+        };
+
+        let token_was_preexisting = self
+            .secrets
+            .get(&format!("{SECRET_ACCOUNT_TOKEN_PREFIX}{}", dest.account_id))
+            .is_some();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        save_bound_account_token(
+            &self.secrets,
+            &dest.account_id,
+            stored.observed_token.as_ref(),
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        save_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+            disclosure,
+            now_ms,
+        )
+        .map_err(|e| {
+            if !token_was_preexisting {
+                delete_account_token_secret(&self.secrets, &dest.account_id);
+            }
+            sync_err(map_icloud_err_code(&e))
+        })?;
+
+        if op_guard.is_cancelled() {
+            let _ = delete_persisted_sync_consent(&self.secrets, &dest);
+            if !token_was_preexisting {
+                delete_account_token_secret(&self.secrets, &dest.account_id);
+            }
+            return Err(sync_err("cancelled"));
+        }
+
+        let confirmation = RecoveryConfirmation {
+            request: stored.request,
+            expected_preview_fingerprint: stored.preview_fingerprint,
+            decisions,
+            publish_approved: true,
+            now_ms: Some(now_ms),
+        };
+
+        let commit_res = commit_recovery_with_account_switch(
+            &self.db,
+            &confirmation,
+            legacy_source
+                .as_ref()
+                .map(|s| s as &dyn crate::sync::recovery::LegacySource),
+            Some(&mut provider),
+            Some(&live_observer),
+            &cancel_token,
+            space.as_ref(),
+            None,
+            None,
+            stored.account_switch_from.as_ref(),
+        );
+
+        let report = match commit_res {
+            Ok(r) => r,
+            Err(err) => {
+                let err_code = map_recovery_err_code(&err);
+                let still_bound = load_active_destination(&self.db)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| a.destination == dest);
+                if !still_bound {
+                    let _ = delete_persisted_sync_consent(&self.secrets, &dest);
+                    // Only remove a newly saved opaque account token when we
+                    // positively confirm NO matching destination (including
+                    // inactive paused/disconnected rows) or recovery run
+                    // remains in SQLite; otherwise keep the opaque identity
+                    // mapping so same-account retry after post-commit sign-out
+                    // can recognize its own account & library cleanly!
+                    let has_persisted_account_row = self
+                        .account_has_any_persisted_destination_or_run(&dest.account_id)
+                        .unwrap_or(true);
+                    if !token_was_preexisting && !has_persisted_account_row {
+                        delete_account_token_secret(&self.secrets, &dest.account_id);
+                    }
+                } else {
+                    *self
+                        .startup_error_code
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err_code.to_string());
+                    *self
+                        .pending_pub_pause_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err_code.to_string());
+                }
+                self.invalidate_evidence_cache();
+                // Always refresh library + status on error because a failed
+                // first PUT or post-commit cancellation may have committed
+                // local rows and preserved a guarded rollback backup!
+                self.emit_library_refresh_all_books();
+                self.emit_status_changed();
+                return Err(sync_err(err_code));
+            }
+        };
+
+        // Keep ONE publication owner through pending recovery:
+        // Attach `SyncWorker` ONLY when M5a's run reached `Completed` AND this
+        // operation was NOT cancelled/disconnected concurrently! When `phase ==
+        // Publishing`, M5a `resume_recovery` owns finalization; capture any
+        // sibling/pause reason from `reconcile_report` and schedule a single,
+        // cancellable background follow-up if confirmation is still pending.
+        let mut schedule_followup_dest: Option<DestinationKey> = None;
+        if report.phase == RecoveryRunPhase::Completed
+            && !report.awaiting_remote_confirmation
+            && !op_guard.is_cancelled()
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            self.clear_pending_pub_pause_state();
+            if let Some(binding_token) = report.binding_token.clone() {
+                if !self.sync_worker.is_active() {
+                    if let Err(err) = self.sync_worker.attach(
+                        binding_token,
+                        PublicationRuntimeMode::Production,
+                        &upload_consent,
+                        provider,
+                        self.worker_config(),
+                    ) {
+                        *self
+                            .startup_error_code
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(map_icloud_err_code(&err).to_string());
+                    } else {
+                        *self
+                            .startup_error_code
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                }
+            }
+        } else if report.phase == RecoveryRunPhase::Publishing
+            && !op_guard.is_cancelled()
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            let paused_needs_user = report
+                .reconcile_report
+                .as_ref()
+                .is_some_and(|rec| self.record_reconcile_pause_state(rec));
+            if !paused_needs_user {
+                schedule_followup_dest = Some(dest.clone());
+            }
+        }
+
+        // Keep refresh + status callbacks strictly UNDER `op_guard` (gated on
+        // cancellation) so disconnect/reset teardown never finishes ahead of
+        // late callbacks from this confirm!
+        self.invalidate_evidence_cache();
+        let evidence = self.get_local_evidence_cached(true).ok();
+        let was_cancelled = op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire);
+        if !was_cancelled {
+            self.emit_library_refresh_all_books();
+            self.emit_status_changed();
+        }
+
+        drop(op_guard);
+        if !was_cancelled {
+            if let Some(followup_dest) = schedule_followup_dest {
+                self.schedule_pending_publication_followup(followup_dest);
+            }
+        }
+
+        Ok(ConfirmSyncResult {
+            run_id: report.run_id,
+            scenario: report.scenario.as_str().to_string(),
+            phase: report.phase.as_str().to_string(),
+            library_id: Some(dest.library_id.as_str().to_string()),
+            library_display_code: stored.library_display_code,
+            books_copied_locally: report.books_staged_locally,
+            total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+            awaiting_remote_confirmation: report.awaiting_remote_confirmation,
+            has_verified_backup: true,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Manual Sync, Retry, Per-Book Retry, Same-Account Resume
+    // -------------------------------------------------------------------------
+
+    pub fn sync_now(self: &Arc<Self>) -> AppResult<LibrarySyncStatusSnapshot> {
+        let _backend = self.require_enabled_backend()?;
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+        let _ = load_recovery_runs(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        if self.sync_worker.is_active() {
+            let st = self.sync_worker.status();
+            if st.state == WorkerState::PausedAccountMismatch {
+                return self.resume_same_account();
+            }
+            let _op_guard = self.try_begin_exclusive_op()?;
+            if self.has_rolling_back_run()? {
+                return Err(sync_err("recovery_rollback_in_progress"));
+            }
+            let _ =
+                load_recovery_runs(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+            if let Ok(Some(active)) = load_active_destination(&self.db) {
+                self.verify_destination_isolation(&active.destination)?;
+            }
+            if self.sync_worker.is_active() {
+                self.sync_worker.trigger_manual_sync();
+                let _ = self.sync_worker.flush_now(Duration::from_secs(5), false);
+            }
+            self.invalidate_evidence_cache();
+            return self.get_status();
+        }
+        self.try_attach_or_resume_active_destination(false)?;
+        self.invalidate_evidence_cache();
+        self.get_status()
+    }
+
+    pub fn retry_sync(self: &Arc<Self>) -> AppResult<LibrarySyncStatusSnapshot> {
+        let _backend = self.require_enabled_backend()?;
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+        let _ = load_recovery_runs(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        if self.sync_worker.is_active() {
+            let st = self.sync_worker.status();
+            if st.state == WorkerState::PausedAccountMismatch {
+                return self.resume_same_account();
+            }
+            let _op_guard = self.try_begin_exclusive_op()?;
+            if self.has_rolling_back_run()? {
+                return Err(sync_err("recovery_rollback_in_progress"));
+            }
+            let _ =
+                load_recovery_runs(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+            if let Ok(Some(active)) = load_active_destination(&self.db) {
+                self.verify_destination_isolation(&active.destination)?;
+                let tok = BindingToken {
+                    destination: active.destination,
+                    binding_epoch: active.binding_epoch,
+                };
+                let _ =
+                    retry_all_downloads(&self.db, &tok, PublicationRuntimeMode::Production, true);
+            }
+            if self.sync_worker.is_active() {
+                self.sync_worker.trigger_manual_retry();
+                let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
+            }
+            self.invalidate_evidence_cache();
+            return self.get_status();
+        }
+        self.try_attach_or_resume_active_destination(true)?;
+        self.invalidate_evidence_cache();
+        self.get_status()
+    }
+
+    pub fn retry_book_download(
+        self: &Arc<Self>,
+        book_id: &str,
+    ) -> AppResult<LibrarySyncStatusSnapshot> {
+        let _backend = self.require_enabled_backend()?;
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+        let _ = load_recovery_runs(&self.db).map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        if self.sync_worker.is_active() {
+            let _op_guard = self.try_begin_exclusive_op()?;
+            let active = load_active_destination(&self.db)
+                .map_err(|_| sync_err("destination_not_bound"))?
+                .ok_or_else(|| sync_err("destination_not_bound"))?;
+            self.verify_destination_isolation(&active.destination)?;
+            let tok = BindingToken {
+                destination: active.destination,
+                binding_epoch: active.binding_epoch,
+            };
+            let _ = retry_download(
+                &self.db,
+                &tok,
+                PublicationRuntimeMode::Production,
+                book_id,
+                AssetKind::BookFile,
+            );
+            let _ = retry_download(
+                &self.db,
+                &tok,
+                PublicationRuntimeMode::Production,
+                book_id,
+                AssetKind::Cover,
+            );
+            if self.sync_worker.is_active() {
+                self.sync_worker.trigger_manual_retry();
+                let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
+            }
+            self.invalidate_evidence_cache();
+            return self.get_status();
+        }
+        {
+            let _op_guard = self.try_begin_exclusive_op()?;
+            let active = load_active_destination(&self.db)
+                .map_err(|_| sync_err("destination_not_bound"))?
+                .ok_or_else(|| sync_err("destination_not_bound"))?;
+            self.verify_destination_isolation(&active.destination)?;
+            let tok = BindingToken {
+                destination: active.destination,
+                binding_epoch: active.binding_epoch,
+            };
+            let _ = retry_download(
+                &self.db,
+                &tok,
+                PublicationRuntimeMode::Production,
+                book_id,
+                AssetKind::BookFile,
+            );
+            let _ = retry_download(
+                &self.db,
+                &tok,
+                PublicationRuntimeMode::Production,
+                book_id,
+                AssetKind::Cover,
+            );
+        }
+        self.try_attach_or_resume_active_destination(true)?;
+        self.invalidate_evidence_cache();
+        self.get_status()
+    }
+
+    pub fn resume_same_account(self: &Arc<Self>) -> AppResult<LibrarySyncStatusSnapshot> {
+        let backend = self.require_enabled_backend()?;
+        let op_guard = self.try_begin_exclusive_op()?;
+
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+
+        // Validate paused row, unfinished setup gate, and persisted consent
+        // BEFORE resolving or stopping any worker!
+        let paused = self
+            .load_latest_paused_icloud_destination()?
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        if paused.status != DestinationStatus::PausedAccountMismatch {
+            return Err(sync_err("destination_not_paused"));
+        }
+        self.verify_destination_isolation(&paused.destination)?;
+        if self.destination_has_unfinished_cancelled_setup(&paused.destination)? {
+            // Cancelled unfinished setup (e.g., failed first baseline PUT +
+            // sign-out) MUST NOT reactivate the ordinary worker without
+            // confirmed disconnect + fresh preview & explicit re-approval!
+            return Err(sync_err("reapproval_required"));
+        }
+        let consent = verify_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &paused.destination,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        // Resolve & gather FIRST (using verified consent) so a cold native
+        // macOS backend authorizes container access BEFORE reading
+        // `current_account_token()`!
+        let is_dev = self.resolve_is_dev_flag(&backend);
+        let resolved =
+            self.resolve_and_gather(backend.as_ref(), is_dev, &consent, &op_guard.cancel_flag)?;
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let bound_token_check = load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &paused.destination.account_id,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+            .ok_or_else(|| sync_err("account_signed_out"))?;
+        if !live_token.token_equals(bound_token_check.as_ref()) {
+            return Err(sync_err("account_mismatch"));
+        }
+
+        if self.sync_worker.is_active()
+            && self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut
+        {
+            return Err(sync_err("worker_stop_timeout"));
+        }
+
+        let binding_token = resume_icloud_if_same_account(
+            &self.db,
+            &self.secrets,
+            backend.as_ref(),
+            &paused.destination,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        // If the resumed destination still has a pending M5a `Publishing` run,
+        // finalize it via M5a FIRST before attaching `SyncWorker`!
+        let active_after = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        let dest_for_followup = active_after.destination.clone();
+        match self.finalize_pending_publication_if_needed(
+            &backend,
+            &active_after,
+            &consent,
+            &op_guard,
+        )? {
+            FinalizationOutcome::Completed => {}
+            FinalizationOutcome::StillPending => {
+                *self
+                    .startup_error_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let cancelled =
+                    op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire);
+                if !cancelled {
+                    self.emit_status_changed();
+                }
+                drop(op_guard);
+                if !cancelled {
+                    self.schedule_pending_publication_followup(dest_for_followup);
+                }
+                return self.get_status();
+            }
+            FinalizationOutcome::PausedNeedsUser => {
+                if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+                    self.emit_status_changed();
+                }
+                return self.get_status();
+            }
+        }
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let resolved_for_worker =
+            self.resolve_and_gather(backend.as_ref(), is_dev, &consent, &op_guard.cancel_flag)?;
+        let bound_token = load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &binding_token.destination.account_id,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let provider = IcloudProvider::new(
+            Arc::clone(&backend),
+            resolved_for_worker,
+            binding_token.destination.library_id.clone(),
+            bound_token,
+            self.staging_dir(),
+            IcloudProviderConfig::default(),
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        // Drop `resolved` from earlier check (explicitly superseded by `resolved_for_worker`).
+        drop(resolved);
+
+        if op_guard.is_cancelled() {
+            return Err(sync_err("cancelled"));
+        }
+
+        let mut cfg = self.worker_config();
+        cfg.run_launch_pass = false;
+        self.sync_worker
+            .attach(
+                binding_token,
+                PublicationRuntimeMode::Production,
+                &consent,
+                provider,
+                cfg,
+            )
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        self.clear_pending_pub_pause_state();
+        *self
+            .startup_error_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
+        self.invalidate_evidence_cache();
+        if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+            self.emit_status_changed();
+        }
+        self.get_status()
+    }
+
+    fn try_attach_or_resume_active_destination(
+        self: &Arc<Self>,
+        force_retry: bool,
+    ) -> AppResult<()> {
+        // Acquire exclusive op guard BEFORE trusting cached paused/active
+        // destination or persisted consent so teardown can never race!
+        let op_guard = self.try_begin_exclusive_op()?;
+        if self.has_rolling_back_run()? {
+            return Err(sync_err("recovery_rollback_in_progress"));
+        }
+        if let Some(paused) = self.load_latest_paused_icloud_destination()? {
+            if paused.status == DestinationStatus::PausedAccountMismatch {
+                drop(op_guard);
+                let _ = self.resume_same_account()?;
+                return Ok(());
+            }
+        }
+        let Some(active) = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .filter(|d| d.destination.provider == ICLOUD_PROVIDER_NAME)
+        else {
+            return Err(sync_err("destination_not_bound"));
+        };
+        // Verify destination isolation & recovery run inventory BEFORE attaching!
+        self.verify_destination_isolation(&active.destination)?;
+        let _ = self.find_pending_publication_run(&active.destination)?;
+        if force_retry {
+            let tok = BindingToken {
+                destination: active.destination.clone(),
+                binding_epoch: active.binding_epoch,
+            };
+            let _ = retry_all_downloads(&self.db, &tok, PublicationRuntimeMode::Production, true);
+        }
+        let consent = verify_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &active.destination,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let dest_for_followup = active.destination.clone();
+        let outcome =
+            self.resume_confirmed_destination_blocking(active, consent, false, &op_guard, true);
+        drop(op_guard);
+        if outcome == FinalizationOutcome::StillPending {
+            self.schedule_pending_publication_followup(dest_for_followup);
+        }
+        if self.sync_worker.is_active() {
+            let _ = self
+                .sync_worker
+                .flush_now(Duration::from_secs(5), force_retry);
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Safe Disconnect (keeps local books/edits/history, leaves iCloud intact)
+    // -------------------------------------------------------------------------
+
+    pub fn disconnect(&self) -> AppResult<LibrarySyncStatusSnapshot> {
+        let _backend = self.require_enabled_backend()?;
+
+        // Reserve teardown slot, cancel pending follow-up and in-flight work,
+        // wait boundedly until active ops unwind, and keep teardown reserved
+        // until disconnect finishes!
+        let (_teardown_guard, _) =
+            self.begin_teardown_and_wait_for_active_ops(DEFAULT_SHUTDOWN_TIMEOUT)?;
+
+        let active_before = load_active_destination(&self.db)
+            .map_err(|_| sync_err("disconnect_failed"))?
+            .filter(|d| d.destination.provider == ICLOUD_PROVIDER_NAME);
+        let paused_before = self
+            .load_latest_paused_icloud_destination()
+            .map_err(|_| sync_err("disconnect_failed"))?;
+
+        // Stop & disconnect active worker FIRST (propagating errors, timeouts,
+        // AND checking lingering threads from any earlier timed-out stop!).
+        let stop_outcome = self
+            .sync_worker
+            .disconnect(DEFAULT_SHUTDOWN_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if stop_outcome == ShutdownOutcome::TimedOut || self.sync_worker.has_lingering_runtime() {
+            return Err(sync_err("worker_stop_timeout"));
+        }
+
+        // Persist SQLite disconnection if the worker hadn't already persisted it,
+        // close any in-progress Publishing run for that destination (so restart
+        // doesn't demand revoked consent while local data & separate history
+        // remain intact), and revoke consent.
+        if let Some(ref dest) = active_before {
+            let still_active = load_active_destination(&self.db)
+                .map_err(|_| sync_err("disconnect_failed"))?
+                .is_some_and(|a| a.destination == dest.destination);
+            if still_active {
+                let tok = BindingToken {
+                    destination: dest.destination.clone(),
+                    binding_epoch: dest.binding_epoch,
+                };
+                disconnect_destination(&self.db, &tok)
+                    .map_err(|_| sync_err("disconnect_failed"))?;
+            }
+            mark_pending_publication_cancelled_on_disconnect(&self.db, &dest.destination)
+                .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+            delete_persisted_sync_consent(&self.secrets, &dest.destination)?;
+        }
+        if let Some(ref paused) = paused_before {
+            let now = chrono::Utc::now().timestamp_millis();
+            {
+                let mut conn = self
+                    .db
+                    .conn
+                    .lock()
+                    .map_err(|_| sync_err("disconnect_failed"))?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|_| sync_err("disconnect_failed"))?;
+                tx.execute(
+                    "UPDATE sync_destinations
+                     SET status = 'disconnected', is_active = 0, pause_reason = NULL, updated_at = ?1
+                     WHERE provider = ?2 AND account_id = ?3 AND library_id = ?4",
+                    params![
+                        now,
+                        paused.destination.provider,
+                        paused.destination.account_id,
+                        paused.destination.library_id.as_str(),
+                    ],
+                )
+                .map_err(|_| sync_err("disconnect_failed"))?;
+                tx.execute(
+                    "UPDATE sync_local_state
+                     SET capture_state = 'disconnected', updated_at = ?1
+                     WHERE id = 1 AND capture_state = 'active'",
+                    params![now],
+                )
+                .map_err(|_| sync_err("disconnect_failed"))?;
+                tx.commit().map_err(|_| sync_err("disconnect_failed"))?;
+            }
+            mark_pending_publication_cancelled_on_disconnect(&self.db, &paused.destination)
+                .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+            delete_persisted_sync_consent(&self.secrets, &paused.destination)?;
+        }
+
+        self.clear_pending_pub_pause_state();
+        *self
+            .startup_error_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.boot_resume_started.store(false, Ordering::Release);
+        self.clear_cached_handles();
+        self.invalidate_evidence_cache();
+        self.emit_status_changed();
+        self.get_status()
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Interrupted Recovery Resume, Guarded Rollback, Cancel
+    // -------------------------------------------------------------------------
+
+    /// Shared guarded local rollback execution used by BOTH `rollback_recovery`
+    /// and `resume_recovery_run` (when an interrupted `RollingBack` disk
+    /// journal is active). Runs ZERO provider access; on stale rejection after
+    /// an interrupted `BeforeDbRestore` rollback, `rollback_recovery_run` resets
+    /// the disk journal back to its pre-rollback phase and we invalidate cached
+    /// evidence + emit a status refresh so sync is never wedged in `rolling_back`.
+    fn execute_guarded_local_rollback(
+        &self,
+        run_id: &str,
+        target_dest: Option<DestinationKey>,
+        previous_phase: Option<RecoveryRunPhase>,
+        op_guard: &ExclusiveOpGuard,
+    ) -> AppResult<RecoveryActionResult> {
+        self.cancel_pending_pub_followup();
+        self.clear_cached_handles();
+        if self.sync_worker.is_active()
+            && self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut
+        {
+            return Err(sync_err("worker_stop_timeout"));
+        }
+        if self.sync_worker.has_lingering_runtime() {
+            return Err(sync_err("worker_stop_timeout"));
+        }
+
+        let rb_report = match rollback_recovery_run(&self.db, run_id) {
+            Ok(rep) => rep,
+            Err(err) => {
+                // Always invalidate evidence & notify UI when rollback rejects
+                // (e.g. stale interrupted `BeforeDbRestore` journal reset back
+                // to its pre-rollback SQLite phase by `rollback_recovery_run`).
+                self.invalidate_evidence_cache();
+                if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+                    self.emit_status_changed();
+                }
+                return Err(sync_err(map_recovery_err_code(&err)));
+            }
+        };
+
+        if let Some(ref dest) = target_dest {
+            delete_persisted_sync_consent(&self.secrets, dest)?;
+        }
+        self.clear_pending_pub_pause_state();
+        self.boot_resume_started.store(false, Ordering::Release);
+        self.invalidate_evidence_cache();
+        let evidence = self.get_local_evidence_cached(true).ok();
+        if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+            self.emit_library_refresh_all_books();
+            self.emit_status_changed();
+        }
+        Ok(RecoveryActionResult {
+            run_id: rb_report.run_id,
+            previous_phase: previous_phase.map(|p| p.as_str().to_string()),
+            final_phase: RecoveryRunPhase::RolledBack.as_str().to_string(),
+            restored_from_rollback: true,
+            restored_file_count: rb_report.restored_file_count,
+            removed_new_file_count: rb_report.removed_new_file_count,
+            total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+        })
+    }
+
+    pub fn resume_recovery_run(
+        self: &Arc<Self>,
+        run_id: &str,
+    ) -> AppResult<RecoveryActionResult> {
+        let backend = self.require_enabled_backend()?;
+        let op_guard = self.try_begin_exclusive_op()?;
+
+        // Validate canonical run ID, contained non-symlink run directory,
+        // matching journal ID, and authoritative effective phase (where a disk
+        // `RollingBack` journal ALWAYS takes precedence over DB) FIRST!
+        let (maybe_rec, effective_phase) =
+            self.validate_recovery_run_for_action(run_id, RecoveryActionKind::Resume)?;
+
+        // Route interrupted `RollingBack` directly through the shared guarded
+        // local rollback path (skipping read-only precheck so stale
+        // `BeforeDbRestore` journals reset cleanly out of `RollingBack`!).
+        if effective_phase == RecoveryRunPhase::RollingBack {
+            let target_dest = maybe_rec.as_ref().and_then(|r| {
+                let p = r.provider.as_ref()?;
+                let a = r.account_id.as_ref()?;
+                let l = LibraryId::parse(r.library_id.as_deref()?).ok()?;
+                DestinationKey::new(p, a, l).ok()
+            });
+            return self.execute_guarded_local_rollback(
+                run_id,
+                target_dest,
+                Some(RecoveryRunPhase::RollingBack),
+                &op_guard,
+            );
+        }
+
+        let needs_provider = maybe_rec.as_ref().is_some_and(|r| {
+            !r.scenario.is_local_only()
+                && matches!(
+                    effective_phase,
+                    RecoveryRunPhase::DbCommitted | RecoveryRunPhase::Publishing
+                )
+        });
+
+        let mut schedule_followup_dest: Option<DestinationKey> = None;
+
+        let report = if needs_provider {
+            let rec = maybe_rec.as_ref().expect("checked");
+            let account_id = rec
+                .account_id
+                .clone()
+                .ok_or_else(|| sync_err("destination_not_bound"))?;
+            let lib_raw = rec
+                .library_id
+                .clone()
+                .ok_or_else(|| sync_err("invalid_library_id"))?;
+            let library_id =
+                LibraryId::parse(&lib_raw).map_err(|_| sync_err("invalid_library_id"))?;
+            let dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, account_id.clone(), library_id)
+                .map_err(|_| sync_err("invalid_destination"))?;
+
+            let consent = verify_persisted_sync_consent(
+                &self.secrets,
+                &self.device.device_uuid,
+                &dest,
+            )
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+            // Resolve & gather FIRST (using verified consent) so a cold native
+            // macOS backend authorizes container access BEFORE reading
+            // `current_account_token()`!
+            let is_dev = self.resolve_is_dev_flag(&backend);
+            let resolved = self.resolve_and_gather(
+                backend.as_ref(),
+                is_dev,
+                &consent,
+                &op_guard.cancel_flag,
+            )?;
+
+            if op_guard.is_cancelled() {
+                return Err(sync_err("cancelled"));
+            }
+
+            let bound_token =
+                load_bound_account_token(&self.secrets, backend.as_ref(), &account_id)
+                    .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+            let live_token = backend
+                .current_account_token()
+                .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+            let observed_id = match live_token {
+                Some(ref live) if live.token_equals(bound_token.as_ref()) => {
+                    Some(account_id.as_str())
+                }
+                Some(_) => Some("icloud-unmatched-account"),
+                None => None,
+            };
+
+            if op_guard.is_cancelled() {
+                return Err(sync_err("cancelled"));
+            }
+
+            // Route account sign-out / swap directly to M5a's durable no-provider
+            // pause path BEFORE constructing `IcloudProvider`! Handle the actual
+            // Result (Ok or Err) cleanly without panicking on Ok(Cancelled) and
+            // propagating any durable pause persistence failure!
+            if observed_id != Some(account_id.as_str()) {
+                drop(resolved);
+                match resume_recovery_cancellable::<
+                    crate::sync::icloud::ReadOnlyIcloudProvider<SyncBackend>,
+                >(
+                    &self.db,
+                    run_id,
+                    None,
+                    PublicationRuntimeMode::Production,
+                    observed_id,
+                    Some(&op_guard.cancel_token),
+                    None,
+                ) {
+                    Ok(rep) => {
+                        self.clear_pending_pub_pause_state();
+                        self.invalidate_evidence_cache();
+                        let evidence = self.get_local_evidence_cached(true).ok();
+                        if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+                            self.emit_library_refresh_all_books();
+                            self.emit_status_changed();
+                        }
+                        return Ok(RecoveryActionResult {
+                            run_id: rep.run_id,
+                            previous_phase: Some(rep.previous_phase.as_str().to_string()),
+                            final_phase: rep.final_phase.as_str().to_string(),
+                            restored_from_rollback: rep.restored_from_rollback,
+                            restored_file_count: 0,
+                            removed_new_file_count: 0,
+                            total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+                        });
+                    }
+                    Err(err) => {
+                        self.clear_pending_pub_pause_state();
+                        self.invalidate_evidence_cache();
+                        if !op_guard.is_cancelled() && !self.shutting_down.load(Ordering::Acquire) {
+                            self.emit_status_changed();
+                        }
+                        return Err(sync_err(map_recovery_err_code(&err)));
+                    }
+                }
+            }
+
+            let mut provider = IcloudProvider::new(
+                Arc::clone(&backend),
+                resolved,
+                dest.library_id.clone(),
+                bound_token,
+                self.staging_dir(),
+                IcloudProviderConfig::default(),
+            )
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+            let rep = resume_recovery_cancellable(
+                &self.db,
+                run_id,
+                Some(&mut provider),
+                PublicationRuntimeMode::Production,
+                observed_id,
+                Some(&op_guard.cancel_token),
+                None,
+            )
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+
+            // Attach the single worker ONLY once M5a finalizes the run to `Completed`
+            // AND this operation was NOT cancelled concurrently!
+            if rep.final_phase == RecoveryRunPhase::Completed
+                && !op_guard.is_cancelled()
+                && !self.shutting_down.load(Ordering::Acquire)
+            {
+                self.clear_pending_pub_pause_state();
+                if let Ok(Some(active)) = load_active_destination(&self.db) {
+                    if active.destination == dest && !self.sync_worker.is_active() {
+                        let tok = BindingToken {
+                            destination: active.destination,
+                            binding_epoch: active.binding_epoch,
+                        };
+                        let _ = self.sync_worker.attach(
+                            tok,
+                            PublicationRuntimeMode::Production,
+                            &consent,
+                            provider,
+                            self.worker_config(),
+                        );
+                    }
+                }
+            } else if rep.final_phase == RecoveryRunPhase::Publishing
+                && !op_guard.is_cancelled()
+                && !self.shutting_down.load(Ordering::Acquire)
+            {
+                let paused_needs_user = rep
+                    .reconcile_report
+                    .as_ref()
+                    .is_some_and(|rec| self.record_reconcile_pause_state(rec));
+                if !paused_needs_user {
+                    schedule_followup_dest = Some(dest);
+                }
+            }
+            rep
+        } else {
+            resume_recovery::<crate::sync::icloud::ReadOnlyIcloudProvider<SyncBackend>>(
+                &self.db,
+                run_id,
+                None,
+                PublicationRuntimeMode::OfflineSimulator,
+                None,
+                None,
+            )
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?
+        };
+
+        // Keep refresh + status callbacks strictly UNDER `op_guard` (gated on
+        // cancellation) so disconnect/reset teardown never finishes ahead of
+        // late callbacks!
+        self.invalidate_evidence_cache();
+        let evidence = self.get_local_evidence_cached(true).ok();
+        let was_cancelled = op_guard.is_cancelled() || self.shutting_down.load(Ordering::Acquire);
+        if !was_cancelled {
+            self.emit_library_refresh_all_books();
+            self.emit_status_changed();
+        }
+
+        drop(op_guard);
+        if !was_cancelled {
+            if let Some(followup_dest) = schedule_followup_dest {
+                self.schedule_pending_publication_followup(followup_dest);
+            }
+        }
+
+        Ok(RecoveryActionResult {
+            run_id: report.run_id,
+            previous_phase: Some(report.previous_phase.as_str().to_string()),
+            final_phase: report.final_phase.as_str().to_string(),
+            restored_from_rollback: report.restored_from_rollback,
+            restored_file_count: 0,
+            removed_new_file_count: 0,
+            total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+        })
+    }
+
+    pub fn rollback_recovery(&self, run_id: &str) -> AppResult<RecoveryActionResult> {
+        let _backend = self.require_enabled_backend()?;
+        let op_guard = self.try_begin_exclusive_op()?;
+
+        // Validate canonical run ID, and for fresh rollback (`!= RollingBack`)
+        // check backup integrity & staleness BEFORE stopping any healthy active
+        // worker. For an already-interrupted `RollingBack` journal, delegate to
+        // `execute_guarded_local_rollback` so stale `BeforeDbRestore` resets!
+        let (db_rec, effective_phase) =
+            self.validate_recovery_run_for_action(run_id, RecoveryActionKind::Rollback)?;
+
+        let target_dest = db_rec.as_ref().and_then(|r| {
+            let p = r.provider.as_ref()?;
+            let a = r.account_id.as_ref()?;
+            let l = LibraryId::parse(r.library_id.as_deref()?).ok()?;
+            DestinationKey::new(p, a, l).ok()
+        });
+
+        let previous_phase = (effective_phase == RecoveryRunPhase::RollingBack)
+            .then_some(RecoveryRunPhase::RollingBack);
+        self.execute_guarded_local_rollback(run_id, target_dest, previous_phase, &op_guard)
+    }
+
+    pub fn cancel_recovery(&self, run_id: &str) -> AppResult<RecoveryActionResult> {
+        let _backend = self.require_enabled_backend()?;
+        let _op_guard = self.try_begin_exclusive_op()?;
+
+        // Validate canonical run ID, contained directory, and pre-commit phase FIRST!
+        let _ = self.validate_recovery_run_for_action(run_id, RecoveryActionKind::Cancel)?;
+        self.clear_cached_handles();
+
+        let phase = cancel_recovery_run(&self.db, run_id)
+            .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+        self.invalidate_evidence_cache();
+        let evidence = self.get_local_evidence_cached(true).ok();
+        self.emit_status_changed();
+        Ok(RecoveryActionResult {
+            run_id: run_id.to_string(),
+            previous_phase: None,
+            final_phase: phase.as_str().to_string(),
+            restored_from_rollback: false,
+            restored_file_count: 0,
+            removed_new_file_count: 0,
+            total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Pre-Reset Safety Hook (without expanding #276)
+    // -------------------------------------------------------------------------
+
+    /// Stop the background worker, cancel and await in-flight inspections/
+    /// confirmations, invalidate all callbacks and cached handles, detach all
+    /// local `sync_destinations` bindings, and revoke local persisted sync
+    /// consent BEFORE any future local reset touches SQLite or local files.
+    ///
+    /// Fails closed if an active operation, active worker, or lingering worker
+    /// thread from an earlier timeout fails to stop within `timeout`, or if
+    /// durable detachment / run cancellation / secret deletion fails.
+    /// Leaves ALL remote iCloud objects intact (zero remote deletes/tombstones).
+    pub fn prepare_for_local_reset(&self, timeout: Duration) -> AppResult<LocalResetPrepReport> {
+        let (_teardown_guard, mut invalidated) =
+            self.begin_teardown_and_wait_for_active_ops(timeout)?;
+
+        let worker_was_active = self.sync_worker.is_active();
+        let stop_outcome = if worker_was_active {
+            self.sync_worker
+                .disconnect(timeout)
+                .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+        } else {
+            self.sync_worker.shutdown(timeout)
+        };
+        if stop_outcome == ShutdownOutcome::TimedOut || self.sync_worker.has_lingering_runtime() {
+            return Err(sync_err("worker_stop_timeout"));
+        }
+
+        let detached = {
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| sync_err("reset_prep_failed"))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| sync_err("reset_prep_failed"))?;
+            let changed = tx
+                .execute(
+                    "UPDATE sync_destinations
+                     SET status = 'disconnected', is_active = 0, pause_reason = NULL, updated_at = ?1
+                     WHERE status != 'disconnected' OR is_active != 0",
+                    params![now],
+                )
+                .map_err(|_| sync_err("reset_prep_failed"))?;
+            tx.execute(
+                "UPDATE sync_recovery_runs
+                 SET phase = 'cancelled', last_error = 'local_reset_prepared', updated_at = ?1
+                 WHERE phase IN ('db_committed', 'publishing')",
+                params![now],
+            )
+            .map_err(|_| sync_err("reset_prep_failed"))?;
+            tx.commit().map_err(|_| sync_err("reset_prep_failed"))?;
+            changed
+        };
+
+        self.secrets
+            .delete_prefix(SECRET_CONSENT_PREFIX)
+            .map_err(|_| sync_err("reset_prep_failed"))?;
+        self.secrets
+            .delete_prefix(SECRET_ACCOUNT_TOKEN_PREFIX)
+            .map_err(|_| sync_err("reset_prep_failed"))?;
+        self.clear_pending_pub_pause_state();
+        *self
+            .startup_error_code
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.boot_resume_started.store(false, Ordering::Release);
+        invalidated += self.clear_cached_handles();
+        self.invalidate_evidence_cache();
+
+        self.emit_status_changed();
+
+        Ok(LocalResetPrepReport {
+            worker_stopped: !self.sync_worker.is_active()
+                && !self.sync_worker.has_lingering_runtime(),
+            destinations_detached: detached,
+            consent_cleared: true,
+            preview_handles_invalidated: invalidated,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    /// Atomically verify that `op_guard` was NOT cancelled / superseded by
+    /// teardown before inserting a new inspection handle.
+    fn store_inspection(
+        &self,
+        op_guard: &ExclusiveOpGuard,
+        insp: StoredInspection,
+    ) -> AppResult<String> {
+        let state = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire)
+            || state.teardown_in_progress
+            || state.generation != op_guard.generation
+            || op_guard.cancel_flag.load(Ordering::Acquire)
+            || op_guard.cancel_token.is_cancelled()
+        {
+            return Err(sync_err("cancelled"));
+        }
+        let handle = format!("insp-{}", Uuid::new_v4());
+        let mut guard = self.inspections.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_HANDLES {
+            guard.clear();
+        }
+        guard.insert(handle.clone(), insp);
+        Ok(handle)
+    }
+
+    /// Atomically verify that `op_guard` was NOT cancelled / superseded by
+    /// teardown before inserting a new preview handle.
+    fn store_preview(
+        &self,
+        op_guard: &ExclusiveOpGuard,
+        preview_handle: String,
+        stored: StoredPreview,
+    ) -> AppResult<()> {
+        let state = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire)
+            || state.teardown_in_progress
+            || state.generation != op_guard.generation
+            || op_guard.cancel_flag.load(Ordering::Acquire)
+            || op_guard.cancel_token.is_cancelled()
+        {
+            return Err(sync_err("cancelled"));
+        }
+        let mut guard = self.previews.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_HANDLES {
+            guard.clear();
+        }
+        guard.insert(preview_handle, stored);
+        Ok(())
+    }
+
+    fn resolve_opaque_account_id_read_only(
+        &self,
+        backend: &SyncBackend,
+        live_token: &dyn OpaqueAccountToken,
+    ) -> String {
+        let existing_accounts: Vec<String> = {
+            let conn = self.db.reader();
+            conn.prepare(
+                "SELECT DISTINCT account_id FROM sync_destinations
+                 WHERE provider = ?1 ORDER BY updated_at DESC",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![ICLOUD_PROVIDER_NAME], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()
+            })
+            .unwrap_or_default()
+        };
+        for acct_id in existing_accounts {
+            if let Ok(bound) = load_bound_account_token(&self.secrets, backend, &acct_id) {
+                if live_token.token_equals(bound.as_ref()) {
+                    return acct_id;
+                }
+            }
+        }
+        format!("icloud-acct-{}", Uuid::new_v4())
+    }
+
+    fn load_local_entity_lookup(&self) -> LocalEntityLookup {
+        let conn = self.db.reader();
+        let books = conn
+            .prepare("SELECT id, title, author FROM books")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let title: String = r.get(1)?;
+                    let author: String = r.get(2)?;
+                    Ok((id, (title, (!author.trim().is_empty()).then_some(author))))
+                })?
+                .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let highlight_book = conn
+            .prepare("SELECT id, book_id FROM highlights")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let bookmark_book = conn
+            .prepare("SELECT id, book_id FROM bookmarks")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let vocab_meta = conn
+            .prepare("SELECT id, book_id, word FROM vocab_words")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })?
+                .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let collection_name = conn
+            .prepare("SELECT id, name FROM collections")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let chat_meta = conn
+            .prepare("SELECT id, book_id, title FROM chats")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })?
+                .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        let chat_msg_chat = conn
+            .prepare("SELECT id, chat_id FROM chat_messages")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .unwrap_or_default();
+
+        LocalEntityLookup {
+            books,
+            highlight_book,
+            bookmark_book,
+            vocab_meta,
+            collection_name,
+            chat_meta,
+            chat_msg_chat,
+        }
+    }
+
+    fn emit_library_refresh_all_books(&self) {
+        let book_ids: Vec<String> = {
+            let conn = self.db.reader();
+            conn.prepare("SELECT id FROM books ORDER BY id ASC")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()
+                })
+                .unwrap_or_default()
+        };
+        let payload = AffectedIdsEventPayload {
+            book_ids: book_ids.clone(),
+            highlight_ids: Vec::new(),
+            bookmark_ids: Vec::new(),
+            vocab_ids: Vec::new(),
+            collection_ids: Vec::new(),
+            chat_ids: Vec::new(),
+            cover_book_ids: book_ids.clone(),
+            book_file_ids: book_ids,
+        };
+        self.host.emit_json(SYNC_LIBRARY_UPDATED_EVENT, &payload);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pure Formatting / Classification Helpers
+// -----------------------------------------------------------------------------
+
+fn generate_new_library_id() -> LibraryId {
+    let raw = Uuid::new_v4().simple().to_string();
+    LibraryId::parse(format!("lib-{}", &raw[..12])).expect("valid generated library id")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_connected_ui_state(
+    worker_state: WorkerState,
+    verified_complete: bool,
+    error_code: Option<&str>,
+    pending_uploads: usize,
+    pending_downloads: usize,
+    has_siblings: bool,
+    has_low_space_download: bool,
+    has_last_verified_sync: bool,
+) -> &'static str {
+    if worker_state == WorkerState::PausedAccountMismatch {
+        return "paused_account_mismatch";
+    }
+    if worker_state == WorkerState::PausedUnsupported {
+        return "paused_unsupported";
+    }
+    if worker_state == WorkerState::AmbiguousSiblings || has_siblings {
+        return "paused_siblings";
+    }
+    if has_low_space_download || error_code == Some("low_disk_space") {
+        return "paused_low_space";
+    }
+    match error_code {
+        Some("quota_exceeded") => return "paused_quota",
+        Some("offline") => return "paused_offline",
+        Some("container_unavailable")
+        | Some("account_signed_out")
+        | Some("permission_denied") => return "paused_unavailable",
+        Some("account_mismatch") => return "paused_account_mismatch",
+        Some("remote_format_unsupported") => return "paused_unsupported",
+        Some("incomplete_discovery")
+        | Some("format_error")
+        | Some("verification_failed")
+        | Some("unresolved_conflict")
+        | Some("coordinator_failed") => return "paused_verification",
+        _ => {}
+    }
+    match worker_state {
+        WorkerState::Syncing => "syncing",
+        WorkerState::PendingConfirmation => "pending_confirmation",
+        WorkerState::Idle => {
+            if verified_complete && pending_uploads == 0 && pending_downloads == 0 {
+                "up_to_date"
+            } else if pending_uploads > 0 || pending_downloads > 0 {
+                "pending_confirmation"
+            } else if has_last_verified_sync {
+                "up_to_date"
+            } else {
+                "syncing"
+            }
+        }
+        WorkerState::Error => "error",
+        WorkerState::Disabled | WorkerState::Disconnected => {
+            if pending_uploads > 0 || pending_downloads > 0 {
+                "pending_confirmation"
+            } else if has_last_verified_sync {
+                "up_to_date"
+            } else {
+                "pending_confirmation"
+            }
+        }
+        WorkerState::AmbiguousSiblings => "paused_siblings",
+        WorkerState::PausedAccountMismatch => "paused_account_mismatch",
+        WorkerState::PausedUnsupported => "paused_unsupported",
+    }
+}
+
+fn classify_download_error_code(err_lower: &str) -> &'static str {
+    if err_lower.contains("low_disk_space") || err_lower.contains("enospc") {
+        "low_disk_space"
+    } else if err_lower.contains("offline") {
+        "offline"
+    } else if err_lower.contains("digest")
+        || err_lower.contains("corrupt")
+        || err_lower.contains("verify")
+        || err_lower.contains("length")
+        || err_lower.contains("sqlite")
+        || err_lower.contains("invalid")
+    {
+        "verification_failed"
+    } else if err_lower.contains("placeholder") || err_lower.contains("unavailable") {
+        "unavailable"
+    } else {
+        "retry_required"
+    }
+}
+
+fn lookup_book_title_author(
+    book_id: &str,
+    preview: &RecoveryPreview,
+    local_meta: &HashMap<String, (String, Option<String>)>,
+) -> (String, Option<String>) {
+    if let Some(bp) = preview.projected_preview.books.get(book_id) {
+        let title = bp
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| local_meta.get(book_id).map(|(t, _)| t.clone()))
+            .unwrap_or_else(|| book_id.to_string());
+        let author = bp
+            .author
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| local_meta.get(book_id).and_then(|(_, a)| a.clone()));
+        return (title, author);
+    }
+    if let Some((title, author)) = local_meta.get(book_id) {
+        return (title.clone(), author.clone());
+    }
+    (book_id.to_string(), None)
+}
+
+fn extract_progress_percent(summary: &str) -> Option<u8> {
+    let pct_pos = summary.find('%')?;
+    let prefix = &summary[..pct_pos];
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let val: u8 = digits.parse().ok()?;
+    (val <= 100).then_some(val)
+}
+
+fn extract_reading_status(summary: &str) -> Option<String> {
+    let first = summary.split_whitespace().next()?;
+    match first {
+        "unread" | "reading" | "finished" => Some(first.to_string()),
+        _ => None,
+    }
+}
+
+struct LocalEntityLookup {
+    books: HashMap<String, (String, Option<String>)>,
+    highlight_book: HashMap<String, String>,
+    bookmark_book: HashMap<String, String>,
+    vocab_meta: HashMap<String, (String, String)>,
+    collection_name: HashMap<String, String>,
+    chat_meta: HashMap<String, (String, String)>,
+    chat_msg_chat: HashMap<String, String>,
+}
+
+/// Parse ONLY Rust `format!("{:?}", Option<String>)` (used exclusively by
+/// `planner.rs` for `SyncDomain::Highlights` `note`). Preserves literal user
+/// text such as `Some("None")` as `"None"`!
+fn parse_rust_option_string_debug(raw: &str) -> (String, &'static str) {
+    let trimmed = raw.trim();
+    if trimmed == "None" {
+        return (String::new(), "empty");
+    }
+    if let Some(inner) = trimmed.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+        if let Ok(unescaped) = serde_json::from_str::<String>(inner) {
+            return if unescaped.is_empty() {
+                (String::new(), "empty")
+            } else {
+                (unescaped, "literal")
+            };
+        }
+        let stripped = inner.trim_matches('"').to_string();
+        return if stripped.is_empty() {
+            (String::new(), "empty")
+        } else {
+            (stripped, "literal")
+        };
+    }
+    if raw.is_empty() {
+        (String::new(), "empty")
+    } else {
+        (raw.to_string(), "literal")
+    }
+}
+
+fn format_conflict_value_field(
+    raw: &str,
+    item: &ConflictItem,
+    is_local: bool,
+) -> (String, &'static str) {
+    if item.kind == ConflictKind::AnchorMismatch {
+        return (String::new(), "anchor_mismatch");
+    }
+    if item.kind == ConflictKind::DeletedInBaselineWithLocalEdit {
+        return if is_local {
+            (String::new(), "kept_with_local_edits")
+        } else {
+            (String::new(), "deleted_in_icloud")
+        };
+    }
+    if item.domain == SyncDomain::ReadingStates {
+        let status = extract_reading_status(raw);
+        let pct = extract_progress_percent(raw);
+        let formatted = match (status, pct) {
+            (Some(s), Some(p)) => format!("{s} {p}%"),
+            (None, Some(p)) => format!("{p}%"),
+            (Some(s), None) => s,
+            (None, None) => String::new(),
+        };
+        return (formatted, "reading_state");
+    }
+    if item.domain == SyncDomain::Highlights && item.field.as_deref() == Some("note") {
+        return parse_rust_option_string_debug(raw);
+    }
+    if item.domain == SyncDomain::Chats && item.field.as_deref() == Some("pinned") {
+        return match raw.trim() {
+            "true" => (String::new(), "pinned"),
+            "false" => (String::new(), "unpinned"),
+            _ => (raw.to_string(), "literal"),
+        };
+    }
+    if item.domain == SyncDomain::VocabWords && item.field.as_deref() == Some("schedule") {
+        // Planner produces `"{mastery} reviews={review_count}"` -> serialize
+        // as `"{mastery}|{review_count}"` so UI formats localized labels!
+        let mut parts = raw.split_whitespace();
+        if let (Some(mastery), Some(rev_tok)) = (parts.next(), parts.next()) {
+            if let Some(cnt) = rev_tok.strip_prefix("reviews=") {
+                return (format!("{mastery}|{cnt}"), "vocab_schedule");
+            }
+        }
+    }
+    // Literal user values (book title/author/description/genre, collection name,
+    // chat title, highlight color, etc.) MUST be preserved verbatim — never strip
+    // literal strings like `"None"`!
+    if raw.is_empty() {
+        (String::new(), "empty")
+    } else {
+        (raw.to_string(), "literal")
+    }
+}
+
+fn resolve_conflict_context(
+    item: &ConflictItem,
+    preview: &RecoveryPreview,
+    lookup: &LocalEntityLookup,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match item.domain {
+        SyncDomain::Books | SyncDomain::ReadingStates => {
+            let (t, a) = lookup_book_title_author(&item.entity_id, preview, &lookup.books);
+            (Some(t), a, None)
+        }
+        SyncDomain::Highlights => {
+            if let Some(bid) = lookup.highlight_book.get(&item.entity_id) {
+                let (t, a) = lookup_book_title_author(bid, preview, &lookup.books);
+                (Some(t), a, None)
+            } else {
+                (None, None, None)
+            }
+        }
+        SyncDomain::Bookmarks => {
+            let book_id = preview
+                .projected_preview
+                .bookmarks
+                .get(&item.entity_id)
+                .map(|b| b.book_id.as_str())
+                .or_else(|| lookup.bookmark_book.get(&item.entity_id).map(String::as_str));
+            if let Some(bid) = book_id {
+                let (t, a) = lookup_book_title_author(bid, preview, &lookup.books);
+                (Some(t), a, None)
+            } else {
+                (None, None, None)
+            }
+        }
+        SyncDomain::VocabWords => {
+            if let Some(v) = preview.projected_preview.vocab_words.get(&item.entity_id) {
+                let (t, a) = lookup_book_title_author(&v.book_id, preview, &lookup.books);
+                (Some(t), a, Some(v.word.clone()))
+            } else if let Some((bid, word)) = lookup.vocab_meta.get(&item.entity_id) {
+                let (t, a) = lookup_book_title_author(bid, preview, &lookup.books);
+                (Some(t), a, Some(word.clone()))
+            } else {
+                (None, None, None)
+            }
+        }
+        SyncDomain::Collections => {
+            let name = preview
+                .projected_preview
+                .collections
+                .get(&item.entity_id)
+                .and_then(|c| c.name.clone())
+                .or_else(|| lookup.collection_name.get(&item.entity_id).cloned());
+            (None, None, name)
+        }
+        SyncDomain::Chats => {
+            if let Some(c) = preview.projected_preview.chats.get(&item.entity_id) {
+                let (t, a) = lookup_book_title_author(&c.book_id, preview, &lookup.books);
+                (Some(t), a, c.title.clone())
+            } else if let Some((bid, title)) = lookup.chat_meta.get(&item.entity_id) {
+                let (t, a) = lookup_book_title_author(bid, preview, &lookup.books);
+                (Some(t), a, Some(title.clone()))
+            } else {
+                (None, None, None)
+            }
+        }
+        SyncDomain::ChatMessages => {
+            let chat_id = preview
+                .projected_preview
+                .chat_messages
+                .get(&item.entity_id)
+                .map(|m| m.chat_id.as_str())
+                .or_else(|| lookup.chat_msg_chat.get(&item.entity_id).map(String::as_str));
+            if let Some(cid) = chat_id {
+                if let Some(c) = preview.projected_preview.chats.get(cid) {
+                    let (t, a) = lookup_book_title_author(&c.book_id, preview, &lookup.books);
+                    return (Some(t), a, c.title.clone());
+                } else if let Some((bid, title)) = lookup.chat_meta.get(cid) {
+                    let (t, a) = lookup_book_title_author(bid, preview, &lookup.books);
+                    return (Some(t), a, Some(title.clone()));
+                }
+            }
+            (None, None, None)
+        }
+        SyncDomain::CollectionMemberships => (None, None, None),
+    }
+}
+
+fn format_conflict_item(
+    item: &ConflictItem,
+    preview: &RecoveryPreview,
+    lookup: &LocalEntityLookup,
+) -> PreviewConflictItem {
+    let (book_title, book_author, item_label) = resolve_conflict_context(item, preview, lookup);
+
+    let (local_status, remote_status, local_progress, remote_progress) =
+        if item.domain == SyncDomain::ReadingStates {
+            (
+                extract_reading_status(&item.local_summary),
+                extract_reading_status(&item.remote_or_baseline_summary),
+                extract_progress_percent(&item.local_summary),
+                extract_progress_percent(&item.remote_or_baseline_summary),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+    let (local_summary, local_value_kind) = format_conflict_value_field(&item.local_summary, item, true);
+    let (remote_summary, remote_value_kind) =
+        format_conflict_value_field(&item.remote_or_baseline_summary, item, false);
+
+    let kind = match item.kind {
+        ConflictKind::AmbiguousFieldDifference => "ambiguous_field_difference",
+        ConflictKind::ConcurrentLocalAndRemoteEdit => "concurrent_local_and_remote_edit",
+        ConflictKind::DeletedInBaselineWithLocalEdit => "deleted_in_baseline_with_local_edit",
+        ConflictKind::AnchorMismatch => "anchor_mismatch",
+        ConflictKind::ReadingPositionConflict => "reading_position_conflict",
+        ConflictKind::HighlightNoteConflict => "highlight_note_conflict",
+        ConflictKind::DeletionSurvival => "deletion_survival",
+    };
+
+    let domain = match item.domain {
+        SyncDomain::Books => "books",
+        SyncDomain::ReadingStates => "reading_state",
+        SyncDomain::Highlights => "highlights",
+        SyncDomain::Bookmarks => "bookmarks",
+        SyncDomain::VocabWords => "vocab",
+        SyncDomain::Collections => "collections",
+        SyncDomain::CollectionMemberships => "collection_memberships",
+        SyncDomain::Chats => "chats",
+        SyncDomain::ChatMessages => "chat_messages",
+    };
+
+    let allowed_choices = item
+        .allowed_choices
+        .iter()
+        .map(|c| match c {
+            ConflictDecisionChoice::KeepRemoteOrBaseline => "keep_remote_or_baseline".to_string(),
+            ConflictDecisionChoice::KeepLocalAsNewEdit => "keep_local_as_new_edit".to_string(),
+            ConflictDecisionChoice::KeepBothAsConflict => "keep_both_as_conflict".to_string(),
+        })
+        .collect();
+
+    PreviewConflictItem {
+        conflict_id: item.conflict_id.clone(),
+        kind: kind.to_string(),
+        domain: domain.to_string(),
+        entity_id: item.entity_id.clone(),
+        book_title,
+        book_author,
+        item_label,
+        field: item.field.clone(),
+        local_summary,
+        remote_summary,
+        local_value_kind: Some(local_value_kind.to_string()),
+        remote_value_kind: Some(remote_value_kind.to_string()),
+        local_status,
+        remote_status,
+        local_progress,
+        remote_progress,
+        requires_decision: item.requires_decision,
+        allowed_choices,
+    }
+}
+
+fn format_blocker_item(
+    blocker: &RecoveryBlocker,
+    preview: &RecoveryPreview,
+    lookup: &LocalEntityLookup,
+    formatted_conflicts: &[PreviewConflictItem],
+) -> PreviewBlockerItem {
+    let local_meta = &lookup.books;
+    match blocker {
+        RecoveryBlocker::DestinationNotEmpty { .. } => PreviewBlockerItem {
+            code: "destination_not_empty".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::RemoteLibraryMissing { .. } => PreviewBlockerItem {
+            code: "remote_library_missing".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::AnotherDestinationActive { .. } => PreviewBlockerItem {
+            code: "another_destination_active".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+        RecoveryBlocker::AccountMismatch { observed, .. } => PreviewBlockerItem {
+            code: if observed.is_none() {
+                "account_signed_out".to_string()
+            } else {
+                "account_mismatch".to_string()
+            },
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::IncompleteRemoteMigration { .. } => PreviewBlockerItem {
+            code: "incomplete_remote_migration".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::MissingOrDelayedBaseline { .. } => PreviewBlockerItem {
+            code: "missing_or_delayed_baseline".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::MultipleIncompatibleBaselines {
+            candidate_baseline_ids,
+            ..
+        } => PreviewBlockerItem {
+            code: "multiple_incompatible_baselines".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: candidate_baseline_ids.clone(),
+            retryable: true,
+        },
+        RecoveryBlocker::UnverifiableRemoteBaseline { .. }
+        | RecoveryBlocker::IncompatibleRemoteBaseline { .. } => PreviewBlockerItem {
+            code: "unverifiable_remote_baseline".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::UnsupportedRemoteFormat { .. } => PreviewBlockerItem {
+            code: "remote_format_unsupported".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+        RecoveryBlocker::UnresolvedLegacyMetadata { .. } => PreviewBlockerItem {
+            code: "unresolved_legacy_metadata".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::UnresolvedBookOriginals { book_ids } => PreviewBlockerItem {
+            code: "unresolved_book_originals".to_string(),
+            affected_items: book_ids
+                .iter()
+                .map(|id| lookup_book_title_author(id, preview, local_meta).0)
+                .collect(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::IncompatibleInputs { .. } => PreviewBlockerItem {
+            code: "incompatible_inputs".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+        RecoveryBlocker::AnchorConflicts { book_ids } => {
+            // `planner.rs` collects entity_ids across books, highlights,
+            // bookmarks, vocab, and chats into `book_ids`. Resolve ONLY real
+            // known book IDs (never falling back to raw highlight/bookmark IDs!)
+            // plus deduplicated human-readable conflict labels!
+            let mut items: Vec<String> = Vec::new();
+            for id in book_ids {
+                if let Some(bp) = preview.projected_preview.books.get(id) {
+                    if let Some(title) = bp.title.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let s = title.to_string();
+                        if !items.contains(&s) {
+                            items.push(s);
+                        }
+                        continue;
+                    }
+                }
+                if let Some((title, _)) = local_meta.get(id) {
+                    if !title.trim().is_empty() && !items.contains(title) {
+                        items.push(title.clone());
+                    }
+                }
+            }
+            for c in formatted_conflicts
+                .iter()
+                .filter(|c| c.kind == "anchor_mismatch")
+            {
+                let label = match (&c.book_title, &c.item_label) {
+                    (Some(b), Some(l)) if !l.trim().is_empty() => format!("{b} — {l}"),
+                    (Some(b), _) => b.clone(),
+                    (None, Some(l)) if !l.trim().is_empty() => l.clone(),
+                    _ => continue,
+                };
+                if !items.contains(&label) {
+                    items.push(label);
+                }
+            }
+            PreviewBlockerItem {
+                code: "anchor_conflicts".to_string(),
+                affected_items: items,
+                candidate_ids: Vec::new(),
+                retryable: false,
+            }
+        }
+        RecoveryBlocker::UnresolvedOwnership { .. } => PreviewBlockerItem {
+            code: "unresolved_ownership".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+        RecoveryBlocker::MissingRequiredSource { .. } => PreviewBlockerItem {
+            code: "missing_required_source".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::SourceAliasesActiveLibrary => PreviewBlockerItem {
+            code: "invalid_active_path".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+        RecoveryBlocker::IncompleteRemoteState { .. } => PreviewBlockerItem {
+            code: "incomplete_discovery".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
+        RecoveryBlocker::UnverifiableLegacyOperation {
+            entity_kind,
+            entity_id,
+            ..
+        } => {
+            let affected_items = if entity_kind == "book" {
+                vec![lookup_book_title_author(entity_id, preview, local_meta).0]
+            } else if entity_kind == "collection_book" {
+                if let Some((_, bid)) = entity_id.split_once(':') {
+                    vec![lookup_book_title_author(bid, preview, local_meta).0]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            PreviewBlockerItem {
+                code: "unverifiable_edits".to_string(),
+                affected_items,
+                candidate_ids: Vec::new(),
+                retryable: false,
+            }
+        }
+        RecoveryBlocker::SiblingLibrariesDetected {
+            sibling_library_ids,
+        } => PreviewBlockerItem {
+            code: "ambiguous_sibling_libraries".to_string(),
+            affected_items: sibling_library_ids
+                .iter()
+                .map(|s| display_code_for_library_id(s))
+                .collect(),
+            candidate_ids: sibling_library_ids.clone(),
+            retryable: true,
+        },
+        RecoveryBlocker::PausedDestinationBlocksBinding { reason, .. } => {
+            let code = if reason.as_deref() == Some("other_destination_has_unresolved_stage") {
+                "other_destination_has_unresolved_stage"
+            } else {
+                "account_switch_confirmation_required"
+            };
+            PreviewBlockerItem {
+                code: code.to_string(),
+                affected_items: Vec::new(),
+                candidate_ids: Vec::new(),
+                retryable: false,
+            }
+        }
+        RecoveryBlocker::CrossDestinationHistoryConflict {
+            blocking_library_ids,
+            ..
+        } => PreviewBlockerItem {
+            code: "cross_destination_history_blocked".to_string(),
+            affected_items: blocking_library_ids
+                .iter()
+                .map(|id| display_code_for_library_id(id))
+                .collect(),
+            candidate_ids: Vec::new(),
+            retryable: false,
+        },
+    }
+}
+
+fn parse_and_validate_decisions(
+    raw: &HashMap<String, String>,
+    allowed: &BTreeMap<String, Vec<ConflictDecisionChoice>>,
+) -> AppResult<BTreeMap<String, ConflictDecisionChoice>> {
+    let mut parsed = BTreeMap::new();
+    for (conflict_id, choice_str) in raw {
+        let Some(allowed_for_id) = allowed.get(conflict_id) else {
+            return Err(sync_err("invalid_decision"));
+        };
+        let choice = match choice_str.as_str() {
+            "keep_remote_or_baseline" => ConflictDecisionChoice::KeepRemoteOrBaseline,
+            "keep_local_as_new_edit" => ConflictDecisionChoice::KeepLocalAsNewEdit,
+            "keep_both_as_conflict" => ConflictDecisionChoice::KeepBothAsConflict,
+            _ => return Err(sync_err("invalid_decision")),
+        };
+        if !allowed_for_id.contains(&choice) {
+            return Err(sync_err("invalid_decision"));
+        }
+        parsed.insert(conflict_id.clone(), choice);
+    }
+    for required_id in allowed.keys() {
+        if !parsed.contains_key(required_id) {
+            return Err(sync_err("missing_decision"));
+        }
+    }
+    Ok(parsed)
+}

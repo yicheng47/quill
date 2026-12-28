@@ -4,6 +4,7 @@ import {
   Palette,
   BookOpen,
   BookA,
+  Cloud,
   Bot,
   Terminal,
   RefreshCw,
@@ -18,12 +19,14 @@ interface SettingsNavProps {
   activeSection: SettingsSection;
   onSelectSection: (section: SettingsSection) => void;
   appVersion: string;
+  librarySyncEnabled?: boolean;
 }
 
 interface NavItemDef {
   id: SettingsSection;
   labelKey: string;
   icon: ComponentType<{ size?: number; className?: string }>;
+  requiresLibrarySync?: boolean;
 }
 
 interface NavGroupDef {
@@ -54,6 +57,12 @@ const NAV_GROUPS: NavGroupDef[] = [
     id: "integrations",
     titleKey: "settings.groups.integrations",
     items: [
+      {
+        id: "librarySync",
+        labelKey: "settings.librarySync.title",
+        icon: Cloud,
+        requiresLibrarySync: true,
+      },
       { id: "ai", labelKey: "settings.ai.shortTitle", icon: Bot },
       { id: "mcp", labelKey: "settings.mcp.title", icon: Terminal },
     ],
@@ -72,6 +81,7 @@ export default function SettingsNav({
   activeSection,
   onSelectSection,
   appVersion,
+  librarySyncEnabled = false,
 }: SettingsNavProps) {
   const { t } = useTranslation();
 
@@ -87,7 +97,9 @@ export default function SettingsNav({
               {t(group.titleKey)}
             </span>
           </div>
-          {group.items.map((item) => {
+          {group.items
+            .filter((item) => !item.requiresLibrarySync || librarySyncEnabled)
+            .map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             return (

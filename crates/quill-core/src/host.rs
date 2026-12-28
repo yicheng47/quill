@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::sync::controller::{LibrarySyncController, LocalResetPrepReport};
 use crate::sync::device::DeviceIdentity;
 use crate::sync::worker::{SyncWorker, DEFAULT_SHUTDOWN_TIMEOUT};
 use crate::{logging, mcp, panic_hook, paths, pdfium, secrets::Secrets};
@@ -183,6 +184,7 @@ pub struct Core {
     pub dictionary: crate::dictionary::DictionaryManager,
     pub host: Arc<dyn ShellHost>,
     pub sync_worker: Arc<SyncWorker>,
+    pub sync_controller: Arc<LibrarySyncController>,
     pub(crate) write_queue: OrderedWriteQueue,
     pub(crate) mcp_notify_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
@@ -204,11 +206,21 @@ impl Core {
         self.sync_worker.notify_host_resume();
     }
 
+    /// Stop the background sync worker, cancel in-flight inspections/previews,
+    /// invalidate all callbacks, detach bindings, and clear persisted consent
+    /// before any local data reset (#370 M5b, without expanding #276).
+    pub fn prepare_for_local_reset(&self) -> AppResult<LocalResetPrepReport> {
+        self.flush_pending_writes();
+        self.sync_controller
+            .prepare_for_local_reset(DEFAULT_SHUTDOWN_TIMEOUT)
+    }
+
     /// Drain pending library writes (ensuring final reading position is durable
     /// in SQLite), stop the background sync worker within a bounded timeout,
     /// drop the `.mcp-notify` watcher, and stop child processes before exit.
     pub fn shutdown(&self) {
         self.flush_pending_writes();
+        self.sync_controller.shutdown_and_wait(DEFAULT_SHUTDOWN_TIMEOUT);
         self.db.set_local_sync_edit_hook(None);
         let _ = self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT);
         if let Ok(mut guard) = self.mcp_notify_watcher.lock() {
@@ -337,7 +349,17 @@ fn boot_inner(
     let dictionary =
         crate::dictionary::DictionaryManager::new(config.dict_path, local_dir.join("dictionaries"));
 
-    Ok(Arc::new(Core {
+    let sync_controller = LibrarySyncController::new(
+        local_dir.clone(),
+        config.is_dev,
+        db.clone(),
+        Arc::clone(&secrets),
+        device.clone(),
+        Arc::clone(&host),
+        Arc::clone(&sync_worker),
+    );
+
+    let core = Arc::new(Core {
         local_dir,
         log_dir: config.log_dir,
         mcp_binary_path: config.mcp_binary_path,
@@ -350,7 +372,15 @@ fn boot_inner(
         dictionary,
         host,
         sync_worker,
+        sync_controller: Arc::clone(&sync_controller),
         write_queue: OrderedWriteQueue::new(),
         mcp_notify_watcher: Mutex::new(mcp_notify_watcher),
-    }))
+    });
+
+    // Non-blocking startup resume ONLY when backend controls are enabled AND
+    // a confirmed active destination with verified local consent exists.
+    // Strictly a zero-thread, zero-I/O no-op for disabled users and ordinary builds.
+    sync_controller.maybe_resume_confirmed_destination_async();
+
+    Ok(core)
 }
