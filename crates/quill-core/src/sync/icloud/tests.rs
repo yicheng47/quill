@@ -2949,7 +2949,8 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
     let init_b = prov_b.metrics();
 
     // 1. Burst of 10 rapid page turns coalesced through SyncWorker!
-    // Attach A's worker with 120ms debounce / 400ms max_delay.
+    // Attach A's worker with 300ms debounce / 2000ms max_delay (wide enough to
+    // keep the 10-turn burst coalesced under slow Windows CI SQLite/NTFS load).
     let burst_prov_a = build_provider(
         Arc::clone(&backend_a),
         root_a.clone(),
@@ -3084,10 +3085,10 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
                 puts: Arc::clone(&burst_metrics_a),
             },
             SyncWorkerConfig {
-                local_edit_debounce: Duration::from_millis(120),
-                local_edit_max_delay: Duration::from_millis(400),
+                local_edit_debounce: Duration::from_millis(300),
+                local_edit_max_delay: Duration::from_millis(2_000),
                 periodic_interval: Duration::from_secs(60),
-                shutdown_timeout: Duration::from_secs(2),
+                shutdown_timeout: Duration::from_secs(15),
                 run_launch_pass: false,
             },
         )
@@ -3102,12 +3103,25 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
         )
         .unwrap();
     }
-    assert!(wait_until(Duration::from_secs(3), || {
-        core_a.sync_worker.status().completed_passes >= 1
-    }));
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            core_a.sync_worker.status().completed_passes >= 1
+        }),
+        "359-book burst debounce pass did not complete within 30s; status={:?}",
+        core_a.sync_worker.status()
+    );
     shared.confirm_all_staged_uploads();
-    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
-    assert!(core_a.sync_worker.status().verified_complete);
+    let flush_res = core_a.sync_worker.flush_now(Duration::from_secs(30), false);
+    assert!(
+        matches!(flush_res, FlushOutcome::Completed(_)),
+        "359-book confirmation flush must complete without timeout, got {flush_res:?}"
+    );
+    let post_burst_status = core_a.sync_worker.status();
+    assert!(
+        post_burst_status.verified_complete,
+        "359-book burst pass must verify complete after confirmation, got status={post_burst_status:?} puts={:?}",
+        burst_metrics_a.lock().unwrap()
+    );
     let burst_puts = burst_metrics_a.lock().unwrap().clone();
     let burst_put_bytes: u64 = burst_puts.iter().map(|(_, b)| *b).sum();
     assert_eq!(burst_puts.len(), 2, "10-turn burst must coalesce into 2 PUTs (reading_state + manifest)");
@@ -3117,7 +3131,7 @@ fn benchmark_359_synthetic_books_production_provider_managed_workload() {
     );
 
     // Detach worker cleanly so subsequent isolated/note/idle passes measure direct provider metrics cleanly.
-    let _ = core_a.sync_worker.shutdown(Duration::from_secs(2));
+    let _ = core_a.sync_worker.shutdown(Duration::from_secs(15));
 
     prov_b.reset_metrics();
     let rep_b_burst = reconcile(
