@@ -27,7 +27,7 @@
 
 ---
 
-> Status: shipping on Mac, Windows, and iPhone. Older Mac builds with iCloud Sync in Settings (such as the `v1.3.4` stable release) sync with iPhone over iCloud; desktop builds on `main` from `#370` M1 onward (including current `2.0.0-nightly` and upcoming desktop releases) are local-only while optional iCloud and Google Drive sync ([#370](https://github.com/yicheng47/quill/issues/370)) replaces legacy iCloud sync.
+> Status: shipping on Mac, Windows, and iPhone. Older Mac builds with iCloud Sync in Settings (such as the `v1.3.4` stable release) sync with iPhone over legacy iCloud sync; current desktop builds on `main` (ordinary builds, public `2.0.0-nightly` builds, development builds, and Windows) remain **local-only** with optional v2 iCloud sync locked off (`MAC_REAL_ICLOUD_QUALIFIED = false`) until signed two-Mac qualification passes ([#370](https://github.com/yicheng47/quill/issues/370)). Live signed Mac ↔ Mac and Mac ↔ iPhone v2 pairings are currently **unverified** and not yet enabled for end users. Google Drive sync (for Mac and Windows) comes next after iCloud ships.
 
 ---
 
@@ -37,7 +37,7 @@ Quill Reader is what happens when you stop alt-tabbing between a reader and Chat
 
 You open a book — EPUB or PDF, paginated or scrolled, the typography knobs you'd expect. You select a word for an instant offline dictionary entry (built-in English/Chinese or your own StarDict/MDict dictionaries) paired with contextual AI meaning, and save it to your vocabulary with the passage it came from. You highlight a longer passage that confuses you and ask the assistant what's going on; your selection is the context, no copy-pasting. You pick how it reaches a model: Codex, which uses the ChatGPT plan you already pay for, your own API key for OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter or any OpenAI-compatible service, or Ollama running on your own machine.
 
-Older Mac builds with iCloud Sync in Settings sync reading progress, highlights, and notes with iPhone via iCloud; desktop builds on `main` from `#370` M1 onward are local-only while optional iCloud and Google Drive sync ([#370](https://github.com/yicheng47/quill/issues/370)) is in progress. The desktop app is built on Electron, React, foliate-js (EPUB), PDF.js (PDF), and a Rust core (`quill-core`); the iOS app is native SwiftUI.
+Older Mac builds with iCloud Sync in Settings sync reading progress, highlights, and notes with iPhone via legacy iCloud sync; current desktop builds on `main` (including public nightlies, development builds, and Windows) stay local-only while optional v2 iCloud sync ([#370](https://github.com/yicheng47/quill/issues/370)) completes signed multi-device qualification, with Google Drive next. The desktop app is built on Electron, React, foliate-js (EPUB), PDF.js (PDF), and a Rust core (`quill-core`); the iOS app is native SwiftUI.
 
 ## Download
 
@@ -64,7 +64,7 @@ Upgrading from `1.x` to `2.0.0` is a one-time manual installer download.
 
 ### iOS
 
-[Quill Reader for iPhone](https://apps.apple.com/us/app/quill-ai-book-reader/id6762075206) on the App Store. Sign in to the same iCloud account as an older Mac build with iCloud Sync in Settings (such as `v1.3.4`) to sync over iCloud; local-only desktop builds on `main` (from `#370` M1 onward) do not sync with iPhone until the new library sync ([#370](https://github.com/yicheng47/quill/issues/370)) ships.
+[Quill Reader for iPhone](https://apps.apple.com/us/app/quill-ai-book-reader/id6762075206) on the App Store. Sign in to the same iCloud account as an older Mac build with legacy iCloud Sync in Settings (such as `v1.3.4`) to sync over legacy iCloud; current desktop builds on `main` remain local-only, and live Mac ↔ iPhone v2 sync is qualified separately from Mac ↔ Mac and remains **unverified** until compatible signed builds pass paired checks ([#370](https://github.com/yicheng47/quill/issues/370)).
 
 ## Demo
 
@@ -90,7 +90,7 @@ https://github.com/user-attachments/assets/b0bcbe54-de4b-4ea8-b4c9-b0c4346eda40
 - **AI assistant** — select a word to look it up with contextual meaning, explain a passage, translate inline, or quote into chat with your selection as context. Conversations stay in Chats, linked back to the passage.
 - **Vocab** — save words under their canonical lemma with every passage they came from and browse them across books.
 - **Library** — Home, grid and list views, status filters, collections, and one search across books, highlights, vocab, and chats.
-- **Sync (transitioning)** — older Mac builds with iCloud Sync in Settings (such as `v1.3.4`) and the iPhone app sync via iCloud; desktop builds on `main` from `#370` M1 onward are local-only while optional iCloud and Google Drive sync ([#370](https://github.com/yicheng47/quill/issues/370)) is in progress.
+- **Sync (local-only by default; v2 iCloud pending signed qualification, Google Drive next)** — ordinary desktop builds, public nightlies, development builds, and Windows stay local-only with zero cloud sync traffic while v2 Library Sync ([#370](https://github.com/yicheng47/quill/issues/370)) completes signed two-Mac qualification (Mac ↔ Mac and Mac ↔ iPhone live pairings remain unverified). When enabled in future qualified Mac builds, optional sync stores books, covers, metadata, reading state, highlights, bookmarks, vocabulary, collections, and chats directly in your own iCloud Drive container under **provider-managed storage** with **no Quill encryption or end-to-end encryption claim**, explicit per-device/account/library consent (`quill.sync.provider_managed.no_quill_e2ee.v1`), local-only sync exclusions (`quill.db`, WAL, `secrets.db`, API keys, settings, paths, dictionaries), strict single-destination isolation, retained deletion history, Keep/Delete survival, shared blobs, and read-only legacy recovery including a local-only copy-back path. See [`docs/privacy.md`](./docs/privacy.md) and [`docs/arch/overview.md`](./docs/arch/overview.md) for details, and keep the macOS upgrade warning above in mind until signed legacy recovery passes. Google Drive sync (bringing Mac ↔ Windows) follows after iCloud ships.
 - **Agent integration** — a local MCP server lets Claude Code, Codex, and other MCP clients read your library, highlights, vocabulary, and chats, and manage books and collections when you allow it.
 
 ## AI providers

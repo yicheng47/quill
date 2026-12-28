@@ -387,8 +387,10 @@ impl PendingTrigger {
             Self::Resume => ReconcileTrigger::Resume,
             Self::RemoteNotification => ReconcileTrigger::RemoteNotification,
             Self::McpNotify => ReconcileTrigger::McpNotify,
-            Self::Periodic => ReconcileTrigger::Periodic,
-            Self::ManualFlush | Self::ManualRetry | Self::AccountCheck => ReconcileTrigger::Manual,
+            // Coalesced local edits and non-retry flushes (`ManualFlush`) must
+            // NOT bypass download backoff via `ReconcileTrigger::Manual`.
+            Self::Periodic | Self::ManualFlush | Self::AccountCheck => ReconcileTrigger::Periodic,
+            Self::ManualRetry => ReconcileTrigger::Manual,
             Self::Repair => ReconcileTrigger::Repair,
         }
     }
@@ -1776,10 +1778,11 @@ impl SyncWorker {
         session_aborted: Arc<AtomicBool>,
     ) {
         let mut next_periodic = Instant::now() + config.periodic_interval;
+        let mut next_placeholder_recheck: Option<Instant> = None;
 
         loop {
             // Wait for the next trigger, coalesced local-edit deadline,
-            // periodic sweep, or shutdown signal.
+            // bounded placeholder re-check, periodic sweep, or shutdown signal.
             let next_job: Option<(PendingTrigger, u64, bool)> = {
                 let (lock, cvar) = &*self.signals;
                 let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1800,6 +1803,7 @@ impl SyncWorker {
                     }
 
                     if sig.paused_for_account || sig.paused_for_unsupported {
+                        next_placeholder_recheck = None;
                         sig = cvar.wait(sig).unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
@@ -1840,6 +1844,17 @@ impl SyncWorker {
                         }
                     }
 
+                    // Priority 3b: Bounded placeholder re-check timer so an
+                    // acknowledged provider download finishes without a file
+                    // event or second Retry click, without busy-looping.
+                    if let Some(due) = next_placeholder_recheck {
+                        if now >= due {
+                            next_placeholder_recheck = None;
+                            let epoch = sig.flush_request_epoch;
+                            break Some((PendingTrigger::Periodic, epoch, false));
+                        }
+                    }
+
                     // Priority 4: Periodic timer.
                     if now >= next_periodic {
                         let epoch = sig.flush_request_epoch;
@@ -1847,10 +1862,13 @@ impl SyncWorker {
                     }
 
                     // Sleep until earliest deadline or signal wakeup.
-                    let wake_at = match local_deadline {
-                        Some(d) => d.min(next_periodic),
-                        None => next_periodic,
-                    };
+                    let mut wake_at = next_periodic;
+                    if let Some(d) = local_deadline {
+                        wake_at = wake_at.min(d);
+                    }
+                    if let Some(d) = next_placeholder_recheck {
+                        wake_at = wake_at.min(d);
+                    }
                     let wait = wake_at.saturating_duration_since(now);
                     let (guard, _) = cvar
                         .wait_timeout(sig, wait)
@@ -1875,7 +1893,7 @@ impl SyncWorker {
                 sig.peak_concurrent_passes = sig.peak_concurrent_passes.max(sig.active_passes);
             }
 
-            let should_continue = self.execute_single_pass(
+            let (should_continue, placeholder_recheck_after) = self.execute_single_pass(
                 session_gen,
                 &token,
                 runtime_mode,
@@ -1896,7 +1914,11 @@ impl SyncWorker {
                 cvar.notify_all();
             }
 
-            next_periodic = Instant::now() + config.periodic_interval;
+            if trigger != PendingTrigger::AccountCheck {
+                next_periodic = Instant::now() + config.periodic_interval;
+                next_placeholder_recheck =
+                    placeholder_recheck_after.map(|delay| Instant::now() + delay);
+            }
 
             if !should_continue || !self.is_session_current(session_gen, &stop_flag) {
                 break;
@@ -1915,11 +1937,11 @@ impl SyncWorker {
         force_retry: bool,
         stop_flag: &AtomicBool,
         session_aborted: &Arc<AtomicBool>,
-    ) -> bool {
+    ) -> (bool, Option<Duration>) {
         if !self.is_session_current(session_gen, stop_flag)
             || session_aborted.load(Ordering::Acquire)
         {
-            return false;
+            return (false, None);
         }
 
         // Step 1: Verify live account token via native object equality BEFORE
@@ -1928,7 +1950,7 @@ impl SyncWorker {
         if !self.is_session_current(session_gen, stop_flag)
             || session_aborted.load(Ordering::Acquire)
         {
-            return false;
+            return (false, None);
         }
         if force_retry {
             prov.reset_cancellation();
@@ -1937,32 +1959,36 @@ impl SyncWorker {
         match prov.verify_or_pause_account_in_db(&self.db, &self.secrets, token) {
             Ok(AccountVerification::Matched) => {
                 if trigger == PendingTrigger::AccountCheck {
-                    return true;
+                    return (true, None);
                 }
             }
             Ok(AccountVerification::SignedOut | AccountVerification::MismatchedAccount) => {
                 session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
-                return false;
+                return (false, None);
             }
             Err(IcloudError::AccountSignedOut | IcloudError::AccountMismatch) => {
                 let _ = pause_binding_for_account_change(&self.db, token, None);
                 session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
-                return false;
+                return (false, None);
             }
             Err(err) => {
                 self.update_error_status(session_gen, stop_flag, err.category_code());
-                return true;
+                return (true, None);
             }
         }
 
-        // Mark `Syncing`.
+        // Mark `Syncing`. Clear stale error codes on explicit retry so readers
+        // polling during an active retry pass do not see a pre-retry error.
         if self.is_session_current(session_gen, stop_flag) {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             st.state = WorkerState::Syncing;
+            if force_retry {
+                st.last_error_code = None;
+            }
             st.last_trigger = Some(trigger.to_reconcile_trigger().as_str().to_string());
         }
 
@@ -1994,14 +2020,14 @@ impl SyncWorker {
         if !self.is_session_current(session_gen, stop_flag)
             || session_aborted.load(Ordering::Acquire)
         {
-            return false;
+            return (false, None);
         }
         if prov.verify_account_live().is_err() {
             let _ = prov.verify_or_pause_account_in_db(&self.db, &self.secrets, token);
             session_aborted.store(true, Ordering::Release);
             prov.cancel_transfers();
             self.pause_worker_for_account_mismatch(session_gen);
-            return false;
+            return (false, None);
         }
 
         match rec_res {
@@ -2010,26 +2036,40 @@ impl SyncWorker {
                     matches!(report.publish, PublishCycleOutcome::NeedsRetry { .. });
                 let download_failed = report.downloads.failed > 0;
                 let incomplete_discovery = report.unresolved_discovery_reason.is_some();
+                let waiting_placeholders = report.downloads.pending_placeholders > 0;
+                let placeholder_recheck_after = if report.sibling_libraries.is_empty() {
+                    report
+                        .downloads
+                        .earliest_placeholder_recheck_at
+                        .map(|next_at_ms| {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let wait_ms = next_at_ms.saturating_sub(now_ms).clamp(100, 30_000);
+                            Duration::from_millis(wait_ms as u64)
+                        })
+                } else {
+                    None
+                };
 
                 let (next_state, error_code): (WorkerState, Option<String>) =
-                    if needs_retry || download_failed {
-                        let code = self.detect_redacted_retry_error_code(token);
-                        (WorkerState::Error, Some(code.to_string()))
-                    } else if !report.sibling_libraries.is_empty() {
+                    if !report.sibling_libraries.is_empty() {
                         (
                             WorkerState::AmbiguousSiblings,
                             Some("ambiguous_sibling_libraries".to_string()),
                         )
+                    } else if needs_retry || download_failed {
+                        let code = self.detect_redacted_retry_error_code(token);
+                        (WorkerState::Error, Some(code.to_string()))
                     } else if incomplete_discovery {
                         (WorkerState::Error, Some("incomplete_discovery".to_string()))
                     } else if matches!(
                         report.publish,
                         PublishCycleOutcome::StagedPendingConfirmation { .. }
                     ) || report.has_unresolved_placeholders
+                        || waiting_placeholders
                     {
                         (
                             WorkerState::PendingConfirmation,
-                            if report.has_unresolved_placeholders {
+                            if report.has_unresolved_placeholders || waiting_placeholders {
                                 Some("placeholder_pending".to_string())
                             } else {
                                 None
@@ -2056,7 +2096,7 @@ impl SyncWorker {
                     && !session_aborted.load(Ordering::Acquire)
                     && self.is_binding_still_active(token);
                 if !should_emit {
-                    return false;
+                    return (false, None);
                 }
 
                 {
@@ -2090,7 +2130,7 @@ impl SyncWorker {
                 {
                     self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
                 }
-                true
+                (true, placeholder_recheck_after)
             }
             Err(ReconcileError::RemoteFormatUnsupported { .. }) => {
                 {
@@ -2112,25 +2152,25 @@ impl SyncWorker {
                     };
                     self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
                 }
-                false
+                (false, None)
             }
             Err(ReconcileError::Publish(DurablePublishError::AccountMismatch { .. })) => {
                 let _ = prov.verify_or_pause_account_in_db(&self.db, &self.secrets, token);
                 session_aborted.store(true, Ordering::Release);
                 prov.cancel_transfers();
                 self.pause_worker_for_account_mismatch(session_gen);
-                false
+                (false, None)
             }
             Err(ReconcileError::Publish(DurablePublishError::StaleBinding { .. }))
             | Err(ReconcileError::Publish(DurablePublishError::StaleCallback { .. }))
             | Err(ReconcileError::StaleCallback { .. }) => {
                 // Binding invalidated concurrently; exit cleanly without emitting.
-                false
+                (false, None)
             }
             Err(other) => {
                 let code = classify_error_text(&other.to_string(), &other);
                 self.update_error_status(session_gen, stop_flag, code);
-                true
+                (true, None)
             }
         }
     }
@@ -2159,6 +2199,7 @@ impl SyncWorker {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT last_error FROM sync_download_queue
              WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND status = 'failed'
                AND last_error IS NOT NULL AND last_error != ''
              ORDER BY updated_at DESC LIMIT 1",
         ) {

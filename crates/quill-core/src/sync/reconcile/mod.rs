@@ -33,7 +33,7 @@ use crate::sync::merge::{MergeError, WriterId};
 use crate::sync::publish::{
     check_not_aborted, ensure_publication_schema_ready_on, load_staged_generation_summary_on,
     publish_cycle_with_remote_check_and_abort, verify_active_binding_on, BindingToken,
-    DestinationKey, DurablePublishError, ProviderError, PublishCycleOutcome,
+    DestinationKey, DurablePublishError, ProviderError, ProviderResult, PublishCycleOutcome,
     PublicationRuntimeMode, SyncObjectProvider,
 };
 
@@ -473,7 +473,42 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
     provider: &mut P,
     trigger: ReconcileTrigger,
     options: &ReconcileOptions,
+    hook: Option<&mut InstallBoundaryHook<'_>>,
+) -> ReconcileResult<ReconcileReport> {
+    reconcile_with_hooks_and_siblings(db, token, runtime_mode, provider, trigger, options, hook, &[])
+}
+
+pub(crate) fn reconcile_with_known_siblings<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    trigger: ReconcileTrigger,
+    options: &ReconcileOptions,
+    known_siblings: &[LibraryId],
+) -> ReconcileResult<ReconcileReport> {
+    reconcile_with_hooks_and_siblings(
+        db,
+        token,
+        runtime_mode,
+        provider,
+        trigger,
+        options,
+        None,
+        known_siblings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    trigger: ReconcileTrigger,
+    options: &ReconcileOptions,
     mut hook: Option<&mut InstallBoundaryHook<'_>>,
+    known_siblings: &[LibraryId],
 ) -> ReconcileResult<ReconcileReport> {
     let now = options
         .now_ms
@@ -590,6 +625,8 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
     // 4. Download, independently verify, and atomically install pending binaries.
     let force_retry = options.force_retry_failed
         || matches!(trigger, ReconcileTrigger::Manual | ReconcileTrigger::Repair);
+    let recheck_pending_placeholders =
+        force_retry || trigger == ReconcileTrigger::RemoteNotification;
     let mut downloads = process_download_queue(
         db,
         token,
@@ -597,6 +634,7 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         provider,
         observed_account,
         force_retry,
+        recheck_pending_placeholders,
         now,
         abort_flag,
         hook.as_deref_mut(),
@@ -606,83 +644,14 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
 
     let library_prefix = ObjectKey::library_prefix(&token.destination.library_id);
 
-    // 5. Publish any local edits (desktop, standalone MCP, Keep choices,
-    //    conflict resolutions, or fork-rotated edits). Route remote checks and
-    //    any mid-publish GenerationConflict recovery through the exact same
-    //    atomic receive+projection+download-queue transaction so late racing
-    //    forks or prior-writer advances never commit unprojected, while
-    //    guarding unsafe publication if any peer manifest is transiently
-    //    unreadable OR container discovery was incomplete/conflicted.
-    //    Idle passes publish 0 bytes!
-    let publish = match publish_cycle_with_remote_check_and_abort(
-        db,
-        token,
-        runtime_mode,
-        provider,
-        abort_flag,
-        |db, token, runtime_mode, provider| {
-            let late_rec = receive_remote_updates(
-                db,
-                token,
-                runtime_mode,
-                provider,
-                observed_account,
-                now,
-                abort_flag,
-                None,
-            )?;
-            total_affected.merge_from(&late_rec.affected);
-            if late_rec.queued_downloads > 0 {
-                let late_dl = process_download_queue(
-                    db,
-                    token,
-                    runtime_mode,
-                    provider,
-                    observed_account,
-                    force_retry,
-                    now,
-                    abort_flag,
-                    hook.as_deref_mut(),
-                )?;
-                total_affected.merge_from(&late_dl.affected);
-                downloads.merge_from(&late_dl);
-            }
-            let sibling_discovery_err = provider.discover_sibling_libraries().err();
-            let publish_guard_err = late_rec
-                .transient_peer_manifest_errors
-                .first()
-                .map(|(key, reason)| ProviderError::Transient {
-                    key: Box::new(key.clone()),
-                    reason: format!(
-                        "peer manifest {key} transiently unreadable ({reason}); refusing unsafe publication"
-                    ),
-                })
-                .or(sibling_discovery_err)
-                .or_else(|| {
-                    provider
-                        .unresolved_discovery_reason(&library_prefix)
-                        .map(|reason| ProviderError::Transient {
-                            key: Box::new(ObjectKey::blob(
-                                token.destination.library_id.clone(),
-                                Sha256Digest::from_bytes(&[]),
-                            )),
-                            reason: format!(
-                                "incomplete_discovery ({reason}); refusing unsafe publication"
-                            ),
-                        })
-                });
-            Ok((late_rec.remote_check, publish_guard_err))
-        },
-    ) {
-        Ok(res) => res,
+    // 4b. Check for sibling libraries BEFORE any outbound publication or
+    //     pruning. Carry any sibling IDs already discovered by the caller in
+    //     this same attempt so a changing listing cannot publish or prune after
+    //     an upstream baseline write was skipped.
+    let mut pre_siblings = match discover_unexpected_siblings(provider, &token.destination.library_id) {
+        Ok(sibs) => sibs,
         Err(err) => {
-            let err = match err {
-                ReconcileError::Publish(DurablePublishError::RemoteFormatUnsupported {
-                    object_key,
-                    detail,
-                }) => ReconcileError::RemoteFormatUnsupported { object_key, detail },
-                other => other,
-            };
+            let rec_err = ReconcileError::Provider(err);
             let _ = record_reconcile_attempt_error(
                 db,
                 token,
@@ -690,30 +659,191 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
                 abort_flag,
                 trigger,
                 mcp_snapshot.as_ref(),
-                &err.to_string(),
+                &rec_err.to_string(),
                 now,
             );
-            return Err(err);
+            return Err(rec_err);
+        }
+    };
+    if !known_siblings.is_empty() {
+        for sib in known_siblings {
+            if *sib != token.destination.library_id {
+                pre_siblings.push(sib.clone());
+            }
+        }
+        pre_siblings.sort();
+        pre_siblings.dedup();
+    }
+
+    // 5. Publish any local edits (desktop, standalone MCP, Keep choices,
+    //    conflict resolutions, or fork-rotated edits). Route remote checks and
+    //    any mid-publish GenerationConflict recovery through the exact same
+    //    atomic receive+projection+download-queue transaction so late racing
+    //    forks or prior-writer advances never commit unprojected, while
+    //    guarding unsafe publication if any peer manifest is transiently
+    //    unreadable, unexpected siblings appear, OR container discovery was
+    //    incomplete/conflicted. Idle passes publish 0 bytes!
+    let mut late_siblings: Vec<LibraryId> = Vec::new();
+    let publish = if !pre_siblings.is_empty() {
+        PublishCycleOutcome::PausedAmbiguousSiblings {
+            remote_check: receive.remote_check.clone(),
+        }
+    } else {
+        match publish_cycle_with_remote_check_and_abort(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            abort_flag,
+            |db, token, runtime_mode, provider| {
+                let late_rec = receive_remote_updates(
+                    db,
+                    token,
+                    runtime_mode,
+                    provider,
+                    observed_account,
+                    now,
+                    abort_flag,
+                    None,
+                )?;
+                total_affected.merge_from(&late_rec.affected);
+                if late_rec.queued_downloads > 0 {
+                    let late_dl = process_download_queue(
+                        db,
+                        token,
+                        runtime_mode,
+                        provider,
+                        observed_account,
+                        force_retry,
+                        recheck_pending_placeholders,
+                        now,
+                        abort_flag,
+                        hook.as_deref_mut(),
+                    )?;
+                    total_affected.merge_from(&late_dl.affected);
+                    downloads.merge_from(&late_dl);
+                }
+                let sibling_guard_err =
+                    match discover_unexpected_siblings(provider, &token.destination.library_id) {
+                        Ok(sibs) if !sibs.is_empty() => {
+                            let count = sibs.len();
+                            late_siblings = sibs;
+                            Some(ProviderError::Transient {
+                                key: Box::new(ObjectKey::blob(
+                                    token.destination.library_id.clone(),
+                                    Sha256Digest::from_bytes(&[]),
+                                )),
+                                reason: format!(
+                                    "ambiguous_sibling_libraries: {count} unexpected sibling library(ies) detected; outbound writes paused"
+                                ),
+                            })
+                        }
+                        Ok(_) => None,
+                        Err(err) => Some(err),
+                    };
+                let publish_guard_err = late_rec
+                    .transient_peer_manifest_errors
+                    .first()
+                    .map(|(key, reason)| ProviderError::Transient {
+                        key: Box::new(key.clone()),
+                        reason: format!(
+                            "peer manifest {key} transiently unreadable ({reason}); refusing unsafe publication"
+                        ),
+                    })
+                    .or(sibling_guard_err)
+                    .or_else(|| {
+                        provider
+                            .unresolved_discovery_reason(&library_prefix)
+                            .map(|reason| ProviderError::Transient {
+                                key: Box::new(ObjectKey::blob(
+                                    token.destination.library_id.clone(),
+                                    Sha256Digest::from_bytes(&[]),
+                                )),
+                                reason: format!(
+                                    "incomplete_discovery ({reason}); refusing unsafe publication"
+                                ),
+                            })
+                    });
+                Ok((late_rec.remote_check, publish_guard_err))
+            },
+        ) {
+            Ok(res) => res,
+            Err(ReconcileError::Publish(DurablePublishError::Provider(_)))
+                if !late_siblings.is_empty() =>
+            {
+                PublishCycleOutcome::PausedAmbiguousSiblings {
+                    remote_check: receive.remote_check.clone(),
+                }
+            }
+            Err(err) => {
+                let err = match err {
+                    ReconcileError::Publish(DurablePublishError::RemoteFormatUnsupported {
+                        object_key,
+                        detail,
+                    }) => ReconcileError::RemoteFormatUnsupported { object_key, detail },
+                    other => other,
+                };
+                let _ = record_reconcile_attempt_error(
+                    db,
+                    token,
+                    runtime_mode,
+                    abort_flag,
+                    trigger,
+                    mcp_snapshot.as_ref(),
+                    &err.to_string(),
+                    now,
+                );
+                return Err(err);
+            }
         }
     };
 
     check_not_aborted(abort_flag)?;
 
-    // 6. Safely prune ONLY the local writer's older confirmed manifests and
-    //    unreachable metadata chunks after a new confirmation (retaining latest
-    //    3 confirmed generations + staged work; skipping under any uncertainty).
-    let prune = prune_local_writer_history(db, token, runtime_mode, provider, now)?;
+    // 6. Discover sibling libraries across the container BEFORE any pruning so
+    //    pruning never runs while any unexpected sibling exists (including after
+    //    simultaneous creations), and check for unresolved remote placeholders
+    //    or incomplete discovery. Never auto-join or claim success across
+    //    siblings or incomplete listings.
+    let sibling_libraries = if !pre_siblings.is_empty() {
+        pre_siblings
+    } else if !late_siblings.is_empty() {
+        late_siblings
+    } else {
+        discover_unexpected_siblings(provider, &token.destination.library_id)?
+    };
 
-    // 6b. Discover sibling libraries across the container on EVERY reconciliation
-    //     pass (including after simultaneous creations) and check for unresolved
-    //     remote placeholders or incomplete discovery. Never auto-join or claim
-    //     success across siblings or incomplete listings.
-    let mut sibling_libraries = provider.discover_sibling_libraries()?;
-    sibling_libraries.retain(|id| *id != token.destination.library_id);
-    sibling_libraries.sort();
-    sibling_libraries.dedup();
-    let has_unresolved_placeholders = provider.has_unresolved_placeholders(&library_prefix);
-    let unresolved_discovery_reason = provider.unresolved_discovery_reason(&library_prefix);
+    let pre_prune_unresolved_placeholders = provider.has_unresolved_placeholders(&library_prefix);
+    let pre_prune_unresolved_discovery = provider.unresolved_discovery_reason(&library_prefix);
+
+    // 6b. Safely prune ONLY the local writer's older confirmed manifests and
+    //     unreachable metadata chunks after a new confirmation (retaining
+    //     latest 3 confirmed generations + staged work; skipping under any
+    //     sibling ambiguity or discovery uncertainty).
+    let prune = if !sibling_libraries.is_empty() {
+        PruneOutcome::SkippedUnsafe {
+            reason: format!(
+                "ambiguous_sibling_libraries: {} unexpected sibling library(ies) detected",
+                sibling_libraries.len()
+            ),
+        }
+    } else if let Some(ref reason) = pre_prune_unresolved_discovery {
+        PruneOutcome::SkippedUnsafe {
+            reason: format!("incomplete_discovery: {reason}"),
+        }
+    } else {
+        prune_local_writer_history(db, token, runtime_mode, provider, now)?
+    };
+
+    // Re-read provider discovery/placeholder flags AFTER pruning so any
+    // incomplete listing or newly encountered placeholder recorded during
+    // `prune_local_writer_history` still prevents `verified_complete` and
+    // `last_verified_sync_at` from advancing (while a non-authoritative skip
+    // alone still permits verification).
+    let has_unresolved_placeholders =
+        pre_prune_unresolved_placeholders || provider.has_unresolved_placeholders(&library_prefix);
+    let unresolved_discovery_reason = pre_prune_unresolved_discovery
+        .or_else(|| provider.unresolved_discovery_reason(&library_prefix));
 
     // 7. Advance `last_verified_sync_at` ONLY when ALL known required work is
     //    verified complete (zero incomplete writers, zero remaining download
@@ -750,6 +880,17 @@ pub fn reconcile_with_hooks<P: SyncObjectProvider>(
         verified_complete,
         last_verified_sync_at,
     })
+}
+
+fn discover_unexpected_siblings<P: SyncObjectProvider>(
+    provider: &P,
+    bound_library_id: &LibraryId,
+) -> ProviderResult<Vec<LibraryId>> {
+    let mut siblings = provider.discover_sibling_libraries()?;
+    siblings.retain(|id| id != bound_library_id);
+    siblings.sort();
+    siblings.dedup();
+    Ok(siblings)
 }
 
 /// Standard testable reconciliation entry point for launch, resume,

@@ -1022,7 +1022,7 @@
   "settings.librarySync.attention.unfinishedSetup": "书库 {{code}} 上一次的同步设置尚未完成便已中断。请先断开此 Mac（不会删除本地书籍），然后重新检查 iCloud 并预览确认。",
   "settings.librarySync.attention.pendingOnPreviousAccount_one": "来自原账户的 1 项本地修改仍完整保留在此 Mac 上。",
   "settings.librarySync.attention.pendingOnPreviousAccount_other": "来自原账户的 {{count}} 项本地修改仍完整保留在此 Mac 上。",
-  "settings.librarySync.attention.siblings": "在 iCloud 云盘中发现两个 Quill 书库。为避免误合并，同步已安全暂停。",
+  "settings.librarySync.attention.siblings": "在 iCloud 云盘中发现多个 Quill 书库。为避免自动合并并保护本地修改，上传与清理已安全暂停。待 iCloud 云盘仅保留当前已连接的书库后可点击“重试”，或安全断开此 Mac 连接（不会删除本地书籍）。",
   "settings.librarySync.attention.verification": "Quill 无法验证 iCloud 书库状态，你的本地文件未被修改。",
   "settings.librarySync.attention.unsupported": "此 iCloud 书库需要更新版本的 Quill，请更新后继续同步。",
   "settings.librarySync.attention.generic": "同步已暂停，等待问题解决。你的本地书库安全无损。",

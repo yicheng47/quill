@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
@@ -19,8 +18,6 @@ use flate2::read::ZlibDecoder;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-static PDFIUM_VALIDATE_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::db::Db;
 use crate::sync::blob::{
@@ -1515,19 +1512,19 @@ pub(crate) fn verify_readable_book_bytes(bytes: &[u8], fmt: BookFormat) -> Resul
             if !bytes.starts_with(b"%PDF-") {
                 return Err("PDF payload missing %PDF- header".to_string());
             }
-            let _guard = PDFIUM_VALIDATE_LOCK.lock().ok();
-            match crate::pdfium::pdfium() {
-                Ok(pdfium) => {
-                    match pdfium.load_pdf_from_byte_slice(bytes, None) {
-                        Ok(doc) => {
-                            if doc.pages().is_empty() {
-                                return Err("PDF contains zero readable pages".to_string());
-                            }
+            match crate::pdfium::with_pdfium(|pdfium| {
+                match pdfium.load_pdf_from_byte_slice(bytes, None) {
+                    Ok(doc) => {
+                        if doc.pages().is_empty() {
+                            Err("PDF contains zero readable pages".to_string())
+                        } else {
                             Ok(())
                         }
-                        Err(e) => Err(format!("PDF failed real PDFium parse: {e}")),
                     }
+                    Err(e) => Err(format!("PDF failed real PDFium parse: {e}")),
                 }
+            }) {
+                Ok(res) => res,
                 Err(_) => verify_pdf_structural_fallback(bytes),
             }
         }

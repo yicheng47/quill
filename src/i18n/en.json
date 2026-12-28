@@ -1022,7 +1022,7 @@
   "settings.librarySync.attention.unfinishedSetup": "Your previous sync setup for Library {{code}} stopped before finishing. Disconnect this Mac to clear the paused setup without deleting your local books, then check iCloud again to preview and confirm.",
   "settings.librarySync.attention.pendingOnPreviousAccount_one": "1 local change from the previous account is still preserved on this Mac.",
   "settings.librarySync.attention.pendingOnPreviousAccount_other": "{{count}} local changes from the previous account are still preserved on this Mac.",
-  "settings.librarySync.attention.siblings": "Two Quill libraries were found in iCloud Drive. Sync paused safely instead of merging them automatically.",
+  "settings.librarySync.attention.siblings": "More than one Quill library was found in iCloud Drive. Outbound syncing and cleanup are paused safely so your local changes stay intact instead of merging libraries automatically. Once iCloud Drive has only your connected library, click Retry — or disconnect this Mac safely without deleting local books.",
   "settings.librarySync.attention.verification": "Quill couldn't verify the iCloud library state. Your local files were not modified.",
   "settings.librarySync.attention.unsupported": "This iCloud library requires a newer version of Quill. Update Quill to resume syncing.",
   "settings.librarySync.attention.generic": "Sync paused until the issue is resolved. Your local library is safe.",

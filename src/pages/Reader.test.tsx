@@ -4,6 +4,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { act, forwardRef, useEffect, useImperativeHandle } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -3790,6 +3791,411 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       color: "green",
       textContent: "Phone highlighted sentence",
     });
+  });
+
+  it("handles M6 PDF multi-page ranges, desktop+phone rects, PDF bookmarks, missing cover, recolor, no-echo resume, and final real page turn", async () => {
+    const phonePage = "pdf:page:12";
+    const phoneRect = "pdf:page:12:10.0,20.0,100.0,20.0";
+    const desktopRect = "pdf:v1:p12;r=12:10,20,110,40";
+    const multiPage = "pdf:v1:p12-13;r=12:10,20,110,40|12,4,100,16;13:30,680,66,702";
+    const pdfBook = {
+      id: "book-m6-pdf-interop",
+      title: "Coverless Interop PDF",
+      author: "Author",
+      format: "pdf" as const,
+      file_path: "/tmp/corpus-05.pdf",
+      cover_data: null,
+      pages: 25,
+      progress: 48,
+      status: "reading" as const,
+      current_cfi: phonePage,
+      available: true,
+    };
+
+    let highlights = [
+      {
+        id: "hl-phone-rect",
+        book_id: pdfBook.id,
+        cfi_range: phoneRect,
+        color: "yellow",
+        note: "Phone rect",
+        textContent: undefined,
+        text_content: "Phone rect text",
+        created_at: 100,
+        updated_at: 100,
+      },
+      {
+        id: "hl-desktop-rect",
+        book_id: pdfBook.id,
+        cfi_range: desktopRect,
+        color: "blue",
+        note: "Desktop rect",
+        text_content: "Desktop rect text",
+        created_at: 101,
+        updated_at: 101,
+      },
+      {
+        id: "hl-multipage",
+        book_id: pdfBook.id,
+        cfi_range: multiPage,
+        color: "pink",
+        note: "Multi-page",
+        text_content: "Cross-page text",
+        created_at: 102,
+        updated_at: 102,
+      },
+    ];
+    const bookmarks = [
+      { id: "bm-phone-12", book_id: pdfBook.id, cfi: phonePage, label: "Phone p12", created_at: 103 },
+      { id: "bm-desktop-12", book_id: pdfBook.id, cfi: "pdf:v1:p12", label: "Mac p12", created_at: 104 },
+    ];
+
+    testState.getBook.mockResolvedValue(pdfBook);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.invoke.mockImplementation((cmd: string, rawArgs?: unknown) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-m6-pdf",
+          bookAvailability: "ready",
+          coverAvailability: "missing",
+          errorCode: null,
+          position: { status: "reading", progress: 48, locator: phonePage },
+          positions: null,
+          survival: null,
+        });
+      }
+      if (cmd === "list_highlights") return Promise.resolve(highlights);
+      if (cmd === "list_bookmarks") return Promise.resolve(bookmarks);
+      if (cmd === "sync_get_highlight_states") {
+        return Promise.resolve(
+          highlights.map((h) => ({
+            highlightId: h.id,
+            color: h.color,
+            hasNoteConflict: false,
+            noteVariants: [{ value: h.note, versionTokens: [`v1.${h.id}`] }],
+            survival: null,
+            deleteStateToken: `dt1.${h.id}`,
+          })),
+        );
+      }
+      if (cmd === "update_highlight_color") {
+        highlights = highlights.map((h) =>
+          h.id === args.id ? { ...h, color: String(args.color) } : h,
+        );
+        return Promise.resolve();
+      }
+      return Promise.resolve([]);
+    });
+
+    await renderReader(`/reader/${pdfBook.id}`);
+    await flushAsync();
+
+    // All three highlight locators attach under exact raw values even with cover missing.
+    for (const h of highlights) {
+      expect(testState.pdfViewerHandle?.addAnnotation).toHaveBeenCalledWith({
+        value: h.cfi_range,
+        color: h.color,
+        textContent: h.text_content,
+      });
+    }
+
+    // Initial layout relocate forwards initialLayout=true (no echo).
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p12",
+        fraction: 11 / 24,
+        pageInfo: { current: 12, total: 25 },
+        isInitialLayout: true,
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      pdfBook.id,
+      46,
+      "pdf:v1:p12",
+      true,
+      "sess-m6-pdf",
+    );
+
+    // BookmarksPanel resolves all PDF highlight + bookmark locators to page 12.
+    const panelBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Highlights & Bookmarks"]',
+    )!;
+    await act(async () => {
+      panelBtn.click();
+    });
+    await flushAsync();
+    const resolved = await testState.lastBookmarksResolvePages!([
+      phonePage,
+      "pdf:v1:p12",
+      phoneRect,
+      desktopRect,
+      multiPage,
+    ]);
+    expect(resolved.get(phonePage)).toBe(12);
+    expect(resolved.get("pdf:v1:p12")).toBe(12);
+    expect(resolved.get(phoneRect)).toBe(12);
+    expect(resolved.get(desktopRect)).toBe(12);
+    expect(resolved.get(multiPage)).toBe(12);
+
+    // Recolor the multi-page highlight -> preserves hl-multipage ID and raw multi-page locator!
+    await act(async () => {
+      testState.pdfViewerProps!.onShowAnnotation({
+        value: multiPage,
+        x: 150,
+        y: 260,
+        sectionIndex: 12,
+      });
+    });
+    await flushAsync();
+    testState.pdfViewerHandle!.deleteAnnotation.mockClear();
+    testState.pdfViewerHandle!.addAnnotation.mockClear();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="purple"]')!.click();
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith("update_highlight_color", {
+      id: "hl-multipage",
+      color: "purple",
+    });
+    expect(testState.pdfViewerHandle!.deleteAnnotation).toHaveBeenCalledWith({ value: multiPage });
+    expect(testState.pdfViewerHandle!.addAnnotation).toHaveBeenCalledWith({
+      value: multiPage,
+      color: "purple",
+      textContent: "Cross-page text",
+    });
+
+    // Final real page turn writes pdf:v1:p13 with initialLayout=false.
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p13",
+        fraction: 12 / 24,
+        pageInfo: { current: 13, total: 25 },
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      pdfBook.id,
+      50,
+      "pdf:v1:p13",
+      false,
+      "sess-m6-pdf",
+    );
+  });
+
+  it("exercises pinned foliate-js epubcfi parsing/resolution and mocked Reader relocate/recolor wiring for EPUB ranges, NFD locators, missing cover, and real page turn", async () => {
+    // Valid EPUB3/Foliate CFIs: two-comma range `(parent,start,end)` and bracketed NFD ID assertion.
+    const epubInitial = "epubcfi(/6/8!/4/2[cafe\u0301]/2/1:0)";
+    const epubRange = "epubcfi(/6/4!/4/2/2,/1:0,/1:24)";
+    const epubNext = "epubcfi(/6/10!/4/2/2/1:0)";
+
+    // Verify all three CFIs directly against the pinned `public/foliate-js/epubcfi.js` parser & DOM resolver.
+    const epubcfiUrl = pathToFileURL(
+      path.resolve(process.cwd(), "public/foliate-js/epubcfi.js"),
+    ).href;
+    const epubcfi = (await import(/* @vite-ignore */ epubcfiUrl)) as {
+      parse: (cfi: string) => unknown;
+      collapse: (cfi: string, toEnd?: boolean) => string;
+      toRange: (doc: Document, parts: unknown) => Range;
+      fromRange: (range: Range) => string;
+    };
+
+    const parsedRange = epubcfi.parse(epubRange) as {
+      parent: unknown[];
+      start: unknown[];
+      end: unknown[];
+    };
+    expect(parsedRange.parent).toHaveLength(2);
+    expect(parsedRange.start).toHaveLength(1);
+    expect(parsedRange.end).toHaveLength(1);
+    expect(epubcfi.collapse(epubRange, false)).toBe("epubcfi(/6/4!/4/2/2/1:0)");
+    expect(epubcfi.collapse(epubRange, true)).toBe("epubcfi(/6/4!/4/2/2/1:24)");
+    expect(epubcfi.collapse(epubInitial, false)).toBe(epubInitial);
+    expect(epubcfi.collapse(epubInitial, true)).toBe(epubInitial);
+    expect(epubcfi.collapse(epubNext, false)).toBe(epubNext);
+    expect(epubcfi.collapse(epubInitial, false)).not.toContain("NaN");
+
+    const xhtml = new DOMParser().parseFromString(
+      `<html><head></head><body><section id="cafe\u0301"><p>Fear is the mind-killer. Still waters.</p></section></body></html>`,
+      "application/xhtml+xml",
+    );
+    const resolvedRange = epubcfi.toRange(xhtml, {
+      parent: [parsedRange.parent[1]],
+      start: parsedRange.start,
+      end: parsedRange.end,
+    });
+    expect(resolvedRange.toString()).toBe("Fear is the mind-killer.");
+    const parsedInitial = epubcfi.parse(epubInitial) as unknown[];
+    const resolvedInitial = epubcfi.toRange(xhtml, [parsedInitial[1]]);
+    expect(resolvedInitial.collapsed).toBe(true);
+    expect(resolvedInitial.startOffset).toBe(0);
+    expect(resolvedInitial.startContainer.textContent).toBe(
+      "Fear is the mind-killer. Still waters.",
+    );
+
+    const epubBook = {
+      id: "book-m6-epub-interop",
+      title: "Coverless Interop EPUB",
+      author: "Author",
+      format: "epub" as const,
+      file_path: "/tmp/corpus-01.epub",
+      cover_data: null,
+      pages: null,
+      progress: 34,
+      status: "reading" as const,
+      current_cfi: epubInitial,
+      available: true,
+    };
+
+    let highlights = [
+      {
+        id: "hl-epub-range",
+        book_id: epubBook.id,
+        cfi_range: epubRange,
+        color: "yellow",
+        note: "EPUB range note",
+        text_content: "Fear is the mind-killer.",
+        created_at: 200,
+        updated_at: 200,
+      },
+    ];
+
+    testState.getBook.mockResolvedValue(epubBook);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.invoke.mockImplementation((cmd: string, rawArgs?: unknown) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-m6-epub",
+          bookAvailability: "ready",
+          coverAvailability: "missing",
+          errorCode: null,
+          position: { status: "reading", progress: 34, locator: epubInitial },
+          positions: null,
+          survival: null,
+        });
+      }
+      if (cmd === "list_highlights") return Promise.resolve(highlights);
+      if (cmd === "sync_get_highlight_states") {
+        return Promise.resolve([
+          {
+            highlightId: "hl-epub-range",
+            color: highlights[0].color,
+            hasNoteConflict: false,
+            noteVariants: [{ value: "EPUB range note", versionTokens: ["v1.epub"] }],
+            survival: null,
+            deleteStateToken: "dt1.epub",
+          },
+        ]);
+      }
+      if (cmd === "update_highlight_color") {
+        highlights = highlights.map((h) =>
+          h.id === args.id ? { ...h, color: String(args.color) } : h,
+        );
+        return Promise.resolve();
+      }
+      return Promise.resolve([]);
+    });
+
+    // Mocked foliate-view relocate & command wiring (real live corpus 01 EPUB rendering runs in QA).
+    testState.viewInit.mockImplementationOnce(async () => {
+      const viewEl = container.querySelector("foliate-view")!;
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { cfi: epubInitial, fraction: 0.34, tocItem: { label: "Ch 1" }, reason: "navigation" },
+        }),
+      );
+    });
+
+    await renderReader(`/reader/${epubBook.id}`);
+    await flushAsync();
+    const view = container.querySelector("foliate-view") as HTMLElement & {
+      addAnnotation: ReturnType<typeof vi.fn>;
+      deleteAnnotation: ReturnType<typeof vi.fn>;
+    };
+    expect(view).not.toBeNull();
+    // Initial EPUB relocate during view.init() forwards initialLayout=true (zero echo).
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      epubBook.id,
+      34,
+      epubInitial,
+      true,
+      "sess-m6-epub",
+    );
+
+    await act(async () => {
+      view.dispatchEvent(new CustomEvent("create-overlay", { detail: { index: 0 } }));
+    });
+    await flushAsync();
+    expect(view.addAnnotation).toHaveBeenCalledWith({
+      value: epubRange,
+      color: "yellow",
+    });
+
+    // Anchor reflow after init continues to stay initialLayout=true (zero echo).
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      view.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { cfi: epubInitial, fraction: 0.34, tocItem: { label: "Ch 1" }, reason: "anchor" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      epubBook.id,
+      34,
+      epubInitial,
+      true,
+      "sess-m6-epub",
+    );
+
+    // Recolor EPUB range highlight -> preserves exact original ID and raw EPUB CFI range.
+    await act(async () => {
+      view.dispatchEvent(
+        new CustomEvent("show-annotation", {
+          detail: {
+            value: epubRange,
+            index: 0,
+            range: {
+              getBoundingClientRect: () => ({ left: 80, top: 120, width: 100, height: 18 }),
+            },
+          },
+        }),
+      );
+    });
+    await flushAsync();
+    view.deleteAnnotation.mockClear();
+    view.addAnnotation.mockClear();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="green"]')!.click();
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith("update_highlight_color", {
+      id: "hl-epub-range",
+      color: "green",
+    });
+    expect(view.deleteAnnotation).toHaveBeenCalledWith({ value: epubRange });
+    expect(view.addAnnotation).toHaveBeenCalledWith({ value: epubRange, color: "green" });
+
+    // Final real EPUB page turn emits initialLayout=false.
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      view.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { cfi: epubNext, fraction: 0.42, tocItem: { label: "Ch 2" }, reason: "page" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      epubBook.id,
+      42,
+      epubNext,
+      false,
+      "sess-m6-epub",
+    );
   });
 });
 

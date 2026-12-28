@@ -1049,11 +1049,13 @@ pub enum DownloadScheduleDecision {
     Failed(IcloudTransferErrorKind),
 }
 
+const PLACEHOLDER_START_GRACE_MS: i64 = 3_000;
+
 struct DownloadRequestScheduler {
     max_concurrent: usize,
     initial_backoff_ms: i64,
     max_backoff_ms: i64,
-    in_flight: BTreeMap<ObjectKey, PathBuf>,
+    in_flight: BTreeMap<ObjectKey, (PathBuf, i64)>,
     retries: BTreeMap<ObjectKey, DownloadRetryState>,
     total_requests_issued: u64,
     peak_concurrent: usize,
@@ -1117,12 +1119,12 @@ impl DownloadRequestScheduler {
     /// Release slots for any previously requested items that finished
     /// downloading, encountered a download error, or disappeared.
     fn reap_completed<B: IcloudSystemBackend>(&mut self, backend: &B, now_ms: i64) {
-        let keys: Vec<(ObjectKey, PathBuf)> = self
+        let keys: Vec<(ObjectKey, PathBuf, i64)> = self
             .in_flight
             .iter()
-            .map(|(k, p)| (k.clone(), p.clone()))
+            .map(|(k, (p, ts))| (k.clone(), p.clone(), *ts))
             .collect();
-        for (key, path) in keys {
+        for (key, path, requested_at_ms) in keys {
             match backend.item_state(&path) {
                 Ok(state) => {
                     if state.exists && state.download_status == DownloadAvailability::Current {
@@ -1132,7 +1134,13 @@ impl DownloadRequestScheduler {
                         self.in_flight.remove(&key);
                         self.record_retry(key, now_ms, format!("{}: {}", kind.as_str(), detail));
                     } else if !state.exists || !state.is_downloading {
-                        // Download stopped without materializing; apply backoff before re-requesting.
+                        // On macOS iCloud, `is_downloading` can lag an
+                        // acknowledged `start_downloading` call with no error;
+                        // hold the slot briefly during startup grace before
+                        // treating a silent non-starting request as stopped.
+                        if now_ms.saturating_sub(requested_at_ms) < PLACEHOLDER_START_GRACE_MS {
+                            continue;
+                        }
                         self.in_flight.remove(&key);
                         self.record_retry(key, now_ms, "download_not_materialized".to_string());
                     }
@@ -1160,8 +1168,19 @@ impl DownloadRequestScheduler {
         }
         self.reap_completed(backend, now_ms);
 
+        if let Ok(Some(avail)) = backend.available_disk_bytes(container_root) {
+            if avail < min_free_bytes {
+                self.in_flight.remove(key);
+                self.record_retry(key.clone(), now_ms, "low_disk_space".to_string());
+                return DownloadScheduleDecision::DeferredLowDiskSpace;
+            }
+        }
+
         if self.in_flight.contains_key(key) {
-            return DownloadScheduleDecision::AlreadyInFlight;
+            if !force_retry {
+                return DownloadScheduleDecision::AlreadyInFlight;
+            }
+            self.in_flight.remove(key);
         }
         if !force_retry {
             if let Some(retry) = self.retries.get(key) {
@@ -1174,16 +1193,10 @@ impl DownloadRequestScheduler {
             return DownloadScheduleDecision::DeferredConcurrencyLimit;
         }
 
-        if let Ok(Some(avail)) = backend.available_disk_bytes(container_root) {
-            if avail < min_free_bytes {
-                self.record_retry(key.clone(), now_ms, "low_disk_space".to_string());
-                return DownloadScheduleDecision::DeferredLowDiskSpace;
-            }
-        }
-
         match backend.start_downloading(path) {
             Ok(()) => {
-                self.in_flight.insert(key.clone(), path.to_path_buf());
+                self.in_flight
+                    .insert(key.clone(), (path.to_path_buf(), now_ms));
                 self.total_requests_issued = self.total_requests_issued.saturating_add(1);
                 self.peak_concurrent = self.peak_concurrent.max(self.in_flight.len());
                 DownloadScheduleDecision::Requested
@@ -2482,14 +2495,13 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         if !pre_state.exists {
             if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
                 self.record_placeholder(key);
-                let _ = self.request_placeholder_download(
-                    key,
-                    self.force_download_retry.load(Ordering::Acquire),
-                );
-                return Err(ProviderError::Transient {
-                    key: Box::new(key.clone()),
-                    reason: "placeholder_pending: download requested".to_string(),
-                });
+                let decision = self
+                    .request_placeholder_download(
+                        key,
+                        self.force_download_retry.load(Ordering::Acquire),
+                    )
+                    .map_err(|e| map_icloud_to_provider_err(key, e))?;
+                return Err(map_placeholder_schedule_decision(key, decision));
             }
             return Err(ProviderError::NotFound {
                 key: Box::new(key.clone()),
@@ -2513,10 +2525,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                     ),
                 });
             }
-            return Err(ProviderError::Transient {
-                key: Box::new(key.clone()),
-                reason: format!("placeholder_pending: {decision:?}"),
-            });
+            return Err(map_placeholder_schedule_decision(key, decision));
         }
         if let Some((kind, ref detail)) = pre_state.downloading_error {
             self.record_placeholder(key);
@@ -2626,14 +2635,13 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         if !pre_state.exists {
             if icloud_placeholder_path(&target_path).is_some_and(|p| p.exists()) {
                 self.record_placeholder(key);
-                let _ = self.request_placeholder_download(
-                    key,
-                    self.force_download_retry.load(Ordering::Acquire),
-                );
-                return Err(ProviderError::Transient {
-                    key: Box::new(key.clone()),
-                    reason: "placeholder_pending: download requested".to_string(),
-                });
+                let decision = self
+                    .request_placeholder_download(
+                        key,
+                        self.force_download_retry.load(Ordering::Acquire),
+                    )
+                    .map_err(|e| map_icloud_to_provider_err(key, e))?;
+                return Err(map_placeholder_schedule_decision(key, decision));
             }
             return Err(ProviderError::NotFound {
                 key: Box::new(key.clone()),
@@ -2657,10 +2665,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                     ),
                 });
             }
-            return Err(ProviderError::Transient {
-                key: Box::new(key.clone()),
-                reason: format!("placeholder_pending: {decision:?}"),
-            });
+            return Err(map_placeholder_schedule_decision(key, decision));
         }
         if let Some((kind, ref detail)) = pre_state.downloading_error {
             self.record_placeholder(key);
@@ -3147,6 +3152,43 @@ pub(super) fn is_materialized_current(state: &UbiquitousItemState) -> bool {
         && state.downloading_error.is_none()
         && !state.is_downloading
         && state.download_status == DownloadAvailability::Current
+}
+
+fn map_placeholder_schedule_decision(
+    key: &ObjectKey,
+    decision: DownloadScheduleDecision,
+) -> ProviderError {
+    match decision {
+        DownloadScheduleDecision::DeferredLowDiskSpace => {
+            map_icloud_to_provider_err(key, IcloudError::LowDiskSpace)
+        }
+        DownloadScheduleDecision::Cancelled => {
+            map_icloud_to_provider_err(key, IcloudError::Cancelled)
+        }
+        DownloadScheduleDecision::Failed(kind) => {
+            let icloud_err = match kind {
+                IcloudTransferErrorKind::QuotaExceeded => IcloudError::QuotaExceeded,
+                IcloudTransferErrorKind::Offline => IcloudError::Offline,
+                IcloudTransferErrorKind::LowDiskSpace => IcloudError::LowDiskSpace,
+                IcloudTransferErrorKind::PermissionDenied => IcloudError::PermissionDenied,
+                IcloudTransferErrorKind::CoordinatorFailed => IcloudError::CoordinatorFailed {
+                    code: "coordinator_failed".to_string(),
+                },
+                IcloudTransferErrorKind::Cancelled => IcloudError::Cancelled,
+                IcloudTransferErrorKind::Transient => IcloudError::Io {
+                    code: "download_request_failed".to_string(),
+                },
+            };
+            map_icloud_to_provider_err(key, icloud_err)
+        }
+        DownloadScheduleDecision::Requested
+        | DownloadScheduleDecision::AlreadyInFlight
+        | DownloadScheduleDecision::DeferredConcurrencyLimit
+        | DownloadScheduleDecision::DeferredBackoff => ProviderError::Transient {
+            key: Box::new(key.clone()),
+            reason: format!("placeholder_pending: {decision:?}"),
+        },
+    }
 }
 
 pub(super) fn is_confirmed_current(state: &UbiquitousItemState) -> bool {
