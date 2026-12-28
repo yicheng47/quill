@@ -40,9 +40,10 @@ Quill is a local-first AI-powered ebook reader. It reads EPUBs and PDFs, provide
 │                    ▼                                 ▼                       │
 │     ┌─────────────────────────────┐      ┌──────────────────────────┐        │
 │     │ Local app_data_dir          │      │ AI provider API / Codex  │        │
-│     │  quill.db (SQLite WAL)      │      │  (OpenAI, Anthropic,     │        │
+│     │  quill.db (SQLite WAL 018)  │      │  (OpenAI, Anthropic,     │        │
 │     │  secrets.db (credentials)   │      │   Ollama, custom, Codex) │        │
 │     │  device.json                │      └──────────────────────────┘        │
+│     │  .sync-install-token        │                                          │
 │     │  books/ (EPUB/PDF)          │                                          │
 │     │  covers/ (legacy covers)    │                                          │
 │     └─────────────────────────────┘                                          │
@@ -113,9 +114,12 @@ Quill's domain is a personal reading library. The objects are simpler than Runne
 │                                                                            │
 └────────────────────────────────────────────────────────────────────────────┘
 
-┌─ Device & inert legacy schema tables ──────────────────────────────────────┐
+┌─ Device, v2 sync state & inert legacy schema tables ───────────────────────┐
 │                                                                            │
-│   DeviceIdentity         UUID persisted at `device.json` (kept for #370)   │
+│   DeviceIdentity         UUID persisted at `device.json`                   │
+│   sync_* tables (015–18) Dormant on never-linked libraries; causal history,│
+│                          destinations, staged generations, downloads,      │
+│                          recovery runs, and migration baselines for #370   │
 │   _pending_publish       inert legacy table from migration 011             │
 │   _replay_state          inert legacy table from migration 010             │
 │   _tombstones            inert legacy table from migration 010             │
@@ -153,10 +157,11 @@ Sensitive settings (API keys) live in `secrets.db`, not the main settings table.
 
 ```
 <app_data_base_dir>/com.wycstudios.quill/   (local_dir — always local)
-├── quill.db                                SQLite database (WAL mode)
+├── quill.db                                SQLite database (WAL mode, schema 018)
 ├── quill.db-wal                            WAL journal
-├── secrets.db                              API keys (local-only)
-├── device.json                             Stable device UUID (retained for #370)
+├── secrets.db                              API keys, bound account tokens & sync consent (local-only)
+├── device.json                             Stable device UUID
+├── .sync-install-token                     Backup-excluded installation token for restore detection
 ├── .mcp-notify                             Sentinel JSON for MCP write-back
 ├── books/                                  EPUB/PDF files
 ├── covers/                                 Legacy on-disk covers (backfilled into cover_data)
@@ -170,21 +175,38 @@ Sensitive settings (API keys) live in `secrets.db`, not the main settings table.
 - **Write connection** — used by mutation commands (transactional mutations via `Db::with_tx`, which uses `BEGIN IMMEDIATE`, plus direct write-connection statements for single-statement updates). One writer at a time (SQLite's built-in serialization).
 - **Read-only connection** — used by query commands (`Db::reader()`). WAL mode lets concurrent readers proceed alongside the writer without blocking.
 
-`Db::init_with_backfill(app_data_dir)` creates `books/` and `covers/`, opens `quill.db` in WAL mode, applies shipped migrations `001`–`014`, migrates legacy absolute paths to relative paths, and reports whether `cover_data` backfill is needed.
+`Db::init_with_backfill(app_data_dir)` creates `books/` and `covers/`, opens `quill.db` in WAL mode, applies shipped migrations `001`–`018`, migrates legacy absolute paths to relative paths, and reports whether `cover_data` backfill is needed.
 
 ### 4.3 Secrets store
 
-`secrets.db` is a separate SQLite file with a single `secrets` table. Keeping secrets separate ensures credentials stay isolated from general library data and prevents accidental exposure through bulk queries or future sync. Early versions stored API keys in the main `settings` table; on startup, `Secrets::migrate_from_settings` moves them into `secrets.db` and deletes the originals.
+`secrets.db` is a separate SQLite file with a single `secrets` table. Keeping secrets separate ensures credentials stay isolated from general library data and prevents accidental exposure through bulk queries or sync. In addition to AI API keys, `secrets.db` holds local-only archived iCloud account tokens and per-destination upload consent records (`sync:consent:...`), none of which ever leave the device. Early versions stored API keys in the main `settings` table; on startup, `Secrets::migrate_from_settings` moves them into `secrets.db` and deletes the originals.
 
-## 5. Sync status — *clean slate ahead of Quill Cloud (#370)*
+## 5. Library Sync (`#370`) — *local-first v2 engine, currently locked off pending signed qualification*
 
-The legacy iCloud Drive event-log engine (per-device JSONL logs, snapshots, LWW replay, iCloud file coordination, dual `data_dir` splitting, macOS iCloud entitlements, and iCloud Sync settings UI) was removed in `#370` M1 to prepare for Quill Cloud's server-ordered entity-sync protocol.
+The legacy iCloud Drive event-log engine was removed in `#370` M1 and replaced across M2–M5c with a local-first, causal v2 reconciliation engine under `crates/quill-core/src/sync/` (`merge`, `capture`, `identity`, `format`, `publish`, `reconcile`, `icloud`, `worker`, `recovery`, `controller`, `reader_state`) backed by migrations `015`–`018`.
 
-**Upgrade note for iCloud-synced Macs.** In older Mac builds with iCloud Sync in Settings (such as `v1.3.4` and pre-`#370` M1 nightlies), enabling sync relocated `books/` and `covers/` out of local app data into the iCloud container, whereas local-only desktop builds from `#370` M1 onward open only `local_dir` and intentionally have no automatic copy-back path. Before installing a local-only desktop build on a Mac where iCloud Sync is enabled, turn off sync in the older sync-capable version, wait for the local copy to finish, and verify that a book opens.
+### 5.1 Current availability and qualification boundary
 
-Two compatibility pieces remain intentionally untouched:
-- **`DeviceIdentity`** (`crates/quill-core/src/sync/device.rs`, stored at `device.json`) continues to load or initialize on boot so installs preserve a stable device UUID across the transition.
-- **Shipped migrations `001`–`014`** remain unmodified so existing local `quill.db` files stay valid; the legacy `_replay_state`, `_tombstones`, `_pending_publish` tables and `updated_by_device` columns remain inert until superseded.
+- **Locked off in ordinary builds (`MAC_REAL_ICLOUD_QUALIFIED = false`).** Ordinary macOS builds, public `nightly` builds (which share `com.wycstudios.quill`), development builds, and all Windows builds remain **local-only** with zero cloud sync traffic and no Library Sync UI. Carrying the signed macOS iCloud entitlement and embedded provisioning profile alone does not activate sync.
+- **Unverified pairings.** Live signed **Mac ↔ Mac** iCloud sync remains unverified until isolated two-Mac qualification completes on Mac Studio and MacBook Pro (see [`docs/tests/regression/README.md`](../tests/regression/README.md#signed-two-mac-qualification-procedure-mac-studio-and-macbook-pro)). Live **Mac ↔ iPhone** paired sync is qualified separately and remains unverified; byte-level format/parser parity and simulated reader checks (including merged `yicheng47/quill-ios` PR #49 at `85d16c03` / `a784270`) are tracked separately from signed live-device runs.
+- **Windows and Google Drive next.** Windows stays local-only with zero Apple dependencies and no iCloud controls. Optional Google Drive sync (M7, bringing Mac ↔ Windows convergence over the same v2 format and merge engine) follows after iCloud ships.
+- **Dev-only synthetic testing.** Automated and local Mac QA tests exercise the full controller, worker, recovery, and UI stack strictly via the non-default `sync-local-test-backend` Cargo feature on macOS development builds (`is_dev == true`), reading a fixed sibling harness directory outside `com.wycstudios.quill-dev` with an explicit marker and JSONL audit log — never via environment variables, URLs, or renderer flags.
+
+### 5.2 Wire format, provider-managed storage, and data boundaries
+
+- **Provider-managed storage without Quill E2EE.** Production v2 sync writes compact, content-addressed UTF-8 JSON manifests/chunks and immutable binary blobs under `Documents/v2/libraries/<library-id>/` in the user's `iCloud.com.wycstudios.quill` container with `format_version = 2` and `protection_mode = "provider_managed"`. Quill adds no client-side encryption, no Quill-managed encryption key, no key recovery, and no end-to-end encryption claim. Unsupported versions, unknown modes, or draft/production mode mixing fail closed.
+- **Data sent vs excluded (Library Sync scope).** Synced domains are books (EPUB/PDF binaries, covers, metadata), complete reading-position tuples (status, progress, EPUB/PDF locators), highlights (ranges, colors, competing notes, selected text), bookmarks, vocabulary words and additive per-writer review counts, collections and memberships, per-book chats and deterministically ordered messages, causal history/deletion markers, and migration baselines. Library Sync never uploads raw SQLite/WAL/journal files (rejected even as blob payloads), `secrets.db`, API keys or OAuth tokens (used only when calling configured AI providers), account tokens, consent records, app settings, reader `localStorage` prefs, device-derived `pages`, local paths, `device.json`, `.sync-install-token`, dictionaries, or ephemeral translations.
+- **Explicit consent and post-link resume.** On an unlinked library, cold boot, opening Settings, and clicking Later make zero cloud sync provider calls and keep `capture_state = Inactive` with zero outbox rows (`sync_dirty_revisions`) on never-linked libraries. Explicit Check iCloud performs strictly read-only inspection. Publishing requires explicit preview approval and unchecked acknowledgement of `quill.sync.provider_managed.no_quill_e2ee.v1`, stored locally in `secrets.db` bound strictly to `(disclosure_id, device_uuid, provider, account_id, library_id)` and cleared on disconnect, rollback, or local reset. Once a destination is linked, subsequent launches automatically resume background sync (`host.rs` / `LibrarySyncController::maybe_resume_confirmed_destination_async`) until disconnected or paused.
+
+### 5.3 Retention, recovery, and destination isolation
+
+- **Retention and Keep/Delete survival.** Causal deletion markers stay in writer metadata chunks so stale devices never resurrect deleted items, while unseen concurrent edits to a deleted item or its descendants keep the item and its parent visible until explicitly resolved via Keep or Delete (`docs/features/370-library-sync.md`). Shared book and cover blobs under `blobs/` are retained across deletions in the first release (no blob GC), so deleted books can continue to consume cloud storage. Safe local-writer pruning retains the latest three confirmed generations plus staged work only when the provider proves authoritative complete listing coverage; because macOS iCloud Drive listings are non-authoritative (`authoritative_for_pruning = false`), macOS iCloud retains superseded writer manifests and metadata chunks rather than risking unsafe deletion (quantified in the 359-book simulated production benchmark).
+- **Legacy upgrade warning and recovery.** In older Mac builds with legacy iCloud Sync in Settings (such as `v1.3.4` and pre-`#370` M1 nightlies), enabling sync relocated `books/` and `covers/` into the iCloud container, whereas current local-only builds open only `local_dir` without automatically copying legacy files back. Before replacing such an older build with a local-only build, open the older build, turn off legacy iCloud Sync, wait for the local copy-back to finish, and verify a book opens until signed legacy recovery passes. On qualified builds, M5a/M5b recovery inspects legacy iCloud sources read-only, leaves originals intact, offers one-time local-only copy-back (no cloud writes, no upload consent) or v2 migration with a shared baseline (`migrations/sha256-*.json`), and maintains a verified local rollback backup guarded against stale post-recovery edits.
+- **Single-destination isolation.** One library binds to at most one `(provider, account_id, library_id)` destination. Local sync history (`sync_*` tables, tombstones, pending revisions, migration baselines) stays bound to that destination; switching to another account or destination while non-local history is retained is blocked fail-closed with zero writes to the foreign destination, even when dirty queues are empty or `library_id` matches. Readers can reconnect the original account and library with fresh unchecked consent or stay disconnected for offline reading. Disconnect stops the worker, invalidates callbacks, retains local books, edits, and history, and leaves remote iCloud files untouched.
+
+Two legacy compatibility pieces remain intentionally preserved:
+- **`DeviceIdentity`** (`crates/quill-core/src/sync/device.rs`, stored at `device.json`) stays stable across upgrades and separate from each database's backup-excluded `.sync-install-token` and rotatable `writer_id`.
+- **Shipped migrations `001`–`014`** remain unmodified; legacy `_replay_state`, `_tombstones`, and `_pending_publish` tables stay intact as read-only inputs for legacy recovery.
 
 ## 6. Boot sequence
 
@@ -199,7 +221,7 @@ electron/main/index.ts
      b. Configure PDFium path (`pdfium::set_configured_path`) if resolved
      c. Resolve local_dir (`<app_data_base_dir>/com.wycstudios.quill[-dev]/`)
      d. Load or create DeviceIdentity (`device.json`)
-     e. `Db::init_with_backfill(&local_dir)` → runs migrations 001–014, returns `needs_cover_backfill`
+     e. `Db::init_with_backfill(&local_dir)` → runs migrations 001–018, returns `needs_cover_backfill`
      f. If `needs_cover_backfill`: spawn `cover-backfill` thread → `db.backfill_cover_data()`
      g. Init `Secrets` store, migrate legacy secrets, run AI startup migration
      h. Spawn `.mcp-notify` watcher
