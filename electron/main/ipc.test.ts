@@ -237,4 +237,36 @@ describe("registerIpcHandlers platform and updater channels", () => {
     close(senderEvent);
     expect(isMaximized(senderEvent)).toBe(false);
   });
+
+  it("forwards library_sync_* commands through quill:invoke and returns redacted errors cleanly", async () => {
+    const core = {
+      dispatch: vi
+        .fn()
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            platformSupported: true,
+            controlsEnabled: false,
+            disabledReason: "pending_qualification",
+            state: "disabled",
+          }),
+        )
+        .mockRejectedValueOnce(new Error("sync_error:pending_qualification")),
+    } as never;
+    registerIpcHandlers(core);
+
+    const invokeHandler = state.handlers.get("quill:invoke")!;
+    await expect(invokeHandler({}, "library_sync_get_status", "{}")).resolves.toEqual({
+      ok: true,
+      data: {
+        platformSupported: true,
+        controlsEnabled: false,
+        disabledReason: "pending_qualification",
+        state: "disabled",
+      },
+    });
+    await expect(invokeHandler({}, "library_sync_check_icloud", "{}")).resolves.toEqual({
+      ok: false,
+      error: "sync_error:pending_qualification",
+    });
+  });
 });

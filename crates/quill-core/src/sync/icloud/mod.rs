@@ -32,9 +32,14 @@
 
 #[cfg(target_os = "macos")]
 pub mod native_macos;
+pub mod read_only;
 pub mod simulated_backend;
 #[cfg(test)]
 mod tests;
+
+pub use read_only::{
+    ContainerDiscovery, IcloudLegacySource, ReadOnlyIcloudInspector, ReadOnlyIcloudProvider,
+};
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -625,6 +630,18 @@ pub trait IcloudSystemBackend: Send + Sync + 'static {
         on_account_change: Arc<dyn Fn() + Send + Sync>,
         on_remote_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn IcloudObserverHandle>, IcloudError>;
+
+    /// Ensure initial container metadata gathering has completed before
+    /// read-only inspection lists `Documents/`. Bounded by `timeout` and
+    /// cooperative `cancel`; never writes or creates directories.
+    fn ensure_metadata_gathered(
+        &self,
+        _container_root: &Path,
+        _cancel: &AtomicBool,
+        _timeout: Duration,
+    ) -> Result<(), IcloudError> {
+        Ok(())
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -3122,7 +3139,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
 // Helpers
 // -----------------------------------------------------------------------------
 
-fn is_materialized_current(state: &UbiquitousItemState) -> bool {
+pub(super) fn is_materialized_current(state: &UbiquitousItemState) -> bool {
     state.exists
         && !state.is_symlink
         && state.is_regular_file
@@ -3132,7 +3149,7 @@ fn is_materialized_current(state: &UbiquitousItemState) -> bool {
         && state.download_status == DownloadAvailability::Current
 }
 
-fn is_confirmed_current(state: &UbiquitousItemState) -> bool {
+pub(super) fn is_confirmed_current(state: &UbiquitousItemState) -> bool {
     is_materialized_current(state)
         && state.is_uploaded
         && !state.is_uploading
@@ -3174,7 +3191,7 @@ fn reject_non_provider_managed_baseline_in_icloud(
     Ok(())
 }
 
-fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), IcloudError> {
+pub(super) fn open_regular_file_nofollow(path: &Path) -> Result<(File, FileIdentity), IcloudError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -3283,7 +3300,7 @@ pub(crate) fn is_icloud_placeholder_name(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".icloud") && name.len() > ".icloud".len() + 1
 }
 
-fn validate_scoped_prefix(bound_library: &LibraryId, prefix: &str) -> ProviderResult<()> {
+pub(super) fn validate_scoped_prefix(bound_library: &LibraryId, prefix: &str) -> ProviderResult<()> {
     if prefix.is_empty()
         || !prefix.is_ascii()
         || prefix.starts_with('/')
@@ -3304,7 +3321,7 @@ fn validate_scoped_prefix(bound_library: &LibraryId, prefix: &str) -> ProviderRe
     Ok(())
 }
 
-fn map_icloud_to_provider_err(key: &ObjectKey, err: IcloudError) -> ProviderError {
+pub(super) fn map_icloud_to_provider_err(key: &ObjectKey, err: IcloudError) -> ProviderError {
     match err {
         IcloudError::SymlinkRejected
         | IcloudError::PathAliasingRejected
@@ -3323,7 +3340,7 @@ fn map_icloud_to_provider_err(key: &ObjectKey, err: IcloudError) -> ProviderErro
     }
 }
 
-fn finalize_sha256(hasher: Sha256) -> Sha256Digest {
+pub(super) fn finalize_sha256(hasher: Sha256) -> Sha256Digest {
     let raw = hasher.finalize();
     let mut hex = String::with_capacity(7 + 64);
     hex.push_str("sha256:");
@@ -3334,7 +3351,7 @@ fn finalize_sha256(hasher: Sha256) -> Sha256Digest {
     Sha256Digest::parse_canonical(&hex).expect("valid sha256 output")
 }
 
-fn stream_hash_open_file(f: &mut File) -> Result<ObjectMeta, IcloudError> {
+pub(super) fn stream_hash_open_file(f: &mut File) -> Result<ObjectMeta, IcloudError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
     let mut total = 0u64;

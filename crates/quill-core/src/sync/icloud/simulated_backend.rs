@@ -127,6 +127,17 @@ struct DeviceInjectedState {
     omitted_from_list: BTreeSet<String>,
     /// Whether initial metadata gathering has completed (mirrors macOS `NSMetadataQuery`).
     metadata_gathering_finished: bool,
+    /// Mirror `MacOsIcloudBackend::resolve_container_root` resetting gathering
+    /// readiness on every resolution until `ensure_metadata_gathered` completes.
+    reset_gathering_on_resolve: bool,
+    /// Mirror `MacOsIcloudBackend` requiring container resolution before
+    /// `current_account_token()` can read the ubiquitous token on a cold start.
+    require_resolve_before_token: bool,
+    resolved_once: bool,
+    /// Optional injected error returned by `ensure_metadata_gathered`.
+    gathering_error: Option<IcloudError>,
+    /// Count of `ensure_metadata_gathered` invocations.
+    gathering_calls: usize,
     /// Whether `list_tree` reports `listing_complete = true`.
     listing_complete: bool,
     /// Whether `list_tree` reports `authoritative_for_pruning = true`.
@@ -174,6 +185,11 @@ impl Default for DeviceInjectedState {
             item_state_errors: BTreeMap::new(),
             omitted_from_list: BTreeSet::new(),
             metadata_gathering_finished: true,
+            reset_gathering_on_resolve: false,
+            require_resolve_before_token: false,
+            resolved_once: false,
+            gathering_error: None,
+            gathering_calls: 0,
             listing_complete: true,
             authoritative_for_pruning: true,
             next_list_tree_failures: VecDeque::new(),
@@ -380,6 +396,35 @@ impl InjectedIcloudBackend {
             .metadata_gathering_finished = finished;
     }
 
+    pub fn set_reset_gathering_on_resolve(&self, reset: bool) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_gathering_on_resolve = reset;
+    }
+
+    pub fn set_require_resolve_before_token(&self, require: bool) {
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        dev.require_resolve_before_token = require;
+        if require {
+            dev.resolved_once = false;
+        }
+    }
+
+    pub fn set_gathering_error(&self, err: Option<IcloudError>) {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gathering_error = err;
+    }
+
+    pub fn gathering_calls(&self) -> usize {
+        self.device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gathering_calls
+    }
+
     pub fn fail_next_list_tree(&self, err: IcloudError) {
         self.device
             .lock()
@@ -435,6 +480,17 @@ impl InjectedIcloudBackend {
     pub fn mark_evicted(&self, key: &ObjectKey) {
         let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         dev.evicted_paths.insert(container_relative_key(key));
+    }
+
+    pub fn set_evicted_rel_path(&self, container_rel_path: &str, evicted: bool) {
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        if evicted {
+            dev.evicted_paths.insert(container_rel_path.to_string());
+        } else {
+            dev.evicted_paths.remove(container_rel_path);
+            dev.downloading_paths.remove(container_rel_path);
+            dev.downloading_errors.remove(container_rel_path);
+        }
     }
 
     /// Mark `key` as a stale local copy (`DownloadAvailability::Downloaded` —
@@ -619,7 +675,7 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         consent: &IcloudConsent,
         _timeout: Duration,
     ) -> Result<PathBuf, IcloudError> {
-        let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
         if dev.enforce_dev_guard && is_dev {
             return Err(IcloudError::RefusedInDev);
         }
@@ -629,6 +685,10 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
         if let Some(ref err) = dev.resolve_error {
             return Err(err.clone());
         }
+        if dev.reset_gathering_on_resolve {
+            dev.metadata_gathering_finished = false;
+        }
+        dev.resolved_once = true;
         Ok(self.container_root.clone())
     }
 
@@ -643,6 +703,9 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             h();
         }
         let dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        if dev.require_resolve_before_token && !dev.resolved_once {
+            return Err(IcloudError::ConsentRequired);
+        }
         if let Some(ref err) = dev.account_token_error {
             return Err(err.clone());
         }
@@ -893,6 +956,26 @@ impl IcloudSystemBackend for InjectedIcloudBackend {
             on_remote_change,
         });
         Ok(Box::new(SimulatedObserverHandle { active, stop_hook }))
+    }
+
+    fn ensure_metadata_gathered(
+        &self,
+        _container_root: &Path,
+        cancel: &AtomicBool,
+        _timeout: Duration,
+    ) -> Result<(), IcloudError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(IcloudError::Cancelled);
+        }
+        let mut dev = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        dev.gathering_calls += 1;
+        if let Some(ref err) = dev.gathering_error {
+            return Err(err.clone());
+        }
+        if dev.reset_gathering_on_resolve {
+            dev.metadata_gathering_finished = true;
+        }
+        Ok(())
     }
 }
 

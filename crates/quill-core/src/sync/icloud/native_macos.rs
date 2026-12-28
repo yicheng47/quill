@@ -1144,6 +1144,71 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
         )?;
         Ok(Box::new(handle))
     }
+
+    fn ensure_metadata_gathered(
+        &self,
+        container_root: &Path,
+        cancel: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<(), IcloudError> {
+        require_off_main()?;
+        let authorized = self.require_authorized_container()?;
+        if container_root != authorized.root {
+            return Err(IcloudError::PathAliasingRejected);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(IcloudError::Cancelled);
+        }
+        if self.metadata_gathering_finished() {
+            return Ok(());
+        }
+
+        let gathering_flag = self.reset_gathering_flag();
+        let gathered_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let sig_for_cb = Arc::clone(&gathered_signal);
+        let flag_for_cb = Arc::clone(&gathering_flag);
+        let handle = MacOsObserverHandle::spawn_notification_loop(
+            true,
+            None,
+            Arc::new(|| {}),
+            Some(Arc::new(move || {
+                if flag_for_cb.load(Ordering::Acquire) {
+                    let (l, c) = &*sig_for_cb;
+                    *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    c.notify_all();
+                }
+            })),
+            Arc::clone(&gathering_flag),
+        )?;
+
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            if cancel.load(Ordering::Acquire) {
+                break Err(IcloudError::Cancelled);
+            }
+            if gathering_flag.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // Leave gathering_flag = false so `list_tree` reports
+                // `listing_complete = false` instead of inferring empty!
+                break Ok(());
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            let (l, c) = &*gathered_signal;
+            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                break Ok(());
+            }
+            let _ = c.wait_timeout(guard, wait);
+        };
+
+        let _ = handle.stop_bounded(Duration::from_secs(2));
+        result
+    }
 }
 
 fn existing_ancestor(path: &Path) -> Option<PathBuf> {

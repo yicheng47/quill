@@ -21,6 +21,7 @@
 
 pub mod blob;
 pub mod capture;
+pub mod controller;
 pub mod device;
 pub mod format;
 pub mod icloud;
@@ -30,7 +31,11 @@ pub mod merge;
 pub mod publish;
 pub mod reconcile;
 pub mod recovery;
+#[cfg(all(target_os = "macos", feature = "sync-local-test-backend"))]
+pub mod test_harness;
 pub mod worker;
 
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod controller_tests;

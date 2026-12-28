@@ -1283,6 +1283,15 @@ async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
         Arc::clone(&host) as Arc<dyn ShellHost>,
         true,
     );
+    let sync_controller = crate::sync::controller::LibrarySyncController::new(
+        local_dir.clone(),
+        true,
+        db.clone(),
+        Arc::clone(&secrets),
+        device.clone(),
+        Arc::clone(&host) as Arc<dyn ShellHost>,
+        Arc::clone(&sync_worker),
+    );
 
     let core = Arc::new(Core {
         local_dir: local_dir.clone(),
@@ -1297,6 +1306,7 @@ async fn dispatch_delete_chat_unsubscribes_idle_codex_thread() {
         dictionary: DictionaryManager::new(None, local_dir.join("dictionaries")),
         host: Arc::clone(&host) as Arc<dyn ShellHost>,
         sync_worker,
+        sync_controller,
         write_queue: OrderedWriteQueue::new(),
         mcp_notify_watcher: std::sync::Mutex::new(None),
     });

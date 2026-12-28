@@ -571,6 +571,9 @@ mod tests {
             RecoveryBlocker::PausedDestinationBlocksBinding { .. } => {
                 "paused_destination_blocks_binding"
             }
+            RecoveryBlocker::CrossDestinationHistoryConflict { .. } => {
+                "cross_destination_history_conflict"
+            }
         }
     }
 

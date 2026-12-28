@@ -52,8 +52,9 @@ use super::inventory::{
 };
 use super::legacy_source::{LegacySource, SourceCopyOutcome, SourceReadOutcome};
 use super::planner::{
-    apply_classified_local_edits_to_state, preview_recovery, ConflictDecisionChoice, ConflictKind,
-    PlannedAssetCopy, PreviewRequest, RecoveryPreview, RecoveryScenario,
+    apply_classified_local_edits_to_state, check_destination_isolation_on,
+    preview_recovery_with_account_switch, ConflictDecisionChoice, ConflictKind, PlannedAssetCopy,
+    PreviewRequest, RecoveryBlocker, RecoveryPreview, RecoveryScenario,
 };
 use super::{
     ensure_recovery_schema_ready_on, RecoveryError, RecoveryResult, RecoveryRunPhase,
@@ -434,8 +435,38 @@ pub fn commit_recovery<P: SyncObjectProvider>(
     account_observer: Option<&dyn AccountIdentityObserver>,
     cancel: &CancellationToken,
     space_provider: &dyn AvailableSpaceProvider,
+    boundary_hook: Option<&mut RecoveryBoundaryHook<'_>>,
+    copy_failure_hook: Option<&mut CopyFailureHook<'_>>,
+) -> RecoveryResult<CommitRecoveryReport> {
+    commit_recovery_with_account_switch(
+        db,
+        confirmation,
+        legacy_source,
+        provider,
+        account_observer,
+        cancel,
+        space_provider,
+        boundary_hook,
+        copy_failure_hook,
+        None,
+    )
+}
+
+/// Like [`commit_recovery`], allowing an explicitly user-confirmed switch away
+/// from a specific `paused_account_mismatch` destination (still failing closed
+/// if any other destination is active or holds an unresolved staged generation).
+#[allow(clippy::too_many_arguments)]
+pub fn commit_recovery_with_account_switch<P: SyncObjectProvider>(
+    db: &Db,
+    confirmation: &RecoveryConfirmation,
+    legacy_source: Option<&dyn LegacySource>,
+    provider: Option<&mut P>,
+    account_observer: Option<&dyn AccountIdentityObserver>,
+    cancel: &CancellationToken,
+    space_provider: &dyn AvailableSpaceProvider,
     mut boundary_hook: Option<&mut RecoveryBoundaryHook<'_>>,
     mut copy_failure_hook: Option<&mut CopyFailureHook<'_>>,
+    allow_account_switch_from: Option<&DestinationKey>,
 ) -> RecoveryResult<CommitRecoveryReport> {
     let now = confirmation
         .now_ms
@@ -483,11 +514,12 @@ pub fn commit_recovery<P: SyncObjectProvider>(
 
     // 2. Recompute preview read-only and verify preview freshness, blockers,
     //    and explicit conflict decisions BEFORE touching disk or SQLite.
-    let fresh_preview = preview_recovery(
+    let fresh_preview = preview_recovery_with_account_switch(
         db,
         &confirmation.request,
         legacy_source,
         provider.as_deref(),
+        allow_account_switch_from,
     )?;
     if fresh_preview.preview_fingerprint != confirmation.expected_preview_fingerprint {
         return Err(RecoveryError::StalePreview {
@@ -496,6 +528,16 @@ pub fn commit_recovery<P: SyncObjectProvider>(
         });
     }
     if !fresh_preview.can_commit {
+        if let Some(RecoveryBlocker::CrossDestinationHistoryConflict { reason, .. }) =
+            fresh_preview
+                .blockers
+                .iter()
+                .find(|b| matches!(b, RecoveryBlocker::CrossDestinationHistoryConflict { .. }))
+        {
+            return Err(RecoveryError::CrossDestinationHistoryConflict {
+                reason: reason.clone(),
+            });
+        }
         let reasons: Vec<String> = fresh_preview
             .blockers
             .iter()
@@ -681,11 +723,12 @@ pub fn commit_recovery<P: SyncObjectProvider>(
             return Err(err);
         }
     }
-    let recheck_preview = preview_recovery(
+    let recheck_preview = preview_recovery_with_account_switch(
         db,
         &confirmation.request,
         legacy_source,
         provider.as_deref(),
+        allow_account_switch_from,
     )?;
     if !recheck_preview.can_commit
         || recheck_preview.preview_fingerprint != confirmation.expected_preview_fingerprint
@@ -891,9 +934,9 @@ pub fn commit_recovery<P: SyncObjectProvider>(
             &staged_books,
             &pre_install_file_digests,
         )?;
-        if let Some(src) = legacy_source {
+        if let (Some(src), Some(expected_fp)) = (legacy_source, &fresh_preview.legacy_source_fingerprint) {
             let live_src = inventory_legacy_source(src)?;
-            if Some(live_src.source_fingerprint) != fresh_preview.legacy_source_fingerprint {
+            if &live_src.source_fingerprint != expected_fp {
                 return Err(RecoveryError::StalePreview {
                     reason: "legacy source changed between file staging and SQLite commit"
                         .to_string(),
@@ -994,6 +1037,25 @@ pub fn commit_recovery<P: SyncObjectProvider>(
             });
         }
 
+        // Recheck single-library destination isolation atomically inside
+        // `BEGIN IMMEDIATE` BEFORE any SQLite mutation or binding!
+        if let Some(ref dest) = confirmation.request.destination {
+            let iso = check_destination_isolation_on(&tx, dest)?;
+            if !iso.safe {
+                drop(tx);
+                drop(conn);
+                let reason = iso.reason.unwrap_or_else(|| {
+                    "cross-destination single-library history isolation check failed".to_string()
+                });
+                let _ = undo_owned_pre_commit_files(db, &journal);
+                journal.phase = RecoveryRunPhase::RolledBack;
+                journal.last_error = Some(reason.clone());
+                let _ = write_journal_atomic(&run_abs_dir, &journal);
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(RecoveryError::CrossDestinationHistoryConflict { reason });
+            }
+        }
+
         let local_sync = load_local_state_opt_on(&tx)?
             .ok_or_else(|| RecoveryError::CorruptState("sync_local_state missing".into()))?;
         let layered = apply_classified_local_edits_to_state(
@@ -1075,7 +1137,9 @@ pub fn commit_recovery<P: SyncObjectProvider>(
         } else {
             // V2 sync mode: persist full causal ReplicaState, advance writer
             // counter / revision_seq for any newly layered unpublished local
-            // edits, activate capture, and persist baseline provenance.
+            // edits, activate capture, and persist baseline provenance. Never
+            // drop or overwrite foreign history — unsafe switches are blocked
+            // before commit.
             persist_replica_state_on(&tx, &merged_state, now)?;
 
             let mut rev_seq = local_sync.revision_seq;
@@ -1169,12 +1233,13 @@ pub fn commit_recovery<P: SyncObjectProvider>(
             } else {
                 None
             };
-            Some(bind_destination_in_tx(
+            Some(bind_destination_in_tx_with_switch(
                 &tx,
                 dest,
                 confirmation.request.protection_mode,
                 last_synced_digest.as_deref(),
                 now,
+                allow_account_switch_from,
             )?)
         } else {
             None
@@ -1664,6 +1729,206 @@ pub fn commit_recovery<P: SyncObjectProvider>(
 /// committed book files. Also completes interrupted `RollingBack` runs, undoes
 /// ONLY run-owned pre-commit files on `ApplyingFiles`, and enforces active
 /// matching account + approved `binding_epoch` before any remote PUT!
+/// Strict canonical validation for core-minted recovery run IDs (`rec-<uuid>`
+/// matching `format!("rec-{}", Uuid::new_v4())`). Rejects path traversal,
+/// separators, uppercase/non-canonical variants, and arbitrary strings before
+/// any filesystem join or journal read.
+pub fn validate_canonical_run_id(run_id: &str) -> RecoveryResult<()> {
+    let valid = run_id
+        .strip_prefix("rec-")
+        .and_then(|rest| {
+            Uuid::parse_str(rest)
+                .ok()
+                .map(|u| u.hyphenated().to_string() == rest)
+        })
+        .unwrap_or(false);
+    if !valid {
+        return Err(RecoveryError::CorruptState(
+            "invalid canonical recovery run_id".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_contained_run_dir(data_dir: &Path, run_id: &str) -> RecoveryResult<PathBuf> {
+    validate_canonical_run_id(run_id)?;
+    let runs_root = data_dir.join(RECOVERY_RUNS_REL_DIR);
+    let root_meta = fs::symlink_metadata(&runs_root).map_err(|_| {
+        RecoveryError::CorruptState("recovery runs directory does not exist".to_string())
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(RecoveryError::CorruptState(
+            "recovery runs directory is not a real directory".to_string(),
+        ));
+    }
+    let canon_root = fs::canonicalize(&runs_root).map_err(|e| {
+        RecoveryError::CorruptState(format!("canonicalize recovery runs root: {e}"))
+    })?;
+    let run_abs_dir = runs_root.join(run_id);
+    let run_meta = fs::symlink_metadata(&run_abs_dir).map_err(|_| {
+        RecoveryError::CorruptState("recovery run directory does not exist".to_string())
+    })?;
+    if run_meta.file_type().is_symlink() || !run_meta.is_dir() {
+        return Err(RecoveryError::CorruptState(
+            "recovery run directory is not a real non-symlink directory".to_string(),
+        ));
+    }
+    let canon_run = fs::canonicalize(&run_abs_dir)
+        .map_err(|e| RecoveryError::CorruptState(format!("canonicalize recovery run dir: {e}")))?;
+    if !canon_run.starts_with(&canon_root) || canon_run == canon_root {
+        return Err(RecoveryError::CorruptState(
+            "recovery run directory escapes runs root".to_string(),
+        ));
+    }
+    let journal_path = run_abs_dir.join("journal.json");
+    let j_meta = fs::symlink_metadata(&journal_path).map_err(|_| {
+        RecoveryError::CorruptState("recovery journal does not exist".to_string())
+    })?;
+    if j_meta.file_type().is_symlink() || !j_meta.is_file() {
+        return Err(RecoveryError::CorruptState(
+            "recovery journal is not a regular non-symlink file".to_string(),
+        ));
+    }
+    Ok(run_abs_dir)
+}
+
+/// Read-only verification that `run_id` is a valid, contained recovery run
+/// whose verified rollback snapshot exists and is NOT stale against live
+/// SQLite + disk state. Mutates NOTHING so callers can validate before
+/// stopping an active sync worker.
+pub fn precheck_rollback_eligibility(db: &Db, run_id: &str) -> RecoveryResult<()> {
+    validate_active_library_paths(&db.data_dir)?;
+    let run_abs_dir = validate_contained_run_dir(&db.data_dir, run_id)?;
+    let mut journal = read_journal(&run_abs_dir)?;
+    if journal.run_id != run_id {
+        return Err(RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: "journal run_id mismatch".to_string(),
+        });
+    }
+    if journal.phase != RecoveryRunPhase::RollingBack {
+        reconcile_journal_with_db(db, run_id, &mut journal)?;
+    }
+    if matches!(
+        journal.phase,
+        RecoveryRunPhase::RolledBack
+            | RecoveryRunPhase::Staging
+            | RecoveryRunPhase::RollbackVerified
+            | RecoveryRunPhase::ApplyingFiles
+    ) {
+        return Err(RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: format!("run in phase {} cannot be rolled back", journal.phase.as_str()),
+        });
+    }
+    // Preserve guarded rollback for post-commit verified cancellations
+    // (e.g. pre-publish cancel or account mismatch that recorded
+    // `post_commit_db_fingerprint`), while still rejecting pre-commit
+    // cancellations that never committed local data.
+    if journal.phase == RecoveryRunPhase::Cancelled && journal.post_commit_db_fingerprint.is_none()
+    {
+        return Err(RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: "pre-commit cancelled run has no committed state to roll back".to_string(),
+        });
+    }
+    let expected_rb_rel = format!("{RECOVERY_RUNS_REL_DIR}/{run_id}/rollback");
+    let rb_rel = journal.rollback_rel_dir.clone().ok_or_else(|| {
+        RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: "run has no rollback directory".to_string(),
+        }
+    })?;
+    if rb_rel != expected_rb_rel {
+        return Err(RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: "journal rollback_rel_dir mismatch".to_string(),
+        });
+    }
+    let expected_manifest_sha = journal.rollback_manifest_sha.clone().ok_or_else(|| {
+        RecoveryError::RollbackVerificationFailed {
+            run_id: run_id.to_string(),
+            detail: "run has no rollback manifest digest".to_string(),
+        }
+    })?;
+    let rb_abs = db.data_dir.join(&rb_rel);
+    let (manifest, _) = verify_rollback_dir_integrity(&rb_abs, &expected_manifest_sha, run_id)?;
+
+    let conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let run_row_phase: Option<String> = conn
+        .query_row(
+            "SELECT phase FROM sync_recovery_runs WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if journal.phase == RecoveryRunPhase::RollingBack && run_row_phase.is_none() {
+        return Ok(());
+    }
+    verify_rollback_not_stale_on_conn(&conn, &db.data_dir, run_id, &journal, &manifest, &rb_rel)
+}
+
+/// Mark any in-progress `Publishing` / `DbCommitted` recovery run for a
+/// disconnected destination as cleanly `Cancelled` while keeping ALL local
+/// books, annotations, and separate dirty/staged sync history intact so
+/// restarting after disconnect never strands the user demanding revoked consent.
+pub fn mark_pending_publication_cancelled_on_disconnect(
+    db: &Db,
+    dest: &DestinationKey,
+) -> RecoveryResult<usize> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let run_ids: Vec<String> = {
+        let mut conn = db
+            .conn
+            .lock()
+            .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT run_id FROM sync_recovery_runs
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND phase IN ('db_committed', 'publishing')",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in &ids {
+            tx.execute(
+                "UPDATE sync_recovery_runs
+                 SET phase = 'cancelled', last_error = 'disconnected_before_remote_confirmation',
+                     updated_at = ?1
+                 WHERE run_id = ?2",
+                params![now, id],
+            )?;
+        }
+        tx.commit()?;
+        ids
+    };
+
+    for id in &run_ids {
+        if let Ok(run_abs_dir) = validate_contained_run_dir(&db.data_dir, id) {
+            if let Ok(mut journal) = read_journal(&run_abs_dir) {
+                if journal.run_id == *id {
+                    journal.phase = RecoveryRunPhase::Cancelled;
+                    journal.last_error =
+                        Some("disconnected_before_remote_confirmation".to_string());
+                    journal.updated_at = now;
+                    let _ = write_journal_atomic(&run_abs_dir, &journal);
+                }
+            }
+        }
+    }
+    Ok(run_ids.len())
+}
+
 pub fn resume_recovery<P: SyncObjectProvider>(
     db: &Db,
     run_id: &str,
@@ -1672,10 +1937,39 @@ pub fn resume_recovery<P: SyncObjectProvider>(
     observed_account_id: Option<&str>,
     now_ms: Option<i64>,
 ) -> RecoveryResult<ResumeRecoveryReport> {
+    resume_recovery_cancellable(
+        db,
+        run_id,
+        provider,
+        runtime_mode,
+        observed_account_id,
+        None,
+        now_ms,
+    )
+}
+
+/// Same as `resume_recovery`, with optional cooperative cancellation wired
+/// through the existing `ExternalCancelGuard` on the provider and into
+/// `ReconcileOptions::abort_flag` so disconnect/shutdown/reset cancels an
+/// in-flight resume without issuing further PUTs or finalizing after cancel.
+pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
+    db: &Db,
+    run_id: &str,
+    provider: Option<&mut P>,
+    runtime_mode: PublicationRuntimeMode,
+    observed_account_id: Option<&str>,
+    cancel: Option<&CancellationToken>,
+    now_ms: Option<i64>,
+) -> RecoveryResult<ResumeRecoveryReport> {
     let now = now_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     validate_active_library_paths(&db.data_dir)?;
-    let run_abs_dir = db.data_dir.join(RECOVERY_RUNS_REL_DIR).join(run_id);
+    let run_abs_dir = validate_contained_run_dir(&db.data_dir, run_id)?;
     let mut journal = read_journal(&run_abs_dir)?;
+    if journal.run_id != run_id {
+        return Err(RecoveryError::CorruptState(
+            "journal run_id does not match requested run_id".to_string(),
+        ));
+    }
 
     // Authoritative SQLite reconciliation: once `sync_recovery_runs` has a
     // committed row for `run_id`, SQLite wins over any stale pre-commit file
@@ -1986,6 +2280,18 @@ pub fn resume_recovery<P: SyncObjectProvider>(
             validate_protection_mode_for_runtime(mode, runtime_mode)?;
             prov.validate_runtime_and_protection_mode(mode, runtime_mode)?;
 
+            // Guard publication resume against cross-destination history
+            // contamination BEFORE any provider read, baseline PUT, or reconcile!
+            let iso = check_destination_isolation_on(&db.reader(), &dest)?;
+            if !iso.safe {
+                return Err(RecoveryError::CrossDestinationHistoryConflict {
+                    reason: iso.reason.unwrap_or_else(|| {
+                        "cross-destination single-library history isolation check failed"
+                            .to_string()
+                    }),
+                });
+            }
+
             // Enforce active destination + exact approved `binding_epoch`:
             // NEVER rebind a disconnected or replaced destination!
             let Some(approved_epoch) = journal.approved_binding_epoch else {
@@ -2098,6 +2404,16 @@ pub fn resume_recovery<P: SyncObjectProvider>(
                 }
             }
 
+            // Wire cooperative cancellation through the existing provider
+            // external cancellation guard BEFORE any provider preflight reads
+            // (`verify_remote_safe_before_publish`), baseline PUTs, or reconcile!
+            if let Some(tok) = cancel {
+                tok.check("before_resume_preflight")?;
+            }
+            let abort_flag = cancel.map(|tok| Arc::clone(&tok.cancelled));
+            let cancel_guard = ExternalCancelGuard::attach_optional(prov, abort_flag.clone());
+            let prov = &mut *cancel_guard.provider;
+
             if let Err(err) = verify_remote_safe_before_publish(
                 db,
                 &dest,
@@ -2112,12 +2428,21 @@ pub fn resume_recovery<P: SyncObjectProvider>(
                 expected_baseline_bytes.as_deref(),
                 journal.explicit_baseline_selected,
             ) {
+                if cancel.is_some_and(|tok| tok.cancelled.load(Ordering::Acquire)) {
+                    return Err(RecoveryError::Cancelled {
+                        reason: "cancelled during verify_remote_safe_before_publish".to_string(),
+                    });
+                }
                 let reason = err.to_string();
                 journal.last_error = Some(reason.clone());
                 journal.updated_at = now;
                 let _ = update_run_phase_in_db(db, run_id, previous_phase, Some(&reason), now);
                 let _ = write_journal_atomic(&run_abs_dir, &journal);
                 return Err(err);
+            }
+
+            if let Some(tok) = cancel {
+                tok.check("after_resume_preflight")?;
             }
 
             // Check whether the DB & files were STILL unchanged before resume,
@@ -2163,6 +2488,10 @@ pub fn resume_recovery<P: SyncObjectProvider>(
                 _ => None,
             };
 
+            if let Some(tok) = cancel {
+                tok.check("before_resume_publish")?;
+            }
+
             journal.remote_publish_attempted = true;
             journal.phase = RecoveryRunPhase::Publishing;
             journal.updated_at = now;
@@ -2173,10 +2502,16 @@ pub fn resume_recovery<P: SyncObjectProvider>(
             // by this run) is uploaded and verify its EXACT confirmed digest & size!
             let mut baseline_confirmed = true;
             if journal.will_publish_new_baseline {
+                if let Some(tok) = cancel {
+                    tok.check("before_resume_baseline_put")?;
+                }
                 if let (Some(ref key), Some(ref bytes)) =
                     (&expected_baseline_key, &expected_baseline_bytes)
                 {
                     let _ = prov.put_immutable(key, bytes)?;
+                    if let Some(tok) = cancel {
+                        tok.check("after_resume_baseline_put")?;
+                    }
                     baseline_confirmed = verify_baseline_confirmed(prov, key, bytes)?;
                 } else {
                     return Err(RecoveryError::CorruptState(
@@ -2184,6 +2519,10 @@ pub fn resume_recovery<P: SyncObjectProvider>(
                             .to_string(),
                     ));
                 }
+            }
+
+            if let Some(tok) = cancel {
+                tok.check("before_resume_reconcile")?;
             }
 
             let rec_report = reconcile(
@@ -2198,9 +2537,14 @@ pub fn resume_recovery<P: SyncObjectProvider>(
                     force_retry_failed: true,
                     retry_cancelled: false,
                     verify_local_integrity: true,
-                    abort_flag: None,
+                    abort_flag,
                 },
             )?;
+            drop(cancel_guard);
+
+            if let Some(tok) = cancel {
+                tok.check("after_resume_reconcile")?;
+            }
             let pub_done = matches!(
                 rec_report.publish,
                 PublishCycleOutcome::Confirmed { .. } | PublishCycleOutcome::UpToDate { .. }
@@ -2253,8 +2597,13 @@ pub fn resume_recovery<P: SyncObjectProvider>(
 pub fn cancel_recovery_run(db: &Db, run_id: &str) -> RecoveryResult<RecoveryRunPhase> {
     let now = chrono::Utc::now().timestamp_millis();
     validate_active_library_paths(&db.data_dir)?;
-    let run_abs_dir = db.data_dir.join(RECOVERY_RUNS_REL_DIR).join(run_id);
+    let run_abs_dir = validate_contained_run_dir(&db.data_dir, run_id)?;
     let mut journal = read_journal(&run_abs_dir)?;
+    if journal.run_id != run_id {
+        return Err(RecoveryError::CorruptState(
+            "journal run_id does not match requested run_id".to_string(),
+        ));
+    }
     if journal.phase != RecoveryRunPhase::RollingBack {
         reconcile_journal_with_db(db, run_id, &mut journal)?;
     }
@@ -2312,7 +2661,7 @@ pub fn rollback_recovery_run_with_hook(
 ) -> RecoveryResult<RollbackReport> {
     let now = chrono::Utc::now().timestamp_millis();
     validate_active_library_paths(&db.data_dir)?;
-    let run_abs_dir = db.data_dir.join(RECOVERY_RUNS_REL_DIR).join(run_id);
+    let run_abs_dir = validate_contained_run_dir(&db.data_dir, run_id)?;
     let mut journal = read_journal(&run_abs_dir)?;
     if journal.run_id != run_id {
         return Err(RecoveryError::RollbackVerificationFailed {
@@ -4291,12 +4640,31 @@ fn verify_baseline_confirmed<P: SyncObjectProvider>(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn bind_destination_in_tx(
     tx: &rusqlite::Transaction<'_>,
     destination: &DestinationKey,
     protection_mode: ProtectionMode,
     last_synced_state_digest: Option<&str>,
     now: i64,
+) -> RecoveryResult<BindingToken> {
+    bind_destination_in_tx_with_switch(
+        tx,
+        destination,
+        protection_mode,
+        last_synced_state_digest,
+        now,
+        None,
+    )
+}
+
+pub(super) fn bind_destination_in_tx_with_switch(
+    tx: &rusqlite::Transaction<'_>,
+    destination: &DestinationKey,
+    protection_mode: ProtectionMode,
+    last_synced_state_digest: Option<&str>,
+    now: i64,
+    allow_account_switch_from: Option<&DestinationKey>,
 ) -> RecoveryResult<BindingToken> {
     // Reject if another destination is currently active or has an unresolved stage.
     let other_active: Option<(String, String, String)> = tx
@@ -4350,24 +4718,42 @@ pub(super) fn bind_destination_in_tx(
 
     // Refuse fresh binding for the same provider when ANY prior row is paused
     // (`paused_account_mismatch` or `paused_unsupported`), even with zero
-    // staged objects, so M4b's explicit account-switch consent gate cannot be bypassed.
-    let other_paused: Option<(String, Option<String>)> = tx
-        .query_row(
-            "SELECT status, pause_reason
-             FROM sync_destinations
-             WHERE provider = ?1
-               AND status IN ('paused_account_mismatch', 'paused_unsupported')
-               AND NOT (provider = ?1 AND account_id = ?2 AND library_id = ?3)
-             LIMIT 1",
+    // staged objects, unless it is the explicitly user-confirmed account-switch
+    // source (which has already been checked for zero unresolved stages above).
+    let mut paused_stmt = tx.prepare(
+        "SELECT account_id, library_id, status, pause_reason
+         FROM sync_destinations
+         WHERE provider = ?1
+           AND status IN ('paused_account_mismatch', 'paused_unsupported')
+           AND NOT (provider = ?1 AND account_id = ?2 AND library_id = ?3)
+         ORDER BY account_id ASC, library_id ASC",
+    )?;
+    let paused_rows: Vec<(String, String, String, Option<String>)> = paused_stmt
+        .query_map(
             params![
                 destination.provider,
                 destination.account_id,
                 destination.library_id.as_str(),
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((status, pause_reason)) = other_paused {
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(paused_stmt);
+
+    let mut switch_source_to_disconnect: Option<DestinationKey> = None;
+    for (paused_acct, paused_lib, status, pause_reason) in paused_rows {
+        let matches_allowed = status == "paused_account_mismatch"
+            && allow_account_switch_from.is_some_and(|prev| {
+                prev.provider == destination.provider
+                    && prev.account_id == paused_acct
+                    && prev.library_id.as_str() == paused_lib
+            });
+        if matches_allowed {
+            if let Some(prev) = allow_account_switch_from {
+                switch_source_to_disconnect = Some(prev.clone());
+            }
+            continue;
+        }
         let parsed_status = crate::sync::publish::DestinationStatus::parse(&status)?;
         return Err(RecoveryError::DurablePublish(
             DurablePublishError::DestinationPaused {
@@ -4468,6 +4854,21 @@ pub(super) fn bind_destination_in_tx(
             1
         }
     };
+
+    if let Some(prev) = switch_source_to_disconnect {
+        tx.execute(
+            "UPDATE sync_destinations
+             SET status = 'disconnected', pause_reason = NULL, updated_at = ?1
+             WHERE provider = ?2 AND account_id = ?3 AND library_id = ?4
+               AND status = 'paused_account_mismatch' AND is_active = 0",
+            params![
+                now,
+                prev.provider,
+                prev.account_id,
+                prev.library_id.as_str(),
+            ],
+        )?;
+    }
 
     Ok(BindingToken {
         destination: destination.clone(),
@@ -4611,6 +5012,11 @@ struct ExternalCancelGuard<'a, P: SyncObjectProvider> {
 impl<'a, P: SyncObjectProvider> ExternalCancelGuard<'a, P> {
     fn attach(provider: &'a mut P, flag: Arc<AtomicBool>) -> Self {
         provider.set_external_cancellation_flag(Some(flag));
+        Self { provider }
+    }
+
+    fn attach_optional(provider: &'a mut P, flag: Option<Arc<AtomicBool>>) -> Self {
+        provider.set_external_cancellation_flag(flag);
         Self { provider }
     }
 }
