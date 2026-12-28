@@ -16,10 +16,16 @@ import {
   ChevronDown,
   Languages,
   SearchX,
+  ShieldAlert,
   Trash2,
   Volume2,
 } from "lucide-react";
 import { invoke } from "../platform";
+import {
+  extractSyncErrorCode,
+  getEntitySurvivals,
+  type EntitySurvivalView,
+} from "../platform/sync";
 import type { Book } from "../hooks/useBooks";
 import { useAllDictionary, type DictionaryWord } from "../hooks/useDictionary";
 import { shortcutModSymbol } from "../lib/platformEnv";
@@ -44,6 +50,7 @@ import {
 import { DICT_HTML_PROSE } from "./lookup-prose";
 import QuillLogo from "./QuillLogo";
 import BookCover from "./ui/BookCover";
+import { EntitySurvivalBanner } from "./SurvivalReview";
 import { Menu, MenuItem } from "./ui/Menu";
 import SearchField from "./ui/SearchField";
 
@@ -86,6 +93,7 @@ interface WordsViewProps {
   booksById: ReadonlyMap<string, Book>;
   initialWordId?: string | null;
   navigationSeq?: number;
+  syncRefreshVersion?: number;
   searchInputRef?: RefObject<HTMLInputElement | null>;
   onNavigateToLibrary: () => void;
 }
@@ -168,6 +176,7 @@ export default function WordsView({
   booksById,
   initialWordId,
   navigationSeq,
+  syncRefreshVersion = 0,
   searchInputRef,
   onNavigateToLibrary,
 }: WordsViewProps) {
@@ -189,6 +198,10 @@ export default function WordsView({
   const [armedDeleteKey, setArmedDeleteKey] = useState<string | null>(null);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const [deletingEncounterId, setDeletingEncounterId] = useState<string | null>(null);
+  const [vocabSurvivals, setVocabSurvivals] = useState<Map<string, EntitySurvivalView>>(
+    () => new Map(),
+  );
+  const survivalsRequestIdRef = useRef(0);
 
   const [prefs, setPrefs] = useState({
     showTranslation: false,
@@ -260,6 +273,41 @@ export default function WordsView({
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [refresh]);
+
+  const wordIdsKey = useMemo(() => words.map((w) => w.id).join(","), [words]);
+
+  const refreshVocabSurvivals = useCallback(async () => {
+    const ids = words.map((w) => w.id);
+    if (ids.length === 0) {
+      setVocabSurvivals(new Map());
+      return;
+    }
+    const reqId = ++survivalsRequestIdRef.current;
+    try {
+      const rows = await getEntitySurvivals("vocab_word", ids);
+      if (reqId !== survivalsRequestIdRef.current || !Array.isArray(rows)) return;
+      const map = new Map<string, EntitySurvivalView>();
+      for (const row of rows) {
+        if (row && typeof row.entityId === "string") {
+          map.set(row.entityId, row);
+        }
+      }
+      setVocabSurvivals(map);
+    } catch {
+      // Keep previous survivals on transient errors or unstubbed tests
+    }
+  }, [words]);
+
+  useEffect(() => {
+    void refreshVocabSurvivals();
+  }, [wordIdsKey, syncRefreshVersion, refreshVocabSurvivals]);
+
+  const prevSyncRefreshRef = useRef(syncRefreshVersion);
+  useEffect(() => {
+    if (syncRefreshVersion === prevSyncRefreshRef.current) return;
+    prevSyncRefreshRef.current = syncRefreshVersion;
+    void refresh();
+  }, [syncRefreshVersion, refresh]);
 
   const disarmDelete = useCallback(() => {
     setArmedDeleteKey(null);
@@ -527,12 +575,28 @@ export default function WordsView({
         await removeLemma(group.lemma);
         setSelectedGroupKey(fallbackNext?.key ?? null);
       } catch (err) {
+        if (extractSyncErrorCode(err) === "survival_review_required") {
+          // Reveal hidden surviving encounters across all books so user can review them.
+          setBookFilter(null);
+          void refresh();
+          void refreshVocabSurvivals();
+          return;
+        }
         console.error("Failed to remove saved vocab entry:", err);
       } finally {
         setDeletingKey(null);
       }
     },
-    [armedDeleteKey, deletingKey, disarmDelete, removeLemma, sortedGroups, allGroups],
+    [
+      armedDeleteKey,
+      deletingKey,
+      disarmDelete,
+      refresh,
+      refreshVocabSurvivals,
+      removeLemma,
+      sortedGroups,
+      allGroups,
+    ],
   );
 
   const handleDeleteEncounter = useCallback(
@@ -542,12 +606,16 @@ export default function WordsView({
       try {
         await remove(encounterId);
       } catch (err) {
+        if (extractSyncErrorCode(err) === "survival_review_required") {
+          void refreshVocabSurvivals();
+          return;
+        }
         console.error("Failed to remove saved encounter:", err);
       } finally {
         setDeletingEncounterId(null);
       }
     },
-    [deletingEncounterId, remove],
+    [deletingEncounterId, refreshVocabSurvivals, remove],
   );
 
   const isGloballyEmpty = !loading && words.length === 0;
@@ -855,6 +923,9 @@ export default function WordsView({
                           extraBooks > 0
                             ? `${primaryBookTitle} +${extraBooks}`
                             : primaryBookTitle;
+                        const groupHasSurvival = g.encounters.some((enc) =>
+                          vocabSurvivals.has(enc.id),
+                        );
 
                         return (
                           <button
@@ -890,6 +961,13 @@ export default function WordsView({
                                         ×{g.encounters.length}
                                       </span>
                                     )}
+                                    {groupHasSurvival && (
+                                      <ShieldAlert
+                                        size={12}
+                                        className="text-accent-fg shrink-0"
+                                        aria-label={t("syncConflict.survival.pill")}
+                                      />
+                                    )}
                                   </div>
                                   <span className="text-[11.5px] text-text-tertiary truncate max-w-[45%] shrink-0">
                                     {rowBookLabel}
@@ -918,6 +996,13 @@ export default function WordsView({
                                     >
                                       ×{g.encounters.length}
                                     </span>
+                                  )}
+                                  {groupHasSurvival && (
+                                    <ShieldAlert
+                                      size={12}
+                                      className="text-accent-fg shrink-0"
+                                      aria-label={t("syncConflict.survival.pill")}
+                                    />
                                   )}
                                   {briefGloss && (
                                     <span
@@ -955,32 +1040,40 @@ export default function WordsView({
                   </h2>
 
                   <div ref={deleteClusterRef} className="flex items-center gap-2 shrink-0 pt-2">
-                    <button
-                      type="button"
-                      disabled={deletingKey === activeGroup.key}
-                      onClick={() => handleDeleteGroupClick(activeGroup)}
-                      aria-label={t("words.deleteWord")}
-                      className="size-9 rounded-control bg-surface-chip border border-border-default hover:bg-danger-tint hover:text-danger hover:border-danger/30 text-text-secondary flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
-                    >
-                      <Trash2 size={15} />
-                    </button>
+                    {!(
+                      allGroups
+                        .find((g) => g.key === activeGroup.key)
+                        ?.encounters.some((enc) => vocabSurvivals.has(enc.id)) ?? false
+                    ) && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={deletingKey === activeGroup.key}
+                          onClick={() => handleDeleteGroupClick(activeGroup)}
+                          aria-label={t("words.deleteWord")}
+                          className="size-9 rounded-control bg-surface-chip border border-border-default hover:bg-danger-tint hover:text-danger hover:border-danger/30 text-text-secondary flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+                        >
+                          <Trash2 size={15} />
+                        </button>
 
-                    {armedDeleteKey === activeGroup.key && (
-                      <button
-                        type="button"
-                        disabled={deletingKey === activeGroup.key}
-                        onClick={() => handleDeleteGroupClick(activeGroup)}
-                        className="h-9 px-3.5 rounded-control bg-danger hover:bg-danger-hover text-text-on-accent text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
-                      >
-                        <Trash2 size={13} />
-                        <span>
-                          {activeGroup.totalEncounterCount > activeGroup.encounters.length
-                            ? t("words.deleteAllAcrossBooks", {
-                                count: activeGroup.totalEncounterCount,
-                              })
-                            : t("words.clickAgainToDelete")}
-                        </span>
-                      </button>
+                        {armedDeleteKey === activeGroup.key && (
+                          <button
+                            type="button"
+                            disabled={deletingKey === activeGroup.key}
+                            onClick={() => handleDeleteGroupClick(activeGroup)}
+                            className="h-9 px-3.5 rounded-control bg-danger hover:bg-danger-hover text-text-on-accent text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60"
+                          >
+                            <Trash2 size={13} />
+                            <span>
+                              {activeGroup.totalEncounterCount > activeGroup.encounters.length
+                                ? t("words.deleteAllAcrossBooks", {
+                                    count: activeGroup.totalEncounterCount,
+                                  })
+                                : t("words.clickAgainToDelete")}
+                            </span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -1123,6 +1216,7 @@ export default function WordsView({
                         const encBookTitle =
                           bookMeta?.title ?? enc.book_title ?? t("common.unknownBook");
                         const encBookAuthor = bookMeta?.author ?? "";
+                        const encSurvival = vocabSurvivals.get(enc.id) ?? null;
                         return (
                           <div
                             key={enc.id}
@@ -1177,7 +1271,7 @@ export default function WordsView({
                                   <ArrowUpRight size={14} />
                                   <span>{t("words.goToPassage")}</span>
                                 </button>
-                                {activeGroup.totalEncounterCount > 1 && (
+                                {activeGroup.totalEncounterCount > 1 && !encSurvival && (
                                   <button
                                     type="button"
                                     disabled={deletingEncounterId === enc.id}
@@ -1198,6 +1292,18 @@ export default function WordsView({
                                   {enc.context_explanation}
                                 </p>
                               </div>
+                            )}
+
+                            {encSurvival && (
+                              <EntitySurvivalBanner
+                                compact
+                                survival={encSurvival}
+                                itemLabel={activeGroup.lemma}
+                                onUpdated={() => {
+                                  void refresh();
+                                  void refreshVocabSurvivals();
+                                }}
+                              />
                             )}
                           </div>
                         );

@@ -36,12 +36,17 @@ export function useBooks(filter?: string, search?: string, collectionId?: string
   const [cursor, setCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const booksLengthRef = useRef(0);
+  const listReqSeqRef = useRef(0);
+  const orderSeqRef = useRef(0);
+  const patchedByIdRef = useRef<Map<string, { order: number; partial: Partial<Book> }>>(new Map());
 
   useEffect(() => {
     booksLengthRef.current = books.length;
   }, [books.length]);
 
   const runRefresh = useCallback(async (showLoading: boolean) => {
+    const reqSeq = ++listReqSeqRef.current;
+    const snapshotOrder = ++orderSeqRef.current;
     if (showLoading) setLoading(true);
     try {
       const page = await invoke<BookPage>("list_books", {
@@ -51,20 +56,42 @@ export function useBooks(filter?: string, search?: string, collectionId?: string
         cursor: null,
         limit: showLoading ? null : Math.max(booksLengthRef.current, DEFAULT_PAGE_SIZE),
       });
-      setBooks(page.books);
+      if (reqSeq !== listReqSeqRef.current) return;
+      setBooks(
+        page.books.map((b) => {
+          const patch = patchedByIdRef.current.get(b.id);
+          if (patch && patch.order > snapshotOrder) {
+            return { ...b, ...patch.partial };
+          }
+          if (patch && patch.order <= snapshotOrder) {
+            patchedByIdRef.current.delete(b.id);
+          }
+          return b;
+        }),
+      );
       setTotal(page.total);
       setCursor(page.next_cursor);
       setHasMore(page.next_cursor !== null);
     } catch (err) {
-      console.error("Failed to load books:", err);
+      if (reqSeq === listReqSeqRef.current) {
+        console.error("Failed to load books:", err);
+      }
     } finally {
-      if (showLoading) setLoading(false);
+      if (reqSeq === listReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [filter, search, collectionId]);
 
   const refresh = useCallback(() => runRefresh(true), [runRefresh]);
   const refreshSilently = useCallback(() => runRefresh(false), [runRefresh]);
   const patchBook = useCallback((id: string, partial: Partial<Book>) => {
+    const order = ++orderSeqRef.current;
+    const existing = patchedByIdRef.current.get(id);
+    patchedByIdRef.current.set(id, {
+      order,
+      partial: existing ? { ...existing.partial, ...partial } : partial,
+    });
     setBooks((prev) => prev.map((book) => book.id === id ? { ...book, ...partial } : book));
   }, []);
 
@@ -113,8 +140,13 @@ export async function getBook(id: string): Promise<Book> {
   return invoke<Book>("get_book", { id });
 }
 
-export async function deleteBook(id: string): Promise<void> {
-  return invoke("delete_book", { id });
+export async function deleteBook(
+  id: string,
+  expectedDeleteToken?: string | null,
+): Promise<void> {
+  return expectedDeleteToken
+    ? invoke("delete_book", { id, expectedDeleteToken })
+    : invoke("delete_book", { id });
 }
 
 export async function updateReadingProgress(
@@ -122,12 +154,14 @@ export async function updateReadingProgress(
   progress: number,
   cfi?: string,
   initialLayout = false,
+  sessionId?: string | null,
 ): Promise<void> {
   return invoke("update_reading_progress", {
     id,
     progress,
     cfi: cfi || null,
     initialLayout,
+    sessionId: sessionId ?? null,
   });
 }
 

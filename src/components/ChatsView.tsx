@@ -10,6 +10,7 @@ import {
   Loader2,
   MoreHorizontal,
   PenLine,
+  ShieldAlert,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -22,6 +23,11 @@ import { useCodexModels } from "../hooks/useCodexModels";
 import { useSettings } from "../hooks/useSettings";
 import { buildCodexEffortSave, buildCodexModelSave } from "../lib/codexFeatures";
 import { invoke } from "../platform";
+import {
+  extractSyncErrorCode,
+  getEntitySurvivals,
+  type EntitySurvivalView,
+} from "../platform/sync";
 import { parseAiErrorMessage } from "../utils/aiStream";
 import { openReaderWindow } from "../utils/openReaderWindow";
 import { formatMonthHeading, formatShortDate } from "../utils/vocabParse";
@@ -30,6 +36,7 @@ import CodexFeaturePicker from "./CodexFeaturePicker";
 import { isExactAiSentinel, type CodexModel } from "../lib/aiConnections";
 import type { SettingsSection } from "./settings/types";
 import BookCover from "./ui/BookCover";
+import { EntitySurvivalBanner } from "./SurvivalReview";
 import { Menu, MenuDivider, MenuItem } from "./ui/Menu";
 
 interface ChatsViewProps {
@@ -37,6 +44,7 @@ interface ChatsViewProps {
   initialBookId?: string | null;
   initialChatId?: string | null;
   navigationSeq?: number;
+  syncRefreshVersion?: number;
   onOpenSettings: (section?: SettingsSection) => void;
   onNavigateToLibrary: () => void;
 }
@@ -57,6 +65,7 @@ export default function ChatsView({
   initialBookId,
   initialChatId,
   navigationSeq,
+  syncRefreshVersion = 0,
   onOpenSettings,
   onNavigateToLibrary,
 }: ChatsViewProps) {
@@ -148,10 +157,23 @@ export default function ChatsView({
     loadingMore,
     hasMore,
     loadMore,
+    refresh,
     removeLocal,
     patchChat,
   } = useAllChats(undefined, bookFilter ?? undefined);
   const { counts, refresh: refreshCounts } = useChatCounts();
+  const [chatSurvivals, setChatSurvivals] = useState<Map<string, EntitySurvivalView>>(
+    () => new Map(),
+  );
+  const survivalsRequestIdRef = useRef(0);
+
+  const prevSyncRefreshRef = useRef(syncRefreshVersion);
+  useEffect(() => {
+    if (syncRefreshVersion === prevSyncRefreshRef.current) return;
+    prevSyncRefreshRef.current = syncRefreshVersion;
+    void refresh();
+    void refreshCounts();
+  }, [syncRefreshVersion, refresh, refreshCounts]);
 
   useEffect(() => {
     if (
@@ -294,6 +316,38 @@ export default function ChatsView({
     }
     return chats[0] ?? null;
   }, [chats, compatibleFallbackChat, selectedChatId, resolvingChatId]);
+
+  const chatIdsForSurvival = useMemo(() => {
+    const ids = new Set(chats.map((c) => c.id));
+    if (activeChat) ids.add(activeChat.id);
+    return Array.from(ids);
+  }, [chats, activeChat]);
+  const chatIdsForSurvivalKey = chatIdsForSurvival.join(",");
+
+  const refreshChatSurvivals = useCallback(async () => {
+    if (chatIdsForSurvival.length === 0) {
+      setChatSurvivals(new Map());
+      return;
+    }
+    const reqId = ++survivalsRequestIdRef.current;
+    try {
+      const rows = await getEntitySurvivals("chat", chatIdsForSurvival);
+      if (reqId !== survivalsRequestIdRef.current || !Array.isArray(rows)) return;
+      const map = new Map<string, EntitySurvivalView>();
+      for (const row of rows) {
+        if (row && typeof row.entityId === "string") {
+          map.set(row.entityId, row);
+        }
+      }
+      setChatSurvivals(map);
+    } catch {
+      // Keep previous survivals on transient errors or unstubbed tests
+    }
+  }, [chatIdsForSurvival]);
+
+  useEffect(() => {
+    void refreshChatSurvivals();
+  }, [chatIdsForSurvivalKey, syncRefreshVersion, refreshChatSurvivals]);
 
   const multiYear = useMemo(() => {
     const years = new Set<number>();
@@ -506,11 +560,18 @@ export default function ChatsView({
                         />
                         <div className="flex-1 min-w-0">
                           <div
-                            className={`text-[13.5px] truncate ${
+                            className={`text-[13.5px] truncate flex items-center gap-1.5 ${
                               selected ? "font-semibold text-accent-on-tint" : "font-medium text-text-primary"
                             }`}
                           >
-                            {chat.title}
+                            <span className="truncate">{chat.title}</span>
+                            {chatSurvivals.has(chat.id) && (
+                              <ShieldAlert
+                                size={12}
+                                className="text-accent-fg shrink-0"
+                                aria-label={t("syncConflict.survival.pill")}
+                              />
+                            )}
                           </div>
                           <div className="text-[12px] text-text-tertiary truncate mt-0.5">
                             {rowBookTitle}
@@ -540,6 +601,8 @@ export default function ChatsView({
                 key={activeChat.id}
                 chat={activeChat}
                 book={booksById.get(activeChat.book_id) ?? null}
+                survival={chatSurvivals.get(activeChat.id) ?? null}
+                syncRefreshVersion={syncRefreshVersion}
                 showCodexPicker={!settingsLoading && isCodexConnection}
                 settings={settings}
                 codexModels={codexModels}
@@ -548,6 +611,11 @@ export default function ChatsView({
                 onOpenSettings={onOpenSettings}
                 onChatDeleted={handleDeleted}
                 onChatRenamed={handleRenamed}
+                onSurvivalUpdated={() => {
+                  void refresh();
+                  void refreshCounts();
+                  void refreshChatSurvivals();
+                }}
               />
             ) : resolvingChatId ? (
               <div className="flex-1 flex items-center justify-center">
@@ -564,6 +632,8 @@ export default function ChatsView({
 interface ChatConversationPaneProps {
   chat: ChatSummary;
   book: Book | null;
+  survival: EntitySurvivalView | null;
+  syncRefreshVersion: number;
   showCodexPicker: boolean;
   settings: Record<string, string>;
   codexModels: readonly CodexModel[];
@@ -572,11 +642,14 @@ interface ChatConversationPaneProps {
   onOpenSettings: (section?: SettingsSection) => void;
   onChatDeleted: (id: string) => void;
   onChatRenamed: (id: string, title: string) => void;
+  onSurvivalUpdated: () => void;
 }
 
 function ChatConversationPane({
   chat,
   book,
+  survival,
+  syncRefreshVersion,
   showCodexPicker,
   settings,
   codexModels,
@@ -585,6 +658,7 @@ function ChatConversationPane({
   onOpenSettings,
   onChatDeleted,
   onChatRenamed,
+  onSurvivalUpdated,
 }: ChatConversationPaneProps) {
   const { t, i18n } = useTranslation();
   const bookTitle = book?.title ?? chat.book_title ?? t("common.unknownBook");
@@ -622,6 +696,15 @@ function ChatConversationPane({
     shouldAutoScrollRef.current = true;
     void initialize(chat.book_id, chat.id);
   }, [initialize, chat.book_id, chat.id]);
+
+  const prevPaneSyncVersionRef = useRef(syncRefreshVersion);
+  useEffect(() => {
+    if (syncRefreshVersion === prevPaneSyncVersionRef.current) return;
+    prevPaneSyncVersionRef.current = syncRefreshVersion;
+    if (!streaming) {
+      void initialize(chat.book_id, chat.id);
+    }
+  }, [syncRefreshVersion, streaming, initialize, chat.book_id, chat.id]);
 
   const hookTitle = hookChats.find((c) => c.id === chat.id)?.title;
   const currentTitle = hookTitle || chat.title;
@@ -758,11 +841,16 @@ function ChatConversationPane({
       setDeleteModalOpen(false);
       onChatDeleted(chat.id);
     } catch (err) {
+      if (extractSyncErrorCode(err) === "survival_review_required") {
+        setDeleteModalOpen(false);
+        onSurvivalUpdated();
+        return;
+      }
       console.error("Failed to delete chat:", err);
     } finally {
       setDeleting(false);
     }
-  }, [deleting, deleteChat, chat.id, onChatDeleted]);
+  }, [deleting, deleteChat, chat.id, onChatDeleted, onSurvivalUpdated]);
 
   const handleSend = useCallback(() => {
     const trimmed = input.trim();
@@ -888,24 +976,38 @@ function ChatConversationPane({
                   >
                     {t("chats.menuCopyMarkdown")}
                   </MenuItem>
-                  <MenuDivider />
-                  <MenuItem
-                    role="menuitem"
-                    tone="danger"
-                    icon={<Trash2 size={14} />}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setDeleteModalOpen(true);
-                    }}
-                  >
-                    {t("chats.menuDelete")}
-                  </MenuItem>
+                  {!survival && (
+                    <>
+                      <MenuDivider />
+                      <MenuItem
+                        role="menuitem"
+                        tone="danger"
+                        icon={<Trash2 size={14} />}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setDeleteModalOpen(true);
+                        }}
+                      >
+                        {t("chats.menuDelete")}
+                      </MenuItem>
+                    </>
+                  )}
                 </Menu>
               </div>
             )}
           </div>
         </div>
       </div>
+
+      {survival && (
+        <div className="px-6 pt-3 shrink-0">
+          <EntitySurvivalBanner
+            survival={survival}
+            itemLabel={currentTitle}
+            onUpdated={onSurvivalUpdated}
+          />
+        </div>
+      )}
 
       {/* Messages Thread */}
       <div

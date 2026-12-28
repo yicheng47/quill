@@ -2,12 +2,14 @@
 
 import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error -- foliate-js has no TS declarations
-import { SectionProgress } from "../../public/foliate-js/progress.js";
+import { SectionProgress, TOCProgress } from "../../public/foliate-js/progress.js";
 import {
   createPdfSavedItemPageResolver,
   createSavedItemPageResolver,
+  resolveEpubPositionChapters,
   resolvePdfPageFromCfi,
   textFractionBefore,
+  type EpubChapterResolverView,
   type SavedItemPageView,
 } from "./savedItemPages";
 
@@ -289,5 +291,123 @@ describe("createSavedItemPageResolver", () => {
     expect(resolveCFI).toHaveBeenCalledTimes(1);
     expect(createDocument).toHaveBeenCalledTimes(1);
     expect(getLocationOf).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("resolveEpubPositionChapters", () => {
+  it("groups offscreen section documents and resolves same/different chapters via foliate-js getProgressOf without logging raw locators", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const tocProgress = new TOCProgress();
+    await tocProgress.init({
+      toc: [
+        { label: "Letter I", href: "text/letter-1.xhtml" },
+        { label: "Letter II", href: "text/letter-2.xhtml" },
+      ],
+      ids: ["text/titlepage.xhtml", "text/letter-1.xhtml", "text/letter-2.xhtml", "text/letter-2-cont.xhtml"],
+      splitHref: (href: string) => href?.split("#") ?? [],
+      getFragment: (d: Document, id: string) => d.getElementById(id),
+    });
+
+    const letter1Doc = parseHtml("<html><body><p id='a'>First</p><p id='b'>Second</p></body></html>");
+    const letter2Doc = parseHtml("<html><body><p id='c'>Letter two</p></body></html>");
+    const titleDoc = parseHtml("<html><body><h1>Frankenstein</h1></body></html>");
+    const createTitleDoc = vi.fn(async () => titleDoc);
+    const createLetter1Doc = vi.fn(async () => letter1Doc);
+    const createLetter2Doc = vi.fn(async () => letter2Doc);
+    const createLetter2ContDoc = vi.fn(async () => parseHtml("<html><body><p>Cont</p></body></html>"));
+
+    const view: EpubChapterResolverView = {
+      book: {
+        sections: [
+          { createDocument: createTitleDoc },
+          { createDocument: createLetter1Doc },
+          { createDocument: createLetter2Doc },
+          { createDocument: createLetter2ContDoc },
+        ],
+      },
+      resolveCFI: (cfi: string) => {
+        if (cfi === "cfi-title") return { index: 0, anchor: (d: Document) => d.querySelector("h1") };
+        if (cfi === "cfi-letter1-a") return { index: 1, anchor: (d: Document) => d.getElementById("a") };
+        if (cfi === "cfi-letter1-b") return { index: 1, anchor: (d: Document) => d.getElementById("b") };
+        if (cfi === "cfi-letter2") return { index: 2, anchor: (d: Document) => d.getElementById("c") };
+        if (cfi === "cfi-letter2-cont") return { index: 3 };
+        if (cfi === "cfi-bad") throw new Error("malformed cfi");
+        if (cfi === "cfi-oob") return { index: 99 };
+        return null;
+      },
+      getProgressOf: (index, range) => ({
+        tocItem: tocProgress.getProgress(index, range),
+      }),
+    };
+
+    try {
+      const resolved = await resolveEpubPositionChapters(view, [
+        "cfi-letter1-a",
+        "cfi-letter1-b",
+        "cfi-letter2",
+        "cfi-letter2-cont",
+        "cfi-title",
+        "cfi-bad",
+        "cfi-oob",
+      ]);
+
+      expect(resolved.get("cfi-letter1-a")).toBe("Letter I");
+      expect(resolved.get("cfi-letter1-b")).toBe("Letter I");
+      expect(resolved.get("cfi-letter2")).toBe("Letter II");
+      expect(resolved.get("cfi-letter2-cont")).toBe("Letter II");
+      expect(resolved.has("cfi-title")).toBe(false);
+      expect(resolved.has("cfi-bad")).toBe(false);
+      expect(resolved.has("cfi-oob")).toBe(false);
+      // Both CFIs in section 1 share a single offscreen document parse.
+      expect(createLetter1Doc).toHaveBeenCalledTimes(1);
+      expect(createLetter2ContDoc).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("passes the anchored range inside a shared section document to getProgressOf for multi-chapter files", async () => {
+    const doc = parseHtml(
+      `<html><body>
+        <h2 id="part-1">Part I</h2><p id="p1">Opening letter.</p>
+        <h2 id="part-2">Part II</h2><p id="p2">Later chapter.</p>
+      </body></html>`,
+    );
+    const createDocument = vi.fn(async () => doc);
+
+    const view: EpubChapterResolverView = {
+      book: {
+        sections: [{ createDocument }],
+      },
+      resolveCFI: (cfi: string) => {
+        if (cfi === "cfi-p1") {
+          return { index: 0, anchor: (d: Document) => d.getElementById("p1") };
+        }
+        if (cfi === "cfi-p2") {
+          return { index: 0, anchor: (d: Document) => d.getElementById("p2") };
+        }
+        return null;
+      },
+      getProgressOf: (_index, range) => {
+        const text = range?.toString() ?? "";
+        return {
+          tocItem: text.includes("Opening")
+            ? { label: "Part I" }
+            : text.includes("Later")
+              ? { label: "Part II" }
+              : null,
+        };
+      },
+    };
+
+    const resolved = await resolveEpubPositionChapters(view, ["cfi-p1", "cfi-p2"]);
+    expect(resolved.get("cfi-p1")).toBe("Part I");
+    expect(resolved.get("cfi-p2")).toBe("Part II");
+    expect(createDocument).toHaveBeenCalledTimes(1);
   });
 });

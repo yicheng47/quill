@@ -12,6 +12,8 @@ import {
   Check,
 } from "lucide-react";
 import type { Collection } from "../hooks/useCollections";
+import { getEntitySurvivals, type EntitySurvivalView } from "../platform/sync";
+import { EntitySurvivalBanner } from "./SurvivalReview";
 
 interface CollectionsPopoverProps {
   open: boolean;
@@ -25,6 +27,8 @@ interface CollectionsPopoverProps {
   onRename: (id: string, name: string) => Promise<void>;
   onRequestDelete: (collection: Collection) => void;
   onReorder: (ids: string[]) => Promise<void>;
+  onCollectionsChanged?: () => void;
+  onBookSurvivalRequired?: (collectionId: string) => boolean | Promise<boolean>;
 }
 
 export default function CollectionsPopover({
@@ -39,6 +43,8 @@ export default function CollectionsPopover({
   onRename,
   onRequestDelete,
   onReorder,
+  onCollectionsChanged,
+  onBookSurvivalRequired,
 }: CollectionsPopoverProps) {
   const { t } = useTranslation();
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -56,6 +62,36 @@ export default function CollectionsPopover({
 
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOrder, setDragOrder] = useState<string[]>([]);
+  const [collectionSurvivals, setCollectionSurvivals] = useState<Map<string, EntitySurvivalView>>(
+    () => new Map(),
+  );
+
+  const refreshCollectionSurvivals = useCallback(async () => {
+    if (!open || collections.length === 0) {
+      setCollectionSurvivals(new Map());
+      return;
+    }
+    try {
+      const rows = await getEntitySurvivals(
+        "collection",
+        collections.map((c) => c.id),
+      );
+      if (!Array.isArray(rows)) return;
+      const map = new Map<string, EntitySurvivalView>();
+      for (const row of rows) {
+        if (row && typeof row.entityId === "string") {
+          map.set(row.entityId, row);
+        }
+      }
+      setCollectionSurvivals(map);
+    } catch {
+      // Keep previous state on transient errors
+    }
+  }, [open, collections]);
+
+  useEffect(() => {
+    void refreshCollectionSurvivals();
+  }, [refreshCollectionSurvivals]);
 
   useEffect(() => {
     if (!open) {
@@ -309,96 +345,127 @@ export default function CollectionsPopover({
                 );
               }
 
+              const colSurvival = collectionSurvivals.get(collection.id) ?? null;
+
               return (
-                <div
-                  key={collection.id}
-                  onPointerDown={(e) => handlePointerDown(e, collection.id)}
-                  onClick={() => {
-                    onSelectFilter(collection.id);
-                    onClose();
-                  }}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
+                <div key={collection.id} className="flex flex-col gap-1">
+                  <div
+                    onPointerDown={(e) => handlePointerDown(e, collection.id)}
+                    onClick={() => {
                       onSelectFilter(collection.id);
                       onClose();
-                    }
-                  }}
-                  className={`group w-full flex items-center justify-between px-2.5 py-2 rounded-[6px] cursor-pointer transition-colors ${
-                    isActive
-                      ? "bg-accent-tint text-accent-on-tint"
-                      : "hover:bg-surface-hover text-text-primary"
-                  } ${dragId === collection.id ? "opacity-50" : ""}`}
-                >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span
-                      data-grip
-                      onClick={(e) => e.stopPropagation()}
-                      aria-label={t("collections.dragHandle")}
-                      className={`inline-flex items-center justify-center cursor-grab touch-none shrink-0 ${
-                        isActive ? "text-accent-on-tint" : "text-text-disabled"
-                      }`}
-                    >
-                      <GripVertical size={13} />
-                    </span>
-                    {isActive ? (
-                      <FolderOpen size={15} className="text-accent-on-tint shrink-0" />
-                    ) : (
-                      <FolderClosed size={15} className="text-text-secondary shrink-0" />
-                    )}
-                    <span
-                      className={`text-[13.5px] truncate ${
-                        isActive ? "font-semibold text-accent-on-tint" : "font-medium text-text-primary"
-                      }`}
-                    >
-                      {collection.name}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      aria-label={t("collections.renameAction", { name: collection.name })}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRenamingId(collection.id);
-                        setRenameValue(collection.name);
-                      }}
-                      className={`p-1 rounded-[6px] cursor-pointer transition-opacity ${
-                        isActive
-                          ? "text-accent-on-tint hover:bg-surface-hover opacity-100"
-                          : "text-text-tertiary hover:text-text-primary hover:bg-surface-hover opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                      }`}
-                    >
-                      <Pencil size={12.5} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={t("collections.deleteAction", { name: collection.name })}
-                      onClick={(e) => {
-                        e.stopPropagation();
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectFilter(collection.id);
                         onClose();
-                        onRequestDelete(collection);
-                      }}
-                      className={`p-1 rounded-[6px] cursor-pointer transition-opacity ${
-                        isActive
-                          ? "text-accent-on-tint hover:bg-surface-hover opacity-100"
-                          : "text-text-tertiary hover:text-danger hover:bg-danger-tint opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-                      }`}
-                    >
-                      <Trash2 size={12.5} />
-                    </button>
-                    <span
-                      className={`font-mono text-[11.5px] pl-0.5 ${
-                        isActive ? "text-accent-on-tint" : "text-text-tertiary"
-                      }`}
-                    >
-                      {collection.book_count}
-                    </span>
+                      }
+                    }}
+                    className={`group w-full flex items-center justify-between px-2.5 py-2 rounded-[6px] cursor-pointer transition-colors ${
+                      isActive
+                        ? "bg-accent-tint text-accent-on-tint"
+                        : "hover:bg-surface-hover text-text-primary"
+                    } ${dragId === collection.id ? "opacity-50" : ""}`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        data-grip
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={t("collections.dragHandle")}
+                        className={`inline-flex items-center justify-center cursor-grab touch-none shrink-0 ${
+                          isActive ? "text-accent-on-tint" : "text-text-disabled"
+                        }`}
+                      >
+                        <GripVertical size={13} />
+                      </span>
+                      {isActive ? (
+                        <FolderOpen size={15} className="text-accent-on-tint shrink-0" />
+                      ) : (
+                        <FolderClosed size={15} className="text-text-secondary shrink-0" />
+                      )}
+                      <span
+                        className={`text-[13.5px] truncate ${
+                          isActive
+                            ? "font-semibold text-accent-on-tint"
+                            : "font-medium text-text-primary"
+                        }`}
+                      >
+                        {collection.name}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={t("collections.renameAction", { name: collection.name })}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRenamingId(collection.id);
+                          setRenameValue(collection.name);
+                        }}
+                        className={`p-1 rounded-[6px] cursor-pointer transition-opacity ${
+                          isActive
+                            ? "text-accent-on-tint hover:bg-surface-hover opacity-100"
+                            : "text-text-tertiary hover:text-text-primary hover:bg-surface-hover opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                        }`}
+                      >
+                        <Pencil size={12.5} />
+                      </button>
+                      {!colSurvival && (
+                        <button
+                          type="button"
+                          aria-label={t("collections.deleteAction", { name: collection.name })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClose();
+                            onRequestDelete(collection);
+                          }}
+                          className={`p-1 rounded-[6px] cursor-pointer transition-opacity ${
+                            isActive
+                              ? "text-accent-on-tint hover:bg-surface-hover opacity-100"
+                              : "text-text-tertiary hover:text-danger hover:bg-danger-tint opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                          }`}
+                        >
+                          <Trash2 size={12.5} />
+                        </button>
+                      )}
+                      <span
+                        className={`font-mono text-[11.5px] pl-0.5 ${
+                          isActive ? "text-accent-on-tint" : "text-text-tertiary"
+                        }`}
+                      >
+                        {collection.book_count}
+                      </span>
+                    </div>
                   </div>
+                  {colSurvival && (
+                    <div className="px-1">
+                      <EntitySurvivalBanner
+                        compact
+                        survival={colSurvival}
+                        itemLabel={collection.name}
+                        onUpdated={() => {
+                          onCollectionsChanged?.();
+                          void refreshCollectionSurvivals();
+                        }}
+                        onBookSurvivalRequired={
+                          onBookSurvivalRequired
+                            ? () => {
+                                void Promise.resolve(onBookSurvivalRequired(collection.id)).then(
+                                  (opened) => {
+                                    if (opened) onClose();
+                                  },
+                                );
+                              }
+                            : undefined
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })}

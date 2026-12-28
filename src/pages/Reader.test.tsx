@@ -21,11 +21,19 @@ const testState = vi.hoisted(() => ({
   focusWindow: vi.fn<(label: string) => Promise<boolean>>(() => Promise.resolve(true)),
   getBook: vi.fn(),
   updateBookStatus: vi.fn<(id: string, status: "reading" | "finished" | "unread") => Promise<void>>(() => Promise.resolve()),
-  updateReadingProgress: vi.fn<(id: string, progress: number, cfi?: string, initialLayout?: boolean) => Promise<void>>(() => Promise.resolve()),
+  updateReadingProgress: vi.fn<
+    (
+      id: string,
+      progress: number,
+      cfi?: string,
+      initialLayout?: boolean,
+      sessionId?: string | null,
+    ) => Promise<void>
+  >(() => Promise.resolve()),
   getAllSettings: vi.fn(),
   viewGoTo: vi.fn<(target: string) => Promise<void>>(() => Promise.resolve()),
   viewInit: vi.fn(() => Promise.resolve()),
-  viewOpen: vi.fn<(file?: unknown) => Promise<void>>(() => Promise.resolve()),
+  viewOpen: vi.fn<(file?: unknown, view?: MockFoliateView) => Promise<void>>(() => Promise.resolve()),
   minimizeWindow: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   toggleMaximizeWindow: vi.fn<() => Promise<void>>(() => Promise.resolve()),
   closeWindow: vi.fn<() => Promise<void>>(() => Promise.resolve()),
@@ -91,8 +99,9 @@ vi.mock("../platform", () => ({
 vi.mock("../hooks/useBooks", () => ({
   getBook: (...args: unknown[]) => testState.getBook(...args),
   updateBookStatus: (id: string, status: "reading" | "finished" | "unread") => testState.updateBookStatus(id, status),
-  updateReadingProgress: (id: string, progress: number, cfi?: string, initialLayout?: boolean) =>
-    testState.updateReadingProgress(id, progress, cfi, initialLayout),
+  updateReadingProgress: (
+    ...args: [string, number, string?, boolean?, (string | null)?]
+  ) => testState.updateReadingProgress(...args),
 }));
 
 vi.mock("../hooks/useSettings", () => ({
@@ -222,7 +231,7 @@ class MockFoliateView extends HTMLElement {
   });
   lastLocation = null;
   open = async (file?: unknown) => {
-    await testState.viewOpen(file);
+    await testState.viewOpen(file, this);
     if (!this.renderer) {
       this.renderer = {
         setAttribute: vi.fn(),
@@ -386,7 +395,51 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     testState.closeWindow.mockClear();
     testState.resizeObservers = [];
     testState.navigateListeners.clear();
-    testState.invoke.mockReset().mockResolvedValue([]);
+    testState.invoke.mockReset().mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "sync_open_reading_session") {
+        const bookId = (args as { bookId?: string } | undefined)?.bookId ?? "book-1";
+        const lastRes = testState.getBook.mock.results[testState.getBook.mock.results.length - 1];
+        const loaded = (await lastRes?.value) as
+          | {
+              id?: string;
+              available?: boolean;
+              status?: "unread" | "reading" | "finished";
+              progress?: number;
+              current_cfi?: string | null;
+            }
+          | null
+          | undefined;
+        if (loaded && loaded.available === false) {
+          return {
+            opened: false,
+            sessionId: null,
+            bookAvailability: "missing_local",
+            coverAvailability: "none",
+            errorCode: "missing",
+            position: null,
+            positions: null,
+            survival: null,
+          };
+        }
+        const status =
+          loaded?.status === "unread" ? "reading" : (loaded?.status ?? "reading");
+        return {
+          opened: true,
+          sessionId: `sess-test-${bookId}`,
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: {
+            status,
+            progress: loaded?.progress ?? 0,
+            locator: loaded?.current_cfi ?? null,
+          },
+          positions: null,
+          survival: null,
+        };
+      }
+      return [];
+    });
     testState.listenCallbacks.clear();
     testState.lastBookmarksResolvePages = undefined;
     testState.lastBookmarksOnAsk = undefined;
@@ -687,11 +740,13 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     await renderReader("/reader/book-unread");
     await flushAsync();
 
-    expect(testState.updateBookStatus).toHaveBeenCalledTimes(1);
-    expect(testState.updateBookStatus).toHaveBeenCalledWith("book-unread", "reading");
+    expect(testState.invoke).toHaveBeenCalledWith("sync_open_reading_session", {
+      bookId: "book-unread",
+    });
+    expect(testState.updateBookStatus).not.toHaveBeenCalled();
     expect(testState.emitTo).toHaveBeenCalledWith("main", "book-status-changed", "book-unread");
 
-    // Progress updates (relocate) do not re-trigger updateBookStatus
+    // Progress updates (relocate) do not re-trigger updateBookStatus or book-status-changed
     testState.updateBookStatus.mockClear();
     testState.emitTo.mockClear();
     const viewEl = container.querySelector("foliate-view");
@@ -704,6 +759,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
     });
     await flushAsync();
     expect(testState.updateBookStatus).not.toHaveBeenCalled();
+    expect(testState.emitTo).not.toHaveBeenCalledWith("main", "book-status-changed", expect.anything());
 
     // Reopening a book already in "reading" does not call updateBookStatus
     await act(async () => {
@@ -1923,6 +1979,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       100,
       "pdf:v1:p100",
       true,
+      "sess-test-pdf-fin-1",
     );
     expect(testState.updateBookStatus).not.toHaveBeenCalled();
 
@@ -1938,6 +1995,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       99,
       "pdf:v1:p99",
       false,
+      "sess-test-pdf-fin-1",
     );
 
     // 2. EPUB initial view.init() relocate + anchor reflow vs deliberate page turn
@@ -1976,6 +2034,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       0,
       "epubcfi(/6/4!/4/2)",
       true,
+      "sess-test-epub-fin-1",
     );
 
     const viewEl = container.querySelector("foliate-view")!;
@@ -1992,6 +2051,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       1,
       "epubcfi(/6/4!/4/2/1:4)",
       true,
+      "sess-test-epub-fin-1",
     );
 
     // Deliberate page turn clears initialLayout = false.
@@ -2007,6 +2067,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       5,
       "epubcfi(/6/4!/4/8)",
       false,
+      "sess-test-epub-fin-1",
     );
 
     // 3. One-page chapter turn in foliate-js (paginator.js:995-1014):
@@ -2072,6 +2133,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       0,
       "epubcfi(/6/2!/4/2)",
       true,
+      "sess-test-epub-chapter-turn-1",
     );
 
     // Unreasoned duplicate relocate at initial chapter 1 CFI stays initialLayout = true.
@@ -2087,6 +2149,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       0,
       "epubcfi(/6/2!/4/2)",
       true,
+      "sess-test-epub-chapter-turn-1",
     );
 
     // Chapter 2 `onExpand` emits `"anchor"` at chapter 2 13% CFI BEFORE explicit navigation.
@@ -2102,6 +2165,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       13,
       "epubcfi(/6/4!/4/2)",
       true,
+      "sess-test-epub-chapter-turn-1",
     );
 
     // Immediately following `"navigation"` to that exact SAME chapter 2 13% CFI MUST persist (false)!
@@ -2117,6 +2181,7 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       13,
       "epubcfi(/6/4!/4/2)",
       false,
+      "sess-test-epub-chapter-turn-1",
     );
 
     // Later reflow (`"anchor"`) on chapter 2 stays initialLayout = true.
@@ -2132,7 +2197,1359 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       13,
       "epubcfi(/6/4!/4/2)",
       true,
+      "sess-test-epub-chapter-turn-1",
     );
+  });
+
+  it("waits cleanly when a synced book is downloading, auto-opens on arrival while waiting, and ignores late events after unmount", async () => {
+    let bookAvailable = false;
+    testState.getAllSettings.mockResolvedValue({});
+    testState.getBook.mockImplementation(async () => ({
+      id: "book-sync-wait",
+      title: "Cloud Book",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/cloud.epub",
+      progress: 14,
+      status: "reading",
+      current_cfi: "epubcfi(/6/4!/2/1:0)",
+      available: bookAvailable,
+    }));
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        if (!bookAvailable) {
+          return {
+            opened: false,
+            sessionId: null,
+            bookAvailability: "downloading",
+            coverAvailability: "downloading",
+            errorCode: null,
+            position: { status: "reading", progress: 14, locator: "epubcfi(/6/4!/2/1:0)" },
+            positions: null,
+            survival: null,
+          };
+        }
+        return {
+          opened: true,
+          sessionId: "sess-arrived-1",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 14, locator: "epubcfi(/6/4!/2/1:0)" },
+          positions: {
+            bookId: "book-sync-wait",
+            stateToken: "st1.ready",
+            hasConflict: false,
+            allVersionTokens: ["v1.a"],
+            options: [],
+          },
+          survival: null,
+        };
+      }
+      if (cmd === "library_sync_get_status") {
+        return { controlsEnabled: true, state: "syncing" };
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-sync-wait");
+    await flushAsync();
+
+    // Waiting state rendered; foliate viewer NOT initialized yet
+    expect(container.querySelector('[data-testid="book-waiting-view"]')).not.toBeNull();
+    expect(container.textContent).toContain("Downloading this book");
+    expect(testState.viewOpen).not.toHaveBeenCalled();
+
+    // File arrives via sync:library-updated while reader is still mounted -> transitions to open!
+    bookAvailable = true;
+    const syncCb = testState.listenCallbacks.get("sync:library-updated");
+    expect(syncCb).toBeDefined();
+    await act(async () => {
+      syncCb?.({ payload: { bookFileIds: ["book-sync-wait"] } });
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="book-waiting-view"]')).toBeNull();
+    expect(testState.viewOpen).toHaveBeenCalledTimes(1);
+
+    // Unmounting closes session cleanly and unregisters listener (no popup after leaving)
+    await act(async () => {
+      root.unmount();
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith("sync_close_reading_session", {
+      sessionId: "sess-arrived-1",
+    });
+  });
+
+  it("never jumps an open reader on remote position updates, resolves chosen position, and passes sessionId on turns", async () => {
+    testState.getAllSettings.mockResolvedValue({});
+    testState.getBook.mockResolvedValue({
+      id: "book-pos-conflict",
+      title: "Conflict Book",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/conflict.epub",
+      progress: 20,
+      status: "reading",
+      current_cfi: "epubcfi(/6/6!/2/1:0)",
+      available: true,
+    });
+
+    let remoteConflictArrived = false;
+    const conflictState = {
+      bookId: "book-pos-conflict",
+      stateToken: "st1.conflict-2",
+      hasConflict: true,
+      allVersionTokens: ["v1.a", "v1.b"],
+      options: [
+        {
+          status: "reading",
+          progress: 20,
+          locator: "epubcfi(/6/6!/2/1:0)",
+          versionTokens: ["v1.a"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "this_device",
+        },
+        {
+          status: "reading",
+          progress: 68,
+          locator: "epubcfi(/6/14!/2/1:0)",
+          versionTokens: ["v1.b"],
+          isProjected: false,
+          isCurrentSession: false,
+          origin: "other_device",
+        },
+      ],
+    };
+
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        return {
+          opened: true,
+          sessionId: "sess-pos-1",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 20, locator: "epubcfi(/6/6!/2/1:0)" },
+          positions: {
+            bookId: "book-pos-conflict",
+            stateToken: "st1.single",
+            hasConflict: false,
+            allVersionTokens: ["v1.a"],
+            options: [conflictState.options[0]],
+          },
+          survival: null,
+        };
+      }
+      if (cmd === "sync_get_reading_positions") {
+        return remoteConflictArrived ? conflictState : { ...conflictState, hasConflict: false };
+      }
+      if (cmd === "sync_resolve_reading_position") {
+        return {
+          status: "resolved",
+          position: { status: "reading", progress: 68, locator: "epubcfi(/6/14!/2/1:0)" },
+          positions: {
+            bookId: "book-pos-conflict",
+            stateToken: "st1.resolved",
+            hasConflict: false,
+            allVersionTokens: ["v1.c"],
+            options: [conflictState.options[1]],
+          },
+        };
+      }
+      if (cmd === "sync_get_book_states") {
+        return [];
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-pos-conflict");
+    await flushAsync();
+
+    // Opening uses projected locator; viewInit called once, no jump yet
+    expect(testState.viewOpen).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="reader-positions-trigger"]')).toBeNull();
+    testState.viewGoTo.mockClear();
+
+    // Remote position arrives while reader is open: MUST NOT jump open viewer!
+    remoteConflictArrived = true;
+    const syncCb = testState.listenCallbacks.get("sync:library-updated");
+    await act(async () => {
+      syncCb?.({ payload: { bookIds: ["book-pos-conflict"] } });
+    });
+    await flushAsync();
+
+    expect(testState.viewOpen).toHaveBeenCalledTimes(1);
+    expect(testState.viewGoTo).not.toHaveBeenCalled();
+
+    // Position trigger appears cleanly in bottom pill; open picker and choose remote 68%
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="reader-positions-trigger"]',
+    );
+    expect(trigger?.textContent).toContain("2 positions");
+    await act(async () => {
+      trigger!.click();
+    });
+    const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radios).toHaveLength(2);
+    await act(async () => {
+      radios[1].click();
+    });
+    const confirmBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Use this position"),
+    );
+    await act(async () => {
+      confirmBtn!.click();
+    });
+    await flushAsync();
+
+    expect(testState.invoke).toHaveBeenCalledWith("sync_resolve_reading_position", {
+      bookId: "book-pos-conflict",
+      sessionId: "sess-pos-1",
+      status: "reading",
+      progress: 68,
+      locator: "epubcfi(/6/14!/2/1:0)",
+      shownVersionTokens: ["v1.a", "v1.b"],
+      expectedStateToken: "st1.conflict-2",
+    });
+    expect(testState.viewGoTo).toHaveBeenCalledWith("epubcfi(/6/14!/2/1:0)");
+    expect(container.querySelector('[data-testid="reader-positions-trigger"]')).toBeNull();
+
+    // Programmatic goTo echo at the chosen locator is suppressed (no echo write)
+    testState.updateReadingProgress.mockClear();
+    const viewEl = container.querySelector("foliate-view");
+    await act(async () => {
+      viewEl?.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.68, cfi: "epubcfi(/6/14!/2/1:0)", reason: "navigation" },
+        }),
+      );
+    });
+    await flushAsync();
+    expect(testState.updateReadingProgress).not.toHaveBeenCalled();
+
+    // A genuine user page turn to a new locator passes sessionId through updateReadingProgress
+    await act(async () => {
+      viewEl?.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.72, cfi: "epubcfi(/6/16!/2/1:0)", reason: "page" },
+        }),
+      );
+    });
+    await flushAsync();
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      "book-pos-conflict",
+      72,
+      "epubcfi(/6/16!/2/1:0)",
+      false,
+      "sess-pos-1",
+    );
+  });
+
+  it("submits rapid turns and close immediately before first reply resolves and ignores post-close callbacks", async () => {
+    testState.getAllSettings.mockResolvedValue({});
+    testState.getBook.mockResolvedValue({
+      id: "book-rapid-quit",
+      title: "Rapid Quit",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/rapid.epub",
+      progress: 10,
+      status: "reading",
+      current_cfi: "epubcfi(/6/2!)",
+      available: true,
+    });
+
+    // Defer the very first updateReadingProgress reply so it stays unresolved across turns 2, 3, and pagehide!
+    let resolveTurn1!: () => void;
+    testState.updateReadingProgress.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveTurn1 = resolve;
+        }),
+    );
+
+    await renderReader("/reader/book-rapid-quit");
+    await flushAsync();
+    testState.updateReadingProgress.mockClear();
+
+    const viewEl = container.querySelector("foliate-view")!;
+    await act(async () => {
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.2, cfi: "epubcfi(/6/4!)", reason: "page" },
+        }),
+      );
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.3, cfi: "epubcfi(/6/6!)", reason: "page" },
+        }),
+      );
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.4, cfi: "epubcfi(/6/8!)", reason: "page" },
+        }),
+      );
+      window.dispatchEvent(new Event("pagehide"));
+    });
+
+    // All 3 turns AND close must ALREADY have been submitted immediately without waiting for turn 1!
+    expect(testState.updateReadingProgress).toHaveBeenCalledTimes(3);
+    expect(testState.updateReadingProgress).toHaveBeenNthCalledWith(
+      1,
+      "book-rapid-quit",
+      20,
+      "epubcfi(/6/4!)",
+      false,
+      "sess-test-book-rapid-quit",
+    );
+    expect(testState.updateReadingProgress).toHaveBeenNthCalledWith(
+      3,
+      "book-rapid-quit",
+      40,
+      "epubcfi(/6/8!)",
+      false,
+      "sess-test-book-rapid-quit",
+    );
+    expect(testState.invoke).toHaveBeenCalledWith("sync_close_reading_session", {
+      sessionId: "sess-test-book-rapid-quit",
+    });
+
+    // Any late callback after pagehide MUST be ignored (no sessionless writes)!
+    await act(async () => {
+      viewEl.dispatchEvent(
+        new CustomEvent("relocate", {
+          detail: { fraction: 0.5, cfi: "epubcfi(/6/10!)", reason: "page" },
+        }),
+      );
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledTimes(3);
+    resolveTurn1?.();
+  });
+
+  it("fails safely on open error, drops reverse-completing overlapping opens, and aborts retry after unmount", async () => {
+    testState.getAllSettings.mockResolvedValue({});
+    testState.getBook.mockResolvedValue({
+      id: "book-err-open",
+      title: "Error Open",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/err.epub",
+      progress: 0,
+      status: "unread",
+      available: true,
+    });
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        throw new Error("verification error");
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-err-open");
+    await flushAsync();
+    // MUST fail safely: viewer never opened, never flipped Unread -> Reading!
+    expect(testState.viewOpen).not.toHaveBeenCalled();
+    expect(testState.updateBookStatus).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Couldn't open this book");
+
+    // Overlapping opens completing in reverse order: pending open A completes AFTER open B opened!
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    testState.viewOpen.mockClear();
+    testState.invoke.mockReset();
+
+    let openCallCount = 0;
+    let resolvePendingA!: (v: unknown) => void;
+    testState.getBook.mockResolvedValue({
+      id: "book-race",
+      title: "Race Book",
+      author: "Author",
+      format: "epub",
+      file_path: "/tmp/race.epub",
+      progress: 10,
+      status: "reading",
+      available: false,
+    });
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        openCallCount += 1;
+        if (openCallCount === 1) {
+          return {
+            opened: false,
+            sessionId: null,
+            bookAvailability: "downloading",
+            coverAvailability: "ready",
+            errorCode: null,
+            position: null,
+            positions: null,
+            survival: null,
+          };
+        }
+        if (openCallCount === 2) {
+          return await new Promise((resolve) => {
+            resolvePendingA = resolve;
+          });
+        }
+        return {
+          opened: true,
+          sessionId: "sess-winner-B",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 10, locator: "epubcfi(/6/2!)" },
+          positions: null,
+          survival: null,
+        };
+      }
+      if (cmd === "library_sync_get_status") {
+        return { controlsEnabled: true, state: "syncing" };
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-race");
+    await flushAsync();
+    expect(container.querySelector('[data-testid="book-waiting-view"]')).not.toBeNull();
+
+    const syncLibCb = testState.listenCallbacks.get("sync:library-updated");
+    const syncStatusCb = testState.listenCallbacks.get("sync:status-changed");
+    // Fire open A (hangs) and then open B (resolves immediately with sess-winner-B)
+    await act(async () => {
+      syncLibCb?.({ payload: { bookFileIds: ["book-race"] } });
+    });
+    await act(async () => {
+      syncStatusCb?.({ payload: {} });
+    });
+    await flushAsync();
+    expect(container.querySelector('[data-testid="book-waiting-view"]')).toBeNull();
+
+    // Now resolve stale open A with an earlier session -> MUST be discarded & closed, never replacing winner B!
+    await act(async () => {
+      resolvePendingA({
+        opened: true,
+        sessionId: "sess-stale-A",
+        bookAvailability: "ready",
+        coverAvailability: "ready",
+        errorCode: null,
+        position: { status: "reading", progress: 10, locator: "epubcfi(/6/2!)" },
+        positions: null,
+        survival: null,
+      });
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith("sync_close_reading_session", {
+      sessionId: "sess-stale-A",
+    });
+
+    // Unmount during retryLibrarySyncBook -> MUST NOT call sync_open_reading_session after unmount!
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    testState.invoke.mockReset();
+    let resolveRetry!: () => void;
+    let openCallsAfterRetry = 0;
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        openCallsAfterRetry += 1;
+        return {
+          opened: false,
+          sessionId: null,
+          bookAvailability: "failed",
+          coverAvailability: "ready",
+          errorCode: "verification_failed",
+          position: null,
+          positions: null,
+          survival: null,
+        };
+      }
+      if (cmd === "library_sync_get_status") {
+        return { controlsEnabled: true, state: "up_to_date" };
+      }
+      if (cmd === "library_sync_retry_book") {
+        return await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-retry-close");
+    await flushAsync();
+    expect(openCallsAfterRetry).toBe(1);
+
+    const retryBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Retry download"),
+    )!;
+    await act(async () => {
+      retryBtn.click();
+    });
+    // Close reader while retry is still pending!
+    await act(async () => {
+      root.unmount();
+    });
+    await act(async () => {
+      resolveRetry();
+    });
+    await flushAsync();
+    expect(openCallsAfterRetry).toBe(1);
+    root = createRoot(container);
+  });
+
+  it("isolates picker Left/Right navigation, preserves selection on duplicate events, suppresses reflowed goTo CFIs, and reconciles open-reader annotations", async () => {
+    testState.getAllSettings.mockResolvedValue({});
+    testState.getBook.mockResolvedValue({
+      id: "book-picker-ann",
+      title: "Picker & Annotations",
+      author: "Author",
+      format: "pdf",
+      file_path: "/tmp/picker.pdf",
+      pages: 100,
+      progress: 20,
+      status: "reading",
+      current_cfi: "pdf:v1:p20",
+      available: true,
+    });
+
+    let currentHighlights = [
+      {
+        id: "hl-keep",
+        book_id: "book-picker-ann",
+        cfi_range: "pdf:v1:p20;r=20:1,1,10,10",
+        color: "yellow",
+        note: null,
+        text_content: "Initial highlight",
+        created_at: 1,
+        updated_at: 1,
+      },
+      {
+        id: "hl-del",
+        book_id: "book-picker-ann",
+        cfi_range: "pdf:v1:p20;r=20:20,20,30,30",
+        color: "pink",
+        note: null,
+        text_content: "To be deleted remotely",
+        created_at: 2,
+        updated_at: 2,
+      },
+    ];
+
+    const conflictPositions = {
+      bookId: "book-picker-ann",
+      stateToken: "st1.same",
+      hasConflict: true,
+      allVersionTokens: ["v1.a", "v1.b"],
+      options: [
+        {
+          status: "reading",
+          progress: 20,
+          locator: "pdf:v1:p20",
+          versionTokens: ["v1.a"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "this_device",
+        },
+        {
+          status: "finished",
+          progress: 100,
+          locator: "pdf:v1:p100",
+          versionTokens: ["v1.b"],
+          isProjected: false,
+          isCurrentSession: false,
+          origin: "other_device",
+        },
+      ],
+    };
+
+    testState.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        return {
+          opened: true,
+          sessionId: "sess-picker-1",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 20, locator: "pdf:v1:p20" },
+          positions: conflictPositions,
+          survival: null,
+        };
+      }
+      if (cmd === "sync_get_reading_positions") {
+        // Return a fresh object clone with the SAME stateToken (simulating duplicate notification!)
+        return JSON.parse(JSON.stringify(conflictPositions));
+      }
+      if (cmd === "sync_resolve_reading_position") {
+        return {
+          status: "resolved",
+          position: { status: "finished", progress: 100, locator: "pdf:v1:p100" },
+          positions: {
+            bookId: "book-picker-ann",
+            stateToken: "st1.fin",
+            hasConflict: false,
+            allVersionTokens: ["v1.c"],
+            options: [conflictPositions.options[1]],
+          },
+        };
+      }
+      if (cmd === "list_highlights") {
+        return currentHighlights;
+      }
+      return [];
+    });
+
+    await renderReader("/reader/book-picker-ann");
+    await flushAsync();
+
+    // Open picker, press ArrowRight -> must NOT call pdfViewerHandle.next() or write progress!
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="reader-positions-trigger"]',
+    )!;
+    await act(async () => {
+      trigger.click();
+    });
+    const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    testState.pdfViewerHandle!.next.mockClear();
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      radios[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(radios[1].getAttribute("aria-checked")).toBe("true");
+    expect(testState.pdfViewerHandle!.next).not.toHaveBeenCalled();
+    expect(testState.updateReadingProgress).not.toHaveBeenCalled();
+
+    // Deliver duplicate sync:library-updated with same stateToken -> selection MUST stay on option 2!
+    const syncCb = testState.listenCallbacks.get("sync:library-updated");
+    await act(async () => {
+      syncCb?.({ payload: { bookIds: ["book-picker-ann"] } });
+    });
+    await flushAsync();
+    const radiosAfterDup = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    );
+    expect(radiosAfterDup[1].getAttribute("aria-checked")).toBe("true");
+
+    // Clicking Later closes picker with ZERO turns or progress writes!
+    const laterBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Later"),
+    )!;
+    await act(async () => {
+      laterBtn.click();
+    });
+    expect(testState.updateReadingProgress).not.toHaveBeenCalled();
+
+    // Reopen picker and confirm Finished (pdf:v1:p100), where goTo resolves asynchronously and
+    // emits a DIFFERENT reflowed CFI (pdf:v1:p99) -> MUST NOT write progress or undo Finished!
+    await act(async () => {
+      trigger.click();
+    });
+    const radios2 = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    await act(async () => {
+      radios2[1].click();
+    });
+    let resolveGoTo!: () => void;
+    testState.pdfViewerHandle!.goTo.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveGoTo = resolve;
+        }),
+    );
+    const confirmBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Use this position"),
+    )!;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flushAsync();
+    // Simulate reflowed different CFI arriving synchronously DURING goTo (as PdfViewer does)
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p99",
+        fraction: 0.99,
+        pageInfo: { current: 99, total: 100 },
+      });
+      resolveGoTo();
+    });
+    await flushAsync();
+    expect(testState.updateReadingProgress).not.toHaveBeenCalled();
+
+    // Because PDF already emitted its in-flight relocate during goTo, the VERY NEXT real
+    // user navigation immediately after goTo settles MUST be persisted (not swallowed)!
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p98",
+        fraction: 0.98,
+        pageInfo: { current: 98, total: 100 },
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      "book-picker-ann",
+      98,
+      "pdf:v1:p98",
+      false,
+      "sess-picker-1",
+    );
+
+    // Remote highlight add/recolor/delete reconciles open PDF viewer annotations without echo writes!
+    testState.pdfViewerHandle!.addAnnotation.mockClear();
+    testState.pdfViewerHandle!.deleteAnnotation.mockClear();
+    currentHighlights = [
+      {
+        id: "hl-keep",
+        book_id: "book-picker-ann",
+        cfi_range: "pdf:v1:p20;r=20:1,1,10,10",
+        color: "blue",
+        note: null,
+        text_content: "Initial highlight",
+        created_at: 1,
+        updated_at: 5,
+      },
+      {
+        id: "hl-new",
+        book_id: "book-picker-ann",
+        cfi_range: "pdf:v1:p21;r=21:5,5,15,15",
+        color: "green",
+        note: null,
+        text_content: "Added remotely",
+        created_at: 6,
+        updated_at: 6,
+      },
+    ];
+    await act(async () => {
+      syncCb?.({ payload: { highlightIds: ["hl-keep", "hl-del", "hl-new"] } });
+    });
+    await flushAsync();
+
+    expect(testState.pdfViewerHandle!.deleteAnnotation).toHaveBeenCalledWith({
+      value: "pdf:v1:p20;r=20:20,20,30,30",
+    });
+    expect(testState.pdfViewerHandle!.deleteAnnotation).toHaveBeenCalledWith({
+      value: "pdf:v1:p20;r=20:1,1,10,10",
+    });
+    expect(testState.pdfViewerHandle!.addAnnotation).toHaveBeenCalledWith({
+      value: "pdf:v1:p20;r=20:1,1,10,10",
+      color: "blue",
+      textContent: "Initial highlight",
+    });
+    expect(testState.pdfViewerHandle!.addAnnotation).toHaveBeenCalledWith({
+      value: "pdf:v1:p21;r=21:5,5,15,15",
+      color: "green",
+      textContent: "Added remotely",
+    });
+
+    // Closing via pagehide closes the reading session cleanly after the immediate post-goTo turn
+    await act(async () => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(testState.invoke).toHaveBeenCalledWith("sync_close_reading_session", {
+      sessionId: "sess-picker-1",
+    });
+  });
+
+  it("closes positionPickerOpen and unlocks arrow keys when conflict disappears remotely, and drops reverse-order sync refresh replies", async () => {
+    const book = {
+      id: "book-conflict-clear",
+      title: "Conflict Clear PDF",
+      author: "Author",
+      format: "pdf" as const,
+      file_path: "/tmp/clear.pdf",
+      pages: 100,
+      progress: 20,
+      status: "reading" as const,
+      current_cfi: "pdf:v1:p20",
+      available: true,
+    };
+    const conflictPositions = {
+      bookId: "book-conflict-clear",
+      stateToken: "st1.conflict-1",
+      hasConflict: true,
+      allVersionTokens: ["v1.a", "v1.b"],
+      options: [
+        {
+          status: "reading",
+          progress: 20,
+          locator: "pdf:v1:p20",
+          versionTokens: ["v1.a"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "this_device",
+        },
+        {
+          status: "reading",
+          progress: 60,
+          locator: "pdf:v1:p60",
+          versionTokens: ["v1.b"],
+          isProjected: false,
+          isCurrentSession: false,
+          origin: "other_device",
+        },
+      ],
+    };
+    const resolvedPositions = {
+      bookId: "book-conflict-clear",
+      stateToken: "st1.resolved-2",
+      hasConflict: false,
+      allVersionTokens: ["v1.res"],
+      options: [
+        {
+          status: "reading",
+          progress: 20,
+          locator: "pdf:v1:p20",
+          versionTokens: ["v1.res"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "this_device",
+        },
+      ],
+    };
+
+    const pendingPosReads: Array<(val: unknown) => void> = [];
+    testState.getBook.mockResolvedValue(book);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-clear-1",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 20, locator: "pdf:v1:p20" },
+          positions: conflictPositions,
+          survival: null,
+        });
+      }
+      if (cmd === "sync_get_reading_positions") {
+        return new Promise((resolve) => {
+          pendingPosReads.push(resolve);
+        });
+      }
+      if (cmd === "sync_get_book_states") {
+        return Promise.resolve([
+          {
+            bookId: "book-conflict-clear",
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: 1,
+            hasPositionConflict: false,
+            survival: null,
+          },
+        ]);
+      }
+      if (cmd === "list_highlights") return Promise.resolve([]);
+      return Promise.resolve([]);
+    });
+
+    await renderReader("/reader/book-conflict-clear");
+    await flushAsync();
+
+    // Open the position picker so positionPickerOpenRef.current === true (ArrowRight blocked)
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="reader-positions-trigger"]',
+    )!;
+    await act(async () => {
+      trigger.click();
+    });
+    // Resolve the picker-open refresh with conflictPositions
+    await act(async () => {
+      pendingPosReads.shift()?.(conflictPositions);
+    });
+    await flushAsync();
+
+    testState.pdfViewerHandle!.next.mockClear();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(testState.pdfViewerHandle!.next).not.toHaveBeenCalled();
+
+    // Trigger TWO back-to-back sync:library-updated events:
+    // Read #1 (stale conflict) will resolve LATE; Read #2 (resolved on peer!) resolves FIRST!
+    const syncCb = testState.listenCallbacks.get("sync:library-updated");
+    await act(async () => {
+      syncCb?.({ payload: { bookIds: ["book-conflict-clear"] } });
+      syncCb?.({ payload: { bookIds: ["book-conflict-clear"] } });
+    });
+    expect(pendingPosReads).toHaveLength(2);
+
+    // Resolve NEWER Read #2 first with hasConflict: false -> closes picker & unlocks ArrowRight!
+    await act(async () => {
+      pendingPosReads[1](resolvedPositions);
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="reader-positions-trigger"]')).toBeNull();
+    testState.pdfViewerHandle!.next.mockClear();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(testState.pdfViewerHandle!.next).toHaveBeenCalledTimes(1);
+
+    // Now resolve OLDER Read #1 late with conflictPositions -> MUST be discarded!
+    await act(async () => {
+      pendingPosReads[0](conflictPositions);
+    });
+    await flushAsync();
+
+    expect(container.querySelector('[data-testid="reader-positions-trigger"]')).toBeNull();
+  });
+
+  it("pins HighlightToolbar deleteStateToken at display time, rejects delayed mismatched metadata, and refuses newer edits before delete click", async () => {
+    const book = {
+      id: "book-hl-pin",
+      title: "Highlight Pin PDF",
+      author: "Author",
+      format: "pdf" as const,
+      file_path: "/tmp/hl.pdf",
+      pages: 100,
+      progress: 10,
+      status: "reading" as const,
+      current_cfi: "pdf:v1:p10",
+      available: true,
+    };
+    const hl = {
+      id: "hl-pin-1",
+      book_id: "book-hl-pin",
+      cfi_range: "pdf:v1:p10;r=10:1,1,10,10",
+      color: "yellow",
+      note: "N1",
+      text_content: "Pinned quote",
+      created_at: 1,
+      updated_at: 1,
+    };
+
+    const pendingMeta: Array<(rows: unknown[]) => void> = [];
+    let highlightStateCalls = 0;
+    let rejectDeleteAsStale = false;
+    testState.getBook.mockResolvedValue(book);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-hl-pin",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 10, locator: "pdf:v1:p10" },
+          positions: null,
+          survival: null,
+        });
+      }
+      if (cmd === "list_highlights") return Promise.resolve([hl]);
+      if (cmd === "sync_get_highlight_states") {
+        highlightStateCalls += 1;
+        return new Promise((resolve) => {
+          pendingMeta.push(resolve);
+        });
+      }
+      if (cmd === "remove_highlight") {
+        if (rejectDeleteAsStale) {
+          return Promise.reject(new Error("sync_error:delete_stale"));
+        }
+        return Promise.resolve(null);
+      }
+      return Promise.resolve([]);
+    });
+
+    await renderReader("/reader/book-hl-pin");
+    await flushAsync();
+
+    // Case A: Open HighlightToolbar with delayed metadata that arrives mismatched (N2 instead of N1)
+    await act(async () => {
+      testState.pdfViewerProps!.onShowAnnotation({
+        value: hl.cfi_range,
+        x: 120,
+        y: 120,
+        sectionIndex: 9,
+      });
+    });
+    await flushAsync();
+
+    const getToolbarDeleteBtn = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Delete"]')!;
+    // While display-time sync_get_highlight_states is pending, Delete MUST be disabled!
+    expect(getToolbarDeleteBtn().disabled).toBe(true);
+
+    // Delayed metadata returns mismatched N2 note -> toolbar MUST route to panel without calling remove_highlight!
+    await act(async () => {
+      pendingMeta.shift()?.([
+        {
+          highlightId: hl.id,
+          bookId: book.id,
+          noteStateToken: "st1.N2",
+          deleteStateToken: "dt1.N2-unseen",
+          hasNoteConflict: false,
+          noteVariants: [{ value: "N2 unseen", versionTokens: ["v1.n2"], origin: "other_device" }],
+          allNoteVersionTokens: ["v1.n2"],
+          color: "yellow",
+          survival: null,
+        },
+      ]);
+    });
+    await flushAsync();
+    expect(getToolbarDeleteBtn().disabled).toBe(false);
+
+    await act(async () => {
+      getToolbarDeleteBtn().click();
+    });
+    await flushAsync();
+    expect(testState.invoke).not.toHaveBeenCalledWith("remove_highlight", expect.anything());
+    // Routed to bookmarks/highlights side panel
+    expect(container.querySelector('[data-testid="bookmarks-panel-stub"]')).not.toBeNull();
+
+    // Case B: Display-time metadata matches (dt1.N1), then remote edit makes server reject delete_stale.
+    // Clicking Delete MUST submit pinned dt1.N1 (NEVER refetch a fresh token on click!) and route to panel!
+    rejectDeleteAsStale = true;
+    await act(async () => {
+      testState.pdfViewerProps!.onShowAnnotation({
+        value: hl.cfi_range,
+        x: 120,
+        y: 120,
+        sectionIndex: 9,
+      });
+    });
+    await flushAsync();
+    await act(async () => {
+      pendingMeta.shift()?.([
+        {
+          highlightId: hl.id,
+          bookId: book.id,
+          noteStateToken: "st1.N1",
+          deleteStateToken: "dt1.N1-pinned",
+          hasNoteConflict: false,
+          noteVariants: [{ value: "N1", versionTokens: ["v1.n1"], origin: "this_device" }],
+          allNoteVersionTokens: ["v1.n1"],
+          color: "yellow",
+          survival: null,
+        },
+      ]);
+    });
+    await flushAsync();
+
+    const callsBeforeDeleteClick = highlightStateCalls;
+    testState.pdfViewerHandle!.deleteAnnotation.mockClear();
+    await act(async () => {
+      getToolbarDeleteBtn().click();
+    });
+    await flushAsync();
+
+    expect(highlightStateCalls).toBe(callsBeforeDeleteClick);
+    expect(testState.invoke).toHaveBeenCalledWith("remove_highlight", {
+      id: hl.id,
+      expectedDeleteToken: "dt1.N1-pinned",
+    });
+    expect(testState.pdfViewerHandle!.deleteAnnotation).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="bookmarks-panel-stub"]')).not.toBeNull();
+  });
+
+  it("labels EPUB reading position options only when the conflict picker is open, preserves keyboard focus across delayed doc loads, and skips chapter loads on non-conflict turns", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const epubBook = {
+      id: "book-epub-chapters",
+      title: "Frankenstein",
+      author: "Mary Shelley",
+      format: "epub" as const,
+      file_path: "/tmp/frankenstein.epub",
+      pages: 39,
+      progress: 6,
+      status: "reading" as const,
+      current_cfi: "epubcfi(/6/16!/4/2/2/1:0)",
+      available: true,
+    };
+
+    const nonConflictPositions = {
+      bookId: epubBook.id,
+      stateToken: "st1.single",
+      hasConflict: false,
+      allVersionTokens: ["v1.a"],
+      options: [
+        {
+          status: "reading",
+          progress: 6,
+          locator: "epubcfi(/6/16!/4/2/2/1:0)",
+          versionTokens: ["v1.a"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "this_device",
+        },
+      ],
+    };
+
+    let activePositions = nonConflictPositions;
+    const parser = new DOMParser();
+    const letter1Doc = parser.parseFromString(
+      "<html><body><p id='a'>L1A</p><p id='b'>L1B</p></body></html>",
+      "text/html",
+    );
+    const letter2Doc = parser.parseFromString(
+      "<html><body><p id='c'>L2</p></body></html>",
+      "text/html",
+    );
+    const chapter24Doc = parser.parseFromString(
+      "<html><body><p id='d'>C24</p></body></html>",
+      "text/html",
+    );
+    const titleDoc = parser.parseFromString("<html><body><h1>Title</h1></body></html>", "text/html");
+
+    let resolveDelayedLetter2Doc: ((doc: Document) => void) | null = null;
+    const createTitleDoc = vi.fn(async () => titleDoc);
+    const createLetter1Doc = vi.fn(async () => letter1Doc);
+    const createLetter2Doc = vi.fn(
+      () =>
+        new Promise<Document>((resolve) => {
+          resolveDelayedLetter2Doc = resolve;
+        }),
+    );
+    const createChapter24Doc = vi.fn(async () => chapter24Doc);
+    const resolveCFISpy = vi.fn((cfi: string) => {
+      if (cfi === "epubcfi(/6/16!/4/2/2/1:0)") {
+        return { index: 1, anchor: (d: Document) => d.getElementById("a") };
+      }
+      if (cfi === "epubcfi(/6/16!/4/2/12/1:0)") {
+        return { index: 1, anchor: (d: Document) => d.getElementById("b") };
+      }
+      if (cfi === "epubcfi(/6/18!/4/2/2/1:0)") {
+        return { index: 2, anchor: (d: Document) => d.getElementById("c") };
+      }
+      if (cfi === "epubcfi(/6/40!/4/2/2/1:0)") {
+        return { index: 3, anchor: (d: Document) => d.getElementById("d") };
+      }
+      if (cfi === "epubcfi(/6/2!/4/2/2/1:0)") {
+        return { index: 0, anchor: (d: Document) => d.querySelector("h1") };
+      }
+      throw new Error("invalid cfi");
+    });
+
+    testState.getBook.mockResolvedValue(epubBook);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.viewOpen.mockImplementation(async (_file, view) => {
+      if (!view) return;
+      view.book = {
+        sections: [
+          { createDocument: createTitleDoc },
+          { createDocument: createLetter1Doc },
+          { createDocument: createLetter2Doc },
+          { createDocument: createChapter24Doc },
+        ],
+        toc: [
+          { label: "Letter I", href: "text/letter-1.xhtml" },
+          { label: "Letter II", href: "text/letter-2.xhtml" },
+          { label: "Chapter XXIV", href: "text/chapter-24.xhtml" },
+        ],
+      } as unknown as typeof view.book;
+      view.resolveCFI = resolveCFISpy as unknown as typeof view.resolveCFI;
+      (view as unknown as {
+        getProgressOf: (index: number) => { tocItem: { label: string } | null };
+      }).getProgressOf = (index: number) => {
+        if (index === 1) return { tocItem: { label: "Letter I" } };
+        if (index === 2) return { tocItem: { label: "Letter II" } };
+        if (index === 3) return { tocItem: { label: "Chapter XXIV" } };
+        return { tocItem: null };
+      };
+    });
+    testState.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-epub-ch",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 6, locator: "epubcfi(/6/16!/4/2/2/1:0)" },
+          positions: activePositions,
+          survival: null,
+        });
+      }
+      if (cmd === "sync_get_reading_positions") {
+        return Promise.resolve(activePositions);
+      }
+      if (cmd === "sync_get_book_states") {
+        return Promise.resolve([
+          {
+            bookId: epubBook.id,
+            bookAvailability: "ready",
+            coverAvailability: "ready",
+            errorCode: null,
+            positionVariantCount: activePositions.options.length,
+            hasPositionConflict: activePositions.hasConflict,
+            survival: null,
+          },
+        ]);
+      }
+      if (cmd === "list_highlights") return Promise.resolve([]);
+      return Promise.resolve([]);
+    });
+
+    try {
+      await renderReader("/reader/book-epub-chapters");
+      await flushAsync();
+
+      // 1. Ordinary non-conflict open + page turn does ZERO chapter document loads or resolveCFI calls
+      const viewEl = container.querySelector("foliate-view")!;
+      await act(async () => {
+        viewEl.dispatchEvent(
+          new CustomEvent("relocate", {
+            detail: {
+              reason: "page",
+              cfi: "epubcfi(/6/16!/4/2/4/1:0)",
+              fraction: 0.07,
+              tocItem: { label: "Letter I", href: "text/letter-1.xhtml" },
+            },
+          }),
+        );
+      });
+      await flushAsync();
+      expect(resolveCFISpy).not.toHaveBeenCalled();
+      expect(createLetter1Doc).not.toHaveBeenCalled();
+      expect(createLetter2Doc).not.toHaveBeenCalled();
+
+      // 2. Remote conflict arrives while picker is still CLOSED -> still zero chapter document loads
+      activePositions = {
+        bookId: epubBook.id,
+        stateToken: "st1.same-letter",
+        hasConflict: true,
+        allVersionTokens: ["v1.a", "v1.b"],
+        options: [
+          {
+            status: "reading",
+            progress: 6,
+            locator: "epubcfi(/6/16!/4/2/2/1:0)",
+            versionTokens: ["v1.a"],
+            isProjected: true,
+            isCurrentSession: true,
+            origin: "this_device",
+          },
+          {
+            status: "reading",
+            progress: 6,
+            locator: "epubcfi(/6/16!/4/2/12/1:0)",
+            versionTokens: ["v1.b"],
+            isProjected: false,
+            isCurrentSession: false,
+            origin: "other_device",
+          },
+        ],
+      };
+      const syncCb = testState.listenCallbacks.get("sync:library-updated");
+      await act(async () => {
+        syncCb?.({ payload: { bookIds: [epubBook.id] } });
+      });
+      await flushAsync();
+      expect(createLetter1Doc).not.toHaveBeenCalled();
+
+      // 3. Opening the picker resolves the same-chapter equal 6% CFIs (Letter I) with one doc load
+      testState.viewGoTo.mockClear();
+      const trigger = container.querySelector<HTMLButtonElement>(
+        '[data-testid="reader-positions-trigger"]',
+      )!;
+      await act(async () => {
+        trigger.click();
+      });
+      await flushAsync();
+      await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
+
+      const sameRadios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+      expect(sameRadios).toHaveLength(2);
+      expect(document.activeElement).toBe(sameRadios[0]);
+      expect(sameRadios[0].textContent).toContain("Letter I · 6%");
+      expect(sameRadios[0].textContent).toContain("Saved location 1");
+      expect(sameRadios[1].textContent).toContain("Letter I · 6%");
+      expect(sameRadios[1].textContent).toContain("Saved location 2");
+      expect(createLetter1Doc).toHaveBeenCalledTimes(1);
+      expect(testState.viewGoTo).not.toHaveBeenCalled();
+
+      // 4. Different chapters + single Finished with known locator + unknown locator fallback,
+      // with a delayed section document load: moving keyboard focus to option 2 while pending
+      // MUST leave option 2 focused and selected after the delayed document resolves.
+      activePositions = {
+        bookId: epubBook.id,
+        stateToken: "st1.diff-chapters",
+        hasConflict: true,
+        allVersionTokens: ["v1.a", "v1.c", "v1.f", "v1.u"],
+        options: [
+          {
+            status: "reading",
+            progress: 6,
+            locator: "epubcfi(/6/16!/4/2/2/1:0)",
+            versionTokens: ["v1.a"],
+            isProjected: true,
+            isCurrentSession: true,
+            origin: "this_device",
+          },
+          {
+            status: "reading",
+            progress: 6,
+            locator: "epubcfi(/6/18!/4/2/2/1:0)",
+            versionTokens: ["v1.c"],
+            isProjected: false,
+            isCurrentSession: false,
+            origin: "other_device",
+          },
+          {
+            status: "finished",
+            progress: 100,
+            locator: "epubcfi(/6/40!/4/2/2/1:0)",
+            versionTokens: ["v1.f"],
+            isProjected: false,
+            isCurrentSession: false,
+            origin: "other_device",
+          },
+          {
+            status: "reading",
+            progress: 6,
+            locator: "epubcfi(/6/2!/4/2/2/1:0)",
+            versionTokens: ["v1.u"],
+            isProjected: false,
+            isCurrentSession: false,
+            origin: "other_device",
+          },
+        ],
+      };
+      await act(async () => {
+        syncCb?.({ payload: { bookIds: [epubBook.id] } });
+      });
+      await flushAsync();
+
+      expect(resolveDelayedLetter2Doc).not.toBeNull();
+      const pendingRadios = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+      );
+      await act(async () => {
+        pendingRadios[0].focus();
+        pendingRadios[0].dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+        );
+      });
+      expect(document.activeElement).toBe(pendingRadios[1]);
+      expect(pendingRadios[1].getAttribute("aria-checked")).toBe("true");
+
+      // Complete the delayed section document load and let any rAF run
+      await act(async () => {
+        resolveDelayedLetter2Doc?.(letter2Doc);
+      });
+      await flushAsync();
+      await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
+
+      const diffRadios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+      expect(diffRadios).toHaveLength(4);
+      expect(diffRadios[0].textContent).toContain("Letter I · 6%");
+      expect(diffRadios[0].textContent).not.toContain("Saved location");
+      expect(diffRadios[1].textContent).toContain("Letter II · 6%");
+      expect(diffRadios[1].textContent).not.toContain("Saved location");
+      expect(diffRadios[2].textContent).toContain("Finished (100%) · Chapter XXIV");
+      expect(diffRadios[3].textContent).toContain("6% through");
+      expect(document.activeElement).toBe(diffRadios[1]);
+      expect(diffRadios[1].getAttribute("aria-checked")).toBe("true");
+      expect(testState.viewGoTo).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 

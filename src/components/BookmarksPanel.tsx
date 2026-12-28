@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Bookmark,
@@ -11,7 +11,17 @@ import {
 import { useBookmarks, useHighlights } from "../hooks/useBookmarks";
 import { useSavedItemPages } from "../hooks/useSavedItemPages";
 import { isSamePdfPageLocator } from "../lib/pdfLocator";
+import {
+  extractSyncErrorCode,
+  getEntitySurvivals,
+  getHighlightSyncStates,
+  onLibrarySyncLibraryUpdated,
+  type EntitySurvivalView,
+  type HighlightSyncStateView,
+} from "../platform/sync";
 import { HIGHLIGHT_SWATCHES } from "./HighlightToolbar";
+import HighlightNoteConflictEditor from "./HighlightNoteConflictEditor";
+import { EntitySurvivalBanner } from "./SurvivalReview";
 import type { ResolveSavedItemPages } from "../utils/savedItemPages";
 import { shouldSuppressSelectionClick } from "../utils/selection";
 import { timeAgo } from "../utils/timeAgo";
@@ -35,6 +45,39 @@ function swatchHexFor(color: string): string {
   return HIGHLIGHT_SWATCHES.find((c) => c.name === color)?.hex ?? HIGHLIGHT_SWATCHES[0].hex;
 }
 
+function normalizeNoteText(note: string | null | undefined): string | null {
+  const trimmed = note?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function getVerifiedHighlightDeleteToken(
+  highlight: { color: string; note: string | null },
+  syncState: HighlightSyncStateView | undefined,
+  isReviewingNote: boolean,
+): string | null {
+  if (
+    isReviewingNote ||
+    !syncState ||
+    syncState.survival ||
+    syncState.hasNoteConflict ||
+    syncState.noteVariants.length > 1 ||
+    typeof syncState.deleteStateToken !== "string" ||
+    syncState.deleteStateToken.length === 0
+  ) {
+    return null;
+  }
+  if (
+    syncState.color &&
+    syncState.color.toLowerCase() !== highlight.color.toLowerCase()
+  ) {
+    return null;
+  }
+  if (normalizeNoteText(syncState.noteVariants[0]?.value) !== normalizeNoteText(highlight.note)) {
+    return null;
+  }
+  return syncState.deleteStateToken;
+}
+
 export default function BookmarksPanel({
   bookId,
   bookTitle,
@@ -52,9 +95,23 @@ export default function BookmarksPanel({
   const [colorFilter, setColorFilter] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [justSaved, setJustSaved] = useState(false);
+  const [reviewingNoteId, setReviewingNoteId] = useState<string | null>(null);
+  const [pinnedReviewSync, setPinnedReviewSync] = useState<HighlightSyncStateView | null>(null);
+  const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(null);
+  const [highlightSyncMap, setHighlightSyncMap] = useState<Map<string, HighlightSyncStateView>>(
+    () => new Map(),
+  );
+  const [bookmarkSurvivalMap, setBookmarkSurvivalMap] = useState<Map<string, EntitySurvivalView>>(
+    () => new Map(),
+  );
   const savedTimerRef = useRef<number | null>(null);
 
-  const { bookmarks, add: addBookmark, remove: removeBookmark } = useBookmarks(bookId);
+  const {
+    bookmarks,
+    refresh: refreshBookmarks,
+    add: addBookmark,
+    remove: removeBookmark,
+  } = useBookmarks(bookId);
   const {
     highlights,
     refresh: refreshHighlights,
@@ -64,6 +121,60 @@ export default function BookmarksPanel({
     [...highlights.map((h) => h.cfi_range), ...bookmarks.map((b) => b.cfi)],
     resolvePages,
   );
+
+  const loadSyncMetadata = useCallback(async () => {
+    const hlIds = highlights.map((h) => h.id);
+    const bmIds = bookmarks.map((b) => b.id);
+    try {
+      const [hlStates, bmSurvivals] = await Promise.all([
+        hlIds.length > 0 ? getHighlightSyncStates(hlIds) : Promise.resolve([]),
+        bmIds.length > 0 ? getEntitySurvivals("bookmark", bmIds) : Promise.resolve([]),
+      ]);
+      const nextHl = new Map<string, HighlightSyncStateView>();
+      if (Array.isArray(hlStates)) {
+        for (const st of hlStates) {
+          if (st && typeof st.highlightId === "string") nextHl.set(st.highlightId, st);
+        }
+      }
+      setHighlightSyncMap(nextHl);
+
+      const nextBm = new Map<string, EntitySurvivalView>();
+      if (Array.isArray(bmSurvivals)) {
+        for (const surv of bmSurvivals) {
+          if (surv && typeof surv.entityId === "string") nextBm.set(surv.entityId, surv);
+        }
+      }
+      setBookmarkSurvivalMap(nextBm);
+    } catch {
+      // ignore transient IPC races
+    }
+  }, [highlights, bookmarks]);
+
+  useEffect(() => {
+    void loadSyncMetadata();
+  }, [loadSyncMetadata]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void onLibrarySyncLibraryUpdated((payload) => {
+      if (!active) return;
+      const affectsHighlights = Boolean(payload?.highlightIds?.length);
+      const affectsBookmarks = Boolean(payload?.bookmarkIds?.length);
+      if (affectsHighlights) void refreshHighlights();
+      if (affectsBookmarks) void refreshBookmarks();
+      if (affectsHighlights || affectsBookmarks) void loadSyncMetadata();
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bookId, refreshHighlights, refreshBookmarks, loadSyncMetadata]);
 
   useEffect(() => {
     if (highlightVersion !== undefined && highlightVersion > 0) {
@@ -246,6 +357,8 @@ export default function BookmarksPanel({
             ) : (
               filteredHighlights.map((highlight) => {
                 const page = pageByCfi.get(highlight.cfi_range) ?? null;
+                const syncState = highlightSyncMap.get(highlight.id);
+                const isReviewingNote = reviewingNoteId === highlight.id;
                 const metaParts = [
                   page != null ? t("bookmarks.shortPage", { page }) : null,
                   timeAgo(highlight.created_at),
@@ -277,10 +390,49 @@ export default function BookmarksPanel({
                           {highlight.text_content}
                         </p>
                       )}
-                      {highlight.note && (
+                      {highlight.note && !syncState?.hasNoteConflict && !isReviewingNote && (
                         <p className="text-[12px] text-text-secondary leading-relaxed line-clamp-2 select-text">
                           {highlight.note}
                         </p>
+                      )}
+                      {(syncState || (isReviewingNote && pinnedReviewSync)) &&
+                        (syncState?.hasNoteConflict || isReviewingNote) && (
+                          <HighlightNoteConflictEditor
+                            syncState={(syncState ?? pinnedReviewSync)!}
+                            expanded={isReviewingNote}
+                            compact
+                            onExpand={() => {
+                              setPinnedReviewSync(syncState ?? null);
+                              setReviewingNoteId(highlight.id);
+                            }}
+                            onCancel={() => {
+                              setReviewingNoteId(null);
+                              setPinnedReviewSync(null);
+                            }}
+                            onResolved={() => {
+                              setReviewingNoteId(null);
+                              setPinnedReviewSync(null);
+                              void refreshHighlights();
+                              void loadSyncMetadata();
+                            }}
+                          />
+                        )}
+                      {syncState?.survival && (
+                        <EntitySurvivalBanner
+                          survival={syncState.survival}
+                          itemLabel={
+                            highlight.text_content?.slice(0, 80) ||
+                            t("highlights.untitledPassage")
+                          }
+                          compact
+                          onUpdated={(outcome) => {
+                            void refreshHighlights();
+                            void loadSyncMetadata();
+                            if (outcome === "deleted") {
+                              onRemoveHighlight?.(highlight.cfi_range);
+                            }
+                          }}
+                        />
                       )}
                       <div className="flex items-center justify-between gap-2 min-h-[20px]">
                         <span className="font-mono text-[11px] text-text-tertiary truncate">
@@ -304,18 +456,54 @@ export default function BookmarksPanel({
                               <span>{t("reader.ask")}</span>
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              await removeHighlight(highlight.id);
-                              onRemoveHighlight?.(highlight.cfi_range);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-[3px] rounded-full bg-surface-inset border border-border-subtle text-[11px] font-medium text-text-secondary hover:bg-danger-tint hover:text-danger cursor-pointer transition-colors"
-                          >
-                            <Trash2 size={11} />
-                            <span>{t("common.delete")}</span>
-                          </button>
+                          {!syncState?.survival &&
+                            !isReviewingNote &&
+                            !syncState?.hasNoteConflict &&
+                            (() => {
+                              const verifiedDeleteToken = getVerifiedHighlightDeleteToken(
+                                highlight,
+                                syncState,
+                                isReviewingNote,
+                              );
+                            const deleteDisabled =
+                              !verifiedDeleteToken || deletingHighlightId === highlight.id;
+                            return (
+                              <button
+                                type="button"
+                                disabled={deleteDisabled}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  if (!verifiedDeleteToken || deletingHighlightId === highlight.id) {
+                                    return;
+                                  }
+                                  setDeletingHighlightId(highlight.id);
+                                  try {
+                                    await removeHighlight(highlight.id, verifiedDeleteToken);
+                                    onRemoveHighlight?.(highlight.cfi_range);
+                                  } catch (err) {
+                                    const code = extractSyncErrorCode(err);
+                                    if (
+                                      code === "survival_review_required" ||
+                                      code === "delete_stale"
+                                    ) {
+                                      void refreshHighlights();
+                                      void loadSyncMetadata();
+                                      return;
+                                    }
+                                    console.error("Failed to remove highlight:", err);
+                                  } finally {
+                                    setDeletingHighlightId((cur) =>
+                                      cur === highlight.id ? null : cur,
+                                    );
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-[3px] rounded-full bg-surface-inset border border-border-subtle text-[11px] font-medium text-text-secondary hover:bg-danger-tint hover:text-danger cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                              >
+                                <Trash2 size={11} />
+                                <span>{t("common.delete")}</span>
+                              </button>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -349,6 +537,7 @@ export default function BookmarksPanel({
             ) : (
               bookmarks.map((bookmark) => {
                 const page = pageByCfi.get(bookmark.cfi) ?? null;
+                const survival = bookmarkSurvivalMap.get(bookmark.id);
                 const metaParts = [
                   page != null ? t("bookmarks.page", { page }) : null,
                   timeAgo(bookmark.created_at),
@@ -366,30 +555,42 @@ export default function BookmarksPanel({
                         onNavigate?.(bookmark.cfi);
                       }
                     }}
-                    className="group w-full text-left p-3.5 rounded-[6px] bg-surface-inset border border-border-subtle hover:bg-surface-solid hover:border-accent/35 transition-colors flex items-start gap-3 cursor-pointer"
+                    className="group w-full text-left p-3.5 rounded-[6px] bg-surface-inset border border-border-subtle hover:bg-surface-solid hover:border-accent/35 transition-colors flex flex-col gap-2 cursor-pointer"
                   >
-                    <div className="size-7 rounded-[8px] bg-surface-solid text-text-secondary group-hover:bg-accent-tint group-hover:text-accent-on-tint flex items-center justify-center shrink-0 transition-colors">
-                      <Bookmark size={14} />
+                    <div className="flex items-start gap-3">
+                      <div className="size-7 rounded-[8px] bg-surface-solid text-text-secondary group-hover:bg-accent-tint group-hover:text-accent-on-tint flex items-center justify-center shrink-0 transition-colors">
+                        <Bookmark size={14} />
+                      </div>
+                      <div className="min-w-0 flex-1 flex flex-col gap-1">
+                        <span className="text-[13.5px] font-semibold text-text-primary leading-[18px] truncate">
+                          {bookmark.label || t("common.bookmark")}
+                        </span>
+                        <span className="font-mono text-[11px] text-text-tertiary">
+                          {metaParts.join(" · ")}
+                        </span>
+                      </div>
+                      {!survival && (
+                        <button
+                          type="button"
+                          aria-label={t("common.delete")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void removeBookmark(bookmark.id);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded-control text-text-tertiary hover:text-danger hover:bg-danger-tint transition-all cursor-pointer shrink-0"
+                        >
+                          <Trash2 size={13.5} />
+                        </button>
+                      )}
                     </div>
-                    <div className="min-w-0 flex-1 flex flex-col gap-1">
-                      <span className="text-[13.5px] font-semibold text-text-primary leading-[18px] truncate">
-                        {bookmark.label || t("common.bookmark")}
-                      </span>
-                      <span className="font-mono text-[11px] text-text-tertiary">
-                        {metaParts.join(" · ")}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={t("common.delete")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void removeBookmark(bookmark.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded-control text-text-tertiary hover:text-danger hover:bg-danger-tint transition-all cursor-pointer shrink-0"
-                    >
-                      <Trash2 size={13.5} />
-                    </button>
+                    {survival && (
+                      <EntitySurvivalBanner
+                        survival={survival}
+                        itemLabel={bookmark.label || t("common.bookmark")}
+                        compact
+                        onUpdated={() => void refreshBookmarks()}
+                      />
+                    )}
                   </div>
                 );
               })

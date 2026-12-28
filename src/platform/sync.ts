@@ -337,3 +337,241 @@ export function onLibrarySyncLibraryUpdated(
     handler(event.payload),
   );
 }
+
+// -----------------------------------------------------------------------------
+// Reader positions, conflicting edits, survival & availability (#370 M5c)
+// -----------------------------------------------------------------------------
+
+export type BookAvailability =
+  | "ready"
+  | "downloading"
+  | "failed"
+  | "offline"
+  | "low_space"
+  | "disconnected"
+  | "missing_local";
+
+export type CoverAvailability = "ready" | "downloading" | "failed" | "missing" | "none";
+
+export type SurvivalEntityKind =
+  | "book"
+  | "highlight"
+  | "bookmark"
+  | "vocab_word"
+  | "collection"
+  | "chat";
+
+export type VariantOrigin = "this_device" | "other_device" | "unknown";
+
+export interface ReadingPositionView {
+  status: "unread" | "reading" | "finished";
+  progress: number;
+  locator: string | null;
+}
+
+export interface ReadingPositionOptionView {
+  status: "unread" | "reading" | "finished";
+  progress: number;
+  locator: string | null;
+  versionTokens: string[];
+  isProjected: boolean;
+  isCurrentSession: boolean;
+  origin: VariantOrigin | string;
+}
+
+export interface ReadingPositionsStateView {
+  bookId: string;
+  stateToken: string;
+  hasConflict: boolean;
+  allVersionTokens: string[];
+  options: ReadingPositionOptionView[];
+}
+
+export interface ResolveReadingPositionResult {
+  status: "resolved" | "stale" | "not_found" | string;
+  position: ReadingPositionView | null;
+  positions: ReadingPositionsStateView | null;
+}
+
+export interface NoteVariantView {
+  value: string | null;
+  versionTokens: string[];
+  origin: VariantOrigin | string;
+}
+
+export interface SurvivalCauseView {
+  kind:
+    | "concurrent_keep"
+    | "concurrent_field_edit"
+    | "concurrent_review"
+    | "surviving_descendant"
+    | string;
+  field: string | null;
+  descendantKind: string | null;
+  descendantId: string | null;
+  reviewCount: number | null;
+}
+
+export interface EntitySurvivalView {
+  entityKind: SurvivalEntityKind | string;
+  entityId: string;
+  bookId: string | null;
+  stateToken: string;
+  deletionVersionTokens: string[];
+  causes: SurvivalCauseView[];
+  highlightCount: number;
+  bookmarkCount: number;
+  vocabCount: number;
+  chatCount: number;
+  collectionMembershipCount: number;
+}
+
+export interface EntitySurvivalActionResult {
+  status: "kept" | "deleted" | "stale" | "not_found" | string;
+  survival: EntitySurvivalView | null;
+}
+
+export interface HighlightSyncStateView {
+  highlightId: string;
+  bookId: string;
+  noteStateToken: string;
+  deleteStateToken?: string;
+  hasNoteConflict: boolean;
+  noteVariants: NoteVariantView[];
+  allNoteVersionTokens: string[];
+  color: string | null;
+  survival: EntitySurvivalView | null;
+}
+
+export interface ResolveHighlightNoteResult {
+  status: "resolved" | "stale" | "not_found" | string;
+  note: string | null;
+  highlightState: HighlightSyncStateView | null;
+}
+
+export interface BookSyncStateView {
+  bookId: string;
+  bookAvailability: BookAvailability | string;
+  coverAvailability: CoverAvailability | string;
+  errorCode: string | null;
+  positionVariantCount: number;
+  hasPositionConflict: boolean;
+  survival: EntitySurvivalView | null;
+}
+
+export interface BookDeleteStateView {
+  bookId: string;
+  deleteStateToken: string;
+  survival: EntitySurvivalView | null;
+}
+
+export interface OpenReadingSessionResult {
+  opened: boolean;
+  sessionId: string | null;
+  bookAvailability: BookAvailability | string;
+  coverAvailability: CoverAvailability | string;
+  errorCode: string | null;
+  position: ReadingPositionView | null;
+  positions: ReadingPositionsStateView | null;
+  survival: EntitySurvivalView | null;
+}
+
+export function getBookSyncStates(bookIds: string[]): Promise<BookSyncStateView[]> {
+  if (bookIds.length === 0) return Promise.resolve([]);
+  return invoke<BookSyncStateView[]>("sync_get_book_states", { bookIds });
+}
+
+export function getBookDeleteState(bookId: string): Promise<BookDeleteStateView | null> {
+  return invoke<BookDeleteStateView | null>("sync_get_book_delete_state", { bookId });
+}
+
+export function openReadingSession(bookId: string): Promise<OpenReadingSessionResult> {
+  return invoke<OpenReadingSessionResult>("sync_open_reading_session", { bookId });
+}
+
+export function closeReadingSession(sessionId: string): Promise<void> {
+  return invoke<void>("sync_close_reading_session", { sessionId });
+}
+
+export function getReadingPositions(
+  bookId: string,
+  sessionId?: string | null,
+): Promise<ReadingPositionsStateView> {
+  return invoke<ReadingPositionsStateView>("sync_get_reading_positions", {
+    bookId,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export function resolveReadingPosition(params: {
+  bookId: string;
+  sessionId?: string | null;
+  status: "unread" | "reading" | "finished";
+  progress: number;
+  locator?: string | null;
+  shownVersionTokens: string[];
+  expectedStateToken: string;
+}): Promise<ResolveReadingPositionResult> {
+  return invoke<ResolveReadingPositionResult>("sync_resolve_reading_position", {
+    bookId: params.bookId,
+    sessionId: params.sessionId ?? null,
+    status: params.status,
+    progress: params.progress,
+    locator: params.locator ?? null,
+    shownVersionTokens: params.shownVersionTokens,
+    expectedStateToken: params.expectedStateToken,
+  });
+}
+
+export function getHighlightSyncStates(highlightIds: string[]): Promise<HighlightSyncStateView[]> {
+  if (highlightIds.length === 0) return Promise.resolve([]);
+  return invoke<HighlightSyncStateView[]>("sync_get_highlight_states", { highlightIds });
+}
+
+export function resolveHighlightNote(params: {
+  highlightId: string;
+  note: string | null;
+  shownVersionTokens: string[];
+  expectedStateToken: string;
+}): Promise<ResolveHighlightNoteResult> {
+  return invoke<ResolveHighlightNoteResult>("sync_resolve_highlight_note", {
+    highlightId: params.highlightId,
+    note: params.note,
+    shownVersionTokens: params.shownVersionTokens,
+    expectedStateToken: params.expectedStateToken,
+  });
+}
+
+export function getEntitySurvivals(
+  entityKind: SurvivalEntityKind,
+  entityIds: string[],
+): Promise<EntitySurvivalView[]> {
+  if (entityIds.length === 0) return Promise.resolve([]);
+  return invoke<EntitySurvivalView[]>("sync_get_entity_survivals", { entityKind, entityIds });
+}
+
+export function keepSurvivedEntity(params: {
+  entityKind: SurvivalEntityKind;
+  entityId: string;
+  shownDeletionTokens: string[];
+  expectedStateToken: string;
+}): Promise<EntitySurvivalActionResult> {
+  return invoke<EntitySurvivalActionResult>("sync_keep_entity", {
+    entityKind: params.entityKind,
+    entityId: params.entityId,
+    shownDeletionTokens: params.shownDeletionTokens,
+    expectedStateToken: params.expectedStateToken,
+  });
+}
+
+export function deleteSurvivedEntity(params: {
+  entityKind: SurvivalEntityKind;
+  entityId: string;
+  expectedStateToken: string;
+}): Promise<EntitySurvivalActionResult> {
+  return invoke<EntitySurvivalActionResult>("sync_delete_survived_entity", {
+    entityKind: params.entityKind,
+    entityId: params.entityId,
+    expectedStateToken: params.expectedStateToken,
+  });
+}

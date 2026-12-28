@@ -6,6 +6,7 @@ interface BookCoverProps {
   author?: string;
   coverData?: string | null;
   coverPath?: string | null;
+  coverVersion?: number;
   radius?: "sm" | "xs";
   shadow?: boolean;
   className?: string;
@@ -32,6 +33,7 @@ export default function BookCover({
   author,
   coverData,
   coverPath,
+  coverVersion = 0,
   radius = "sm",
   shadow = true,
   className = "",
@@ -39,9 +41,13 @@ export default function BookCover({
 }: BookCoverProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-  const src =
+  const rawSrc =
     coverData ||
     (coverPath && coverPath !== "none" ? convertFileSrc(coverPath) : null);
+  const src =
+    rawSrc && coverVersion > 0 && !rawSrc.startsWith("data:")
+      ? `${rawSrc}${rawSrc.includes("?") ? "&" : "?"}v=${coverVersion}`
+      : rawSrc;
   const imgFailed = src !== null && failedSrc === src;
 
   const radiusClass = radius === "xs" ? "rounded-[3px]" : "rounded-[6px]";

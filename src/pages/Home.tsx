@@ -22,6 +22,7 @@ import DeleteCollectionModal from "../components/DeleteCollectionModal";
 import AddBooksModal from "../components/AddBooksModal";
 import AiSetupDialog from "../components/AiSetupDialog";
 import LibrarySyncRecoveryDialog from "../components/LibrarySyncRecoveryDialog";
+import { BookSurvivalReviewModal } from "../components/SurvivalReview";
 import BookGrid from "../components/BookGrid";
 import BookList from "../components/BookList";
 import SettingsView from "../components/settings/SettingsView";
@@ -33,10 +34,17 @@ import { useBooks, importBookDialog, type Book } from "../hooks/useBooks";
 import { useCollections, type Collection } from "../hooks/useCollections";
 import { invoke, listen, listenCurrentWindow, onDragDrop } from "../platform";
 import {
+  extractSyncErrorCode,
+  getBookSyncStates,
+  getEntitySurvivals,
   getLibrarySyncStatus,
   onLibrarySyncLibraryUpdated,
   onLibrarySyncStatusChanged,
+  retryLibrarySyncBook,
+  type BookSyncStateView,
+  type EntitySurvivalView,
   type LibrarySyncStatusSnapshot,
+  type SyncLibraryUpdatedPayload,
 } from "../platform/sync";
 
 interface BookCounts {
@@ -70,6 +78,21 @@ function subscribeAsync(register: (isActive: () => boolean) => Promise<() => voi
     unlisten?.();
     unlisten = undefined;
   };
+}
+
+function isBookKeptSolelyByCollection(
+  survival: EntitySurvivalView,
+  collectionId: string,
+): boolean {
+  if (survival.entityKind !== "book" || survival.causes.length !== 1) {
+    return false;
+  }
+  const onlyCause = survival.causes[0];
+  return (
+    onlyCause.kind === "surviving_descendant" &&
+    onlyCause.descendantKind === "collection_membership" &&
+    onlyCause.descendantId === `${collectionId}:${survival.entityId}`
+  );
 }
 
 export default function Home() {
@@ -122,6 +145,20 @@ export default function Home() {
   const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [deleteCollectionTarget, setDeleteCollectionTarget] = useState<Collection | null>(null);
   const [addBooksOpen, setAddBooksOpen] = useState(false);
+  const [bookSyncStates, setBookSyncStates] = useState<Map<string, BookSyncStateView>>(
+    () => new Map(),
+  );
+  const [coverVersions, setCoverVersions] = useState<Map<string, number>>(() => new Map());
+  const [retryingBookIds, setRetryingBookIds] = useState<Set<string>>(() => new Set());
+  const [survivalModalState, setSurvivalModalState] = useState<{
+    book: Book;
+    survival: EntitySurvivalView;
+    startInDeleteConfirm: boolean;
+  } | null>(null);
+  const [homeRefreshVersion, setHomeRefreshVersion] = useState(0);
+  const [highlightsRefreshVersion, setHighlightsRefreshVersion] = useState(0);
+  const [wordsRefreshVersion, setWordsRefreshVersion] = useState(0);
+  const [chatsRefreshVersion, setChatsRefreshVersion] = useState(0);
 
   const [bookCounts, setBookCounts] = useState<BookCounts>({
     all: 0,
@@ -149,7 +186,12 @@ export default function Home() {
   const handleImportRef = useRef<((targetCollectionId?: string) => Promise<void>) | null>(null);
   const navSeqRef = useRef(0);
   const countsRequestIdRef = useRef(0);
+  const bookRowSeqCounterRef = useRef(0);
   const allBooksRequestIdRef = useRef(0);
+  const bookRowReadSeqByIdRef = useRef<Map<string, number>>(new Map());
+  const bookSyncSeqCounterRef = useRef(0);
+  const fullBookSyncReadSeqRef = useRef(0);
+  const bookSyncReadSeqByIdRef = useRef<Map<string, number>>(new Map());
   const hasReturnedToHomeRef = useRef(false);
 
   const collections = useCollections();
@@ -167,7 +209,7 @@ export default function Home() {
   const statusArg = statusFilter === "all" ? undefined : statusFilter;
   const activeCollectionId = collectionFilter === "all" ? undefined : collectionFilter;
 
-  const { books, loading, loadingMore, hasMore, loadMore, refreshSilently } =
+  const { books, loading, loadingMore, hasMore, loadMore, refreshSilently, patchBook } =
     useBooks(statusArg, undefined, activeCollectionId);
 
   const fetchCounts = useCallback(async (colId?: string) => {
@@ -186,7 +228,8 @@ export default function Home() {
   }, []);
 
   const fetchAllBooks = useCallback(async () => {
-    const requestId = ++allBooksRequestIdRef.current;
+    const requestId = ++bookRowSeqCounterRef.current;
+    allBooksRequestIdRef.current = requestId;
     try {
       const res = await invoke<{ books: Book[] }>("list_books", {
         filter: null,
@@ -197,7 +240,16 @@ export default function Home() {
       });
       if (requestId !== allBooksRequestIdRef.current) return;
       if (Array.isArray(res?.books)) {
-        setAllBooks(res.books);
+        setAllBooks((prev) => {
+          const prevById = new Map(prev.map((b) => [b.id, b]));
+          return res.books.map((b) => {
+            const latestSeq = bookRowReadSeqByIdRef.current.get(b.id) ?? 0;
+            if (latestSeq > requestId && prevById.has(b.id)) {
+              return prevById.get(b.id)!;
+            }
+            return b;
+          });
+        });
       }
     } catch {
       // ignore initial load race
@@ -300,6 +352,11 @@ export default function Home() {
   const silentRefreshRef = useRef(refreshSilently);
   silentRefreshRef.current = refreshSilently;
 
+  const patchBookRef = useRef(patchBook);
+  patchBookRef.current = patchBook;
+
+  const booksByIdRef = useRef<Map<string, Book>>(new Map());
+
   const activeCollectionIdRef = useRef(activeCollectionId);
   activeCollectionIdRef.current = activeCollectionId;
 
@@ -362,6 +419,10 @@ export default function Home() {
 
   // Evaluate local-only Library Sync status once on Home mount (ZERO iCloud calls)
   // and keep it updated when the backend emits sync status notifications.
+  const refreshBookSyncStatesRef = useRef<(targetIds?: string[]) => Promise<void>>(
+    async () => {},
+  );
+
   useEffect(() => {
     let active = true;
     const loadSyncStatus = () => {
@@ -376,7 +437,9 @@ export default function Home() {
     loadSyncStatus();
     const disposeStatus = subscribeAsync((isActive) =>
       onLibrarySyncStatusChanged(() => {
-        if (isActive()) loadSyncStatus();
+        if (!isActive()) return;
+        loadSyncStatus();
+        void refreshBookSyncStatesRef.current();
       }),
     );
     return () => {
@@ -527,7 +590,13 @@ export default function Home() {
       }
       const lower = e.key.toLowerCase();
       if (lower === "k" && !e.shiftKey) {
-        if (settingsOpen || addBooksOpen || Boolean(deleteCollectionTarget)) return;
+        if (
+          settingsOpen ||
+          addBooksOpen ||
+          Boolean(deleteCollectionTarget) ||
+          Boolean(survivalModalState)
+        )
+          return;
         e.preventDefault();
         setCollectionsOpen(false);
         setSearchScope("all");
@@ -535,13 +604,27 @@ export default function Home() {
         return;
       }
       if (lower === "o" && !e.shiftKey) {
-        if (searchOpen || settingsOpen || addBooksOpen || Boolean(deleteCollectionTarget)) return;
+        if (
+          searchOpen ||
+          settingsOpen ||
+          addBooksOpen ||
+          Boolean(deleteCollectionTarget) ||
+          Boolean(survivalModalState)
+        )
+          return;
         e.preventDefault();
         void handleImportRef.current?.(activeRoute === "library" ? activeCollectionId : undefined);
         return;
       }
       if (lower === "f" && !e.shiftKey) {
-        if (searchOpen || addBooksOpen || settingsOpen || Boolean(deleteCollectionTarget)) return;
+        if (
+          searchOpen ||
+          addBooksOpen ||
+          settingsOpen ||
+          Boolean(deleteCollectionTarget) ||
+          Boolean(survivalModalState)
+        )
+          return;
         if (activeRoute === "library") {
           e.preventDefault();
           setCollectionsOpen(false);
@@ -571,6 +654,7 @@ export default function Home() {
     addBooksOpen,
     settingsOpen,
     deleteCollectionTarget,
+    survivalModalState,
     openSettings,
   ]);
 
@@ -604,9 +688,106 @@ export default function Home() {
     );
 
     const disposeSyncLibrary = subscribeAsync((isActive) =>
-      onLibrarySyncLibraryUpdated(() => {
+      onLibrarySyncLibraryUpdated((payload: SyncLibraryUpdatedPayload) => {
         if (!isActive()) return;
-        void refreshAllSilentlyRef.current();
+        const hasPayload = payload && typeof payload === "object";
+        const coverIds = hasPayload ? (payload.coverBookIds ?? []) : [];
+        if (coverIds.length > 0) {
+          setCoverVersions((prev) => {
+            const next = new Map(prev);
+            for (const id of coverIds) {
+              next.set(id, (next.get(id) ?? 0) + 1);
+            }
+            return next;
+          });
+        }
+
+        const hasHighlightIds = Boolean(hasPayload && payload.highlightIds?.length);
+        const hasVocabIds = Boolean(hasPayload && payload.vocabIds?.length);
+        const hasChatIds = Boolean(hasPayload && payload.chatIds?.length);
+        const hasCollectionIds = Boolean(hasPayload && payload.collectionIds?.length);
+        const affectedBookIds = hasPayload
+          ? Array.from(
+              new Set([
+                ...(payload.bookIds ?? []),
+                ...(payload.bookFileIds ?? []),
+                ...coverIds,
+              ]),
+            )
+          : [];
+
+        if (!hasPayload || hasHighlightIds) setHighlightsRefreshVersion((n) => n + 1);
+        if (!hasPayload || hasVocabIds) setWordsRefreshVersion((n) => n + 1);
+        if (!hasPayload || hasChatIds) setChatsRefreshVersion((n) => n + 1);
+        if (!hasPayload || hasHighlightIds || hasVocabIds || hasChatIds) {
+          setHomeRefreshVersion((n) => n + 1);
+        }
+
+        if (!hasPayload || hasCollectionIds) {
+          void refreshAllSilentlyRef.current();
+          void refreshBookSyncStatesRef.current();
+          return;
+        }
+
+        if (affectedBookIds.length === 0) {
+          return;
+        }
+
+        const knownMap = booksByIdRef.current;
+        const allKnown = affectedBookIds.every((id) => knownMap.has(id));
+        if (!allKnown) {
+          void refreshAllSilentlyRef.current();
+          void refreshBookSyncStatesRef.current();
+          return;
+        }
+
+        // Targeted single/subset book refresh: fetch ONLY affected books and
+        // their sync states so a local page turn never reloads the whole library.
+        // Monotonic per-ID sequence numbers discard out-of-order replies.
+        const rowReqSeq = ++bookRowSeqCounterRef.current;
+        for (const id of affectedBookIds) {
+          bookRowReadSeqByIdRef.current.set(id, rowReqSeq);
+        }
+        void Promise.all(
+          affectedBookIds.map(async (id) => {
+            const fresh = await invoke<Book>("get_book", { id }).catch(() => null);
+            return [id, fresh] as const;
+          }),
+        ).then((entries) => {
+          if (!isActive()) return;
+          let needsFullRefresh = false;
+          const updates = new Map<string, Book>();
+          const nonStaleIds: string[] = [];
+          for (const [id, fresh] of entries) {
+            const latestRowSeq = Math.max(
+              allBooksRequestIdRef.current,
+              bookRowReadSeqByIdRef.current.get(id) ?? 0,
+            );
+            if (latestRowSeq > rowReqSeq) {
+              continue;
+            }
+            nonStaleIds.push(id);
+            const prev = booksByIdRef.current.get(id);
+            if (!fresh || (prev && prev.status !== fresh.status)) {
+              needsFullRefresh = true;
+              break;
+            }
+            updates.set(id, fresh);
+          }
+          if (nonStaleIds.length === 0) return;
+          if (needsFullRefresh) {
+            void refreshAllSilentlyRef.current();
+            void refreshBookSyncStatesRef.current();
+            return;
+          }
+          for (const [id, fresh] of updates) {
+            patchBookRef.current(id, fresh);
+          }
+          setAllBooks((prev) =>
+            prev.map((b) => updates.get(b.id) ?? b),
+          );
+          void refreshBookSyncStatesRef.current(nonStaleIds);
+        });
       }),
     );
 
@@ -702,6 +883,126 @@ export default function Home() {
     for (const b of books) map.set(b.id, b);
     return map;
   }, [allBooks, books]);
+  booksByIdRef.current = booksById;
+
+  const visibleBookIdsKey = useMemo(
+    () => Array.from(booksById.keys()).sort().join(","),
+    [booksById],
+  );
+  const visibleBookIds = useMemo(
+    () => (visibleBookIdsKey ? visibleBookIdsKey.split(",") : []),
+    [visibleBookIdsKey],
+  );
+  const visibleBookIdsRef = useRef<string[]>(visibleBookIds);
+  visibleBookIdsRef.current = visibleBookIds;
+
+  const refreshBookSyncStates = useCallback(async (targetIds?: string[]) => {
+    const ids = targetIds ?? visibleBookIdsRef.current;
+    const seq = ++bookSyncSeqCounterRef.current;
+    if (!targetIds) {
+      fullBookSyncReadSeqRef.current = seq;
+    }
+    if (ids.length === 0) {
+      if (!targetIds) {
+        setBookSyncStates((prev) => {
+          const next = new Map<string, BookSyncStateView>();
+          for (const [id, st] of prev) {
+            if ((bookSyncReadSeqByIdRef.current.get(id) ?? 0) > seq) {
+              next.set(id, st);
+            }
+          }
+          return next;
+        });
+      }
+      return;
+    }
+    for (const id of ids) {
+      bookSyncReadSeqByIdRef.current.set(id, seq);
+    }
+    try {
+      const rows = await getBookSyncStates(ids);
+      if (!Array.isArray(rows)) return;
+      const rowById = new Map<string, BookSyncStateView>();
+      for (const row of rows) {
+        if (row && typeof row.bookId === "string") {
+          rowById.set(row.bookId, row);
+        }
+      }
+      const idSet = new Set(ids);
+      setBookSyncStates((prev) => {
+        const next = new Map(prev);
+        if (!targetIds && seq === fullBookSyncReadSeqRef.current) {
+          for (const existingId of Array.from(next.keys())) {
+            if (
+              !idSet.has(existingId) &&
+              (bookSyncReadSeqByIdRef.current.get(existingId) ?? 0) <= seq
+            ) {
+              next.delete(existingId);
+            }
+          }
+        }
+        for (const id of ids) {
+          const latestSyncSeq = Math.max(
+            fullBookSyncReadSeqRef.current,
+            bookSyncReadSeqByIdRef.current.get(id) ?? 0,
+          );
+          if (latestSyncSeq > seq) {
+            continue;
+          }
+          const fresh = rowById.get(id);
+          if (fresh) {
+            next.set(id, fresh);
+          } else {
+            next.delete(id);
+          }
+        }
+        return next;
+      });
+    } catch {
+      // Keep previous sync states on transient errors or unstubbed test harnesses
+    }
+  }, []);
+
+  refreshBookSyncStatesRef.current = refreshBookSyncStates;
+
+  useEffect(() => {
+    void refreshBookSyncStates();
+  }, [visibleBookIdsKey, librarySyncStatus?.state, refreshBookSyncStates]);
+
+  const handleRetryBook = useCallback(
+    async (bookId: string) => {
+      setRetryingBookIds((prev) => {
+        if (prev.has(bookId)) return prev;
+        const next = new Set(prev);
+        next.add(bookId);
+        return next;
+      });
+      try {
+        const snapshot = await retryLibrarySyncBook(bookId);
+        if (snapshot && typeof snapshot.controlsEnabled === "boolean") {
+          setLibrarySyncStatus(snapshot);
+        }
+        await refreshBookSyncStates([bookId]);
+      } catch (err) {
+        console.error("Failed to retry book download:", err);
+      } finally {
+        setRetryingBookIds((prev) => {
+          if (!prev.has(bookId)) return prev;
+          const next = new Set(prev);
+          next.delete(bookId);
+          return next;
+        });
+      }
+    },
+    [refreshBookSyncStates],
+  );
+
+  const handleReviewBookSurvival = useCallback(
+    (book: Book, survival: EntitySurvivalView, startInDeleteConfirm = false) => {
+      setSurvivalModalState({ book, survival, startInDeleteConfirm });
+    },
+    [],
+  );
 
   // Drag-and-drop file import
   useEffect(() => {
@@ -735,8 +1036,46 @@ export default function Home() {
     localStorage.setItem("quill-library-view", mode);
   };
 
+  const openSurvivingBookForCollection = useCallback(
+    async (collectionId: string): Promise<boolean> => {
+      try {
+        const memberBookIds = await getBooksInCollection(collectionId);
+        if (!Array.isArray(memberBookIds) || memberBookIds.length === 0) return false;
+        const survivals = await getEntitySurvivals("book", memberBookIds);
+        const blockingSurv = Array.isArray(survivals)
+          ? survivals.find((s) => isBookKeptSolelyByCollection(s, collectionId))
+          : undefined;
+        if (!blockingSurv) return false;
+        const targetBook =
+          booksByIdRef.current.get(blockingSurv.entityId) ??
+          (await invoke<Book>("get_book", { id: blockingSurv.entityId }).catch(() => null));
+        if (!targetBook) return false;
+        handleReviewBookSurvival(targetBook, blockingSurv, false);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [getBooksInCollection, handleReviewBookSurvival],
+  );
+
   const handleDeleteCollection = async (id: string) => {
-    await collections.remove(id);
+    try {
+      await collections.remove(id);
+    } catch (err) {
+      const code = extractSyncErrorCode(err);
+      if (code === "survival_review_required") {
+        await refreshCollections();
+        setCollectionsOpen(true);
+        return;
+      }
+      if (code === "book_survival_review_required") {
+        const opened = await openSurvivingBookForCollection(id);
+        void refreshBookSyncStates();
+        if (opened) return;
+      }
+      throw err;
+    }
     if (collectionFilter === id) {
       setCollectionFilter("all");
       await Promise.all([refreshCollections(), fetchCounts(undefined)]);
@@ -817,6 +1156,7 @@ export default function Home() {
             searchOpen ||
             addBooksOpen ||
             Boolean(deleteCollectionTarget) ||
+            Boolean(survivalModalState) ||
             aiSetupVisible ||
             recoveryDialogVisible
           }
@@ -829,6 +1169,13 @@ export default function Home() {
               totalBooksCount={totalBooksCount}
               booksLoading={allBooksLoading && loading}
               collections={collectionList}
+              bookSyncStates={bookSyncStates}
+              coverVersions={coverVersions}
+              syncControlsEnabled={Boolean(librarySyncStatus?.controlsEnabled)}
+              retryingBookIds={retryingBookIds}
+              syncRefreshVersion={homeRefreshVersion}
+              onRetryBook={(id) => void handleRetryBook(id)}
+              onReviewSurvival={handleReviewBookSurvival}
               onNavigate={handleNavigate}
               onImport={() => {
                 void handleImport();
@@ -910,6 +1257,8 @@ export default function Home() {
                   onRename={collections.rename}
                   onRequestDelete={(col) => setDeleteCollectionTarget(col)}
                   onReorder={collections.reorder}
+                  onCollectionsChanged={() => void refreshAllSilently()}
+                  onBookSurvivalRequired={(colId) => openSurvivingBookForCollection(colId)}
                 />
               </div>
 
@@ -1028,21 +1377,39 @@ export default function Home() {
           ) : viewMode === "grid" ? (
             <BookGrid
               books={books}
+              bookSyncStates={bookSyncStates}
+              coverVersions={coverVersions}
+              syncControlsEnabled={Boolean(librarySyncStatus?.controlsEnabled)}
+              retryingBookIds={retryingBookIds}
               hasMore={hasMore}
               loadMore={loadMore}
               loadingMore={loadingMore}
               activeCollectionId={activeCollectionId}
-              onBooksChanged={() => void refreshAllSilently()}
+              onRetryBook={(id) => void handleRetryBook(id)}
+              onReviewSurvival={handleReviewBookSurvival}
+              onBooksChanged={() => {
+                void refreshAllSilently();
+                void refreshBookSyncStates();
+              }}
             />
           ) : (
             <BookList
               books={books}
               bookCollectionsMap={bookCollectionsMap}
+              bookSyncStates={bookSyncStates}
+              coverVersions={coverVersions}
+              syncControlsEnabled={Boolean(librarySyncStatus?.controlsEnabled)}
+              retryingBookIds={retryingBookIds}
               hasMore={hasMore}
               loadMore={loadMore}
               loadingMore={loadingMore}
               activeCollectionId={activeCollectionId}
-              onBooksChanged={() => void refreshAllSilently()}
+              onRetryBook={(id) => void handleRetryBook(id)}
+              onReviewSurvival={handleReviewBookSurvival}
+              onBooksChanged={() => {
+                void refreshAllSilently();
+                void refreshBookSyncStates();
+              }}
             />
           )}
         </main>
@@ -1054,6 +1421,7 @@ export default function Home() {
           initialBookId={highlightsTarget.bookId}
           initialHighlightId={highlightsTarget.highlightId}
           navigationSeq={highlightsTarget.seq}
+          syncRefreshVersion={highlightsRefreshVersion}
           searchInputRef={highlightsFilterInputRef}
           onNavigateToLibrary={() => handleNavigate("library")}
         />
@@ -1064,6 +1432,7 @@ export default function Home() {
           booksById={booksById}
           initialWordId={wordsTarget.wordId}
           navigationSeq={wordsTarget.seq}
+          syncRefreshVersion={wordsRefreshVersion}
           searchInputRef={wordsFilterInputRef}
           onNavigateToLibrary={() => handleNavigate("library")}
         />
@@ -1075,6 +1444,7 @@ export default function Home() {
           initialBookId={chatsTarget.bookId}
           initialChatId={chatsTarget.chatId}
           navigationSeq={chatsTarget.seq}
+          syncRefreshVersion={chatsRefreshVersion}
           onOpenSettings={openSettings}
           onNavigateToLibrary={() => handleNavigate("library")}
         />
@@ -1127,6 +1497,18 @@ export default function Home() {
           onPrimaryAction={handleRecoveryPrimaryAction}
         />
       )}
+
+      <BookSurvivalReviewModal
+        open={Boolean(survivalModalState)}
+        book={survivalModalState?.book ?? null}
+        survival={survivalModalState?.survival ?? null}
+        startInDeleteConfirm={survivalModalState?.startInDeleteConfirm ?? false}
+        onClose={() => setSurvivalModalState(null)}
+        onResolved={() => {
+          void refreshAllSilently();
+          void refreshBookSyncStates();
+        }}
+      />
     </div>
   );
 }

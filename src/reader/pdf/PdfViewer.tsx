@@ -1186,9 +1186,7 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     if (!row) return;
     const target = row.top + row.height * anchor.ratio - activationOffset();
     scroller.scrollTop = Math.max(0, target);
-    if (eng.programmaticScrollLock) {
-      eng.programmaticScrollLock = { scrollTop: scroller.scrollTop };
-    }
+    eng.programmaticScrollLock = { scrollTop: scroller.scrollTop };
   };
 
   const centerHorizontalOverflow = () => {
