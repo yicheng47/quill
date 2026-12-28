@@ -21,15 +21,23 @@ import CollectionsPopover from "../components/CollectionsPopover";
 import DeleteCollectionModal from "../components/DeleteCollectionModal";
 import AddBooksModal from "../components/AddBooksModal";
 import AiSetupDialog from "../components/AiSetupDialog";
+import LibrarySyncRecoveryDialog from "../components/LibrarySyncRecoveryDialog";
 import BookGrid from "../components/BookGrid";
 import BookList from "../components/BookList";
 import SettingsView from "../components/settings/SettingsView";
+import type { LibrarySyncInitialAction } from "../components/settings/LibrarySyncSettings";
 import { normalizeSettingsSection, type SettingsSection } from "../components/settings/types";
 import { shouldShowAiSetup, type ConnectionKind } from "../lib/aiConnections";
 import { SegmentedControl } from "../components/ui/Segment";
 import { useBooks, importBookDialog, type Book } from "../hooks/useBooks";
 import { useCollections, type Collection } from "../hooks/useCollections";
 import { invoke, listen, listenCurrentWindow, onDragDrop } from "../platform";
+import {
+  getLibrarySyncStatus,
+  onLibrarySyncLibraryUpdated,
+  onLibrarySyncStatusChanged,
+  type LibrarySyncStatusSnapshot,
+} from "../platform/sync";
 
 interface BookCounts {
   all: number;
@@ -102,6 +110,14 @@ export default function Home() {
     open: false,
     isMigration: false,
   });
+  const [librarySyncStatus, setLibrarySyncStatus] = useState<LibrarySyncStatusSnapshot | null>(
+    null,
+  );
+  const [recoveryPromptDismissed, setRecoveryPromptDismissed] = useState(false);
+  const [initialLibrarySyncAction, setInitialLibrarySyncAction] =
+    useState<LibrarySyncInitialAction>(null);
+  const librarySyncEnabledRef = useRef(false);
+  librarySyncEnabledRef.current = Boolean(librarySyncStatus?.controlsEnabled);
 
   const [collectionsOpen, setCollectionsOpen] = useState(false);
   const [deleteCollectionTarget, setDeleteCollectionTarget] = useState<Collection | null>(null);
@@ -296,6 +312,7 @@ export default function Home() {
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
     setInitialAiConnection(undefined);
+    setInitialLibrarySyncAction(null);
   }, []);
 
   const openSettings = useCallback(
@@ -311,7 +328,24 @@ export default function Home() {
         });
         return;
       }
-      setSettingsSection(normalizeSettingsSection(section));
+      setSettingsSection(
+        normalizeSettingsSection(section, {
+          librarySyncEnabled: librarySyncEnabledRef.current,
+        }),
+      );
+      setSettingsOpen(true);
+      setSettingsVisitSeq((n) => n + 1);
+    },
+    [],
+  );
+
+  const handleRecoveryPrimaryAction = useCallback(
+    (action: "check_recovery" | "resume_recovery") => {
+      setRecoveryPromptDismissed(true);
+      setCollectionsOpen(false);
+      setInitialAiConnection(undefined);
+      setInitialLibrarySyncAction(action);
+      setSettingsSection("librarySync");
       setSettingsOpen(true);
       setSettingsVisitSeq((n) => n + 1);
     },
@@ -324,6 +358,31 @@ export default function Home() {
     setSettingsSection("ai");
     setSettingsOpen(true);
     setSettingsVisitSeq((n) => n + 1);
+  }, []);
+
+  // Evaluate local-only Library Sync status once on Home mount (ZERO iCloud calls)
+  // and keep it updated when the backend emits sync status notifications.
+  useEffect(() => {
+    let active = true;
+    const loadSyncStatus = () => {
+      void getLibrarySyncStatus()
+        .then((next) => {
+          if (active && next && typeof next.controlsEnabled === "boolean") {
+            setLibrarySyncStatus(next);
+          }
+        })
+        .catch(() => {});
+    };
+    loadSyncStatus();
+    const disposeStatus = subscribeAsync((isActive) =>
+      onLibrarySyncStatusChanged(() => {
+        if (isActive()) loadSyncStatus();
+      }),
+    );
+    return () => {
+      active = false;
+      disposeStatus();
+    };
   }, []);
 
   // Evaluate first-launch AI setup dialog once on Home mount.
@@ -390,14 +449,22 @@ export default function Home() {
   useEffect(() => {
     const domHandler = (e: Event) => {
       const section = (e as CustomEvent<{ section?: string }>).detail?.section;
-      openSettings(normalizeSettingsSection(section));
+      openSettings(
+        normalizeSettingsSection(section, {
+          librarySyncEnabled: librarySyncEnabledRef.current,
+        }),
+      );
     };
     window.addEventListener("open-settings", domHandler);
 
     const disposeIpc = subscribeAsync((isActive) =>
       listenCurrentWindow<string>("open-settings", (e) => {
         if (!isActive()) return;
-        openSettings(normalizeSettingsSection(e.payload));
+        openSettings(
+          normalizeSettingsSection(e.payload, {
+            librarySyncEnabled: librarySyncEnabledRef.current,
+          }),
+        );
       }),
     );
 
@@ -438,13 +505,20 @@ export default function Home() {
   }, [handleNavigate]);
 
   const aiSetupVisible = aiSetupState.open && !settingsOpen;
-  const aiSetupVisibleRef = useRef(aiSetupVisible);
-  aiSetupVisibleRef.current = aiSetupVisible;
+  const recoveryDialogVisible = Boolean(
+    librarySyncStatus?.controlsEnabled &&
+      librarySyncStatus.recovery.needsAttention &&
+      !recoveryPromptDismissed &&
+      !aiSetupVisible &&
+      !settingsOpen,
+  );
+  const modalBlockingShortcutsRef = useRef(aiSetupVisible || recoveryDialogVisible);
+  modalBlockingShortcutsRef.current = aiSetupVisible || recoveryDialogVisible;
 
   // Global keyboard shortcuts: Cmd+, Settings, Cmd+K Command Search, Cmd+O Import, Cmd+F View Filter / Books Search
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (aiSetupVisibleRef.current) return;
+      if (modalBlockingShortcutsRef.current) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       if (e.key === ",") {
         e.preventDefault();
@@ -529,10 +603,18 @@ export default function Home() {
       }),
     );
 
+    const disposeSyncLibrary = subscribeAsync((isActive) =>
+      onLibrarySyncLibraryUpdated(() => {
+        if (!isActive()) return;
+        void refreshAllSilentlyRef.current();
+      }),
+    );
+
     return () => {
       disposeBookStatus();
       disposeMcpBooks();
       disposeMcpCols();
+      disposeSyncLibrary();
       if (mcpDebounce) clearTimeout(mcpDebounce);
     };
   }, []);
@@ -693,7 +775,7 @@ export default function Home() {
   return (
     <div
       className="h-screen dawn-atmosphere flex flex-col overflow-hidden text-text-primary"
-      inert={aiSetupVisible || undefined}
+      inert={aiSetupVisible || recoveryDialogVisible || undefined}
     >
       <TopBar
         activeRoute={activeRoute}
@@ -717,12 +799,27 @@ export default function Home() {
           section={settingsSection}
           visitSeq={settingsVisitSeq}
           initialAiConnection={initialAiConnection}
+          librarySyncStatus={librarySyncStatus}
+          initialLibrarySyncAction={initialLibrarySyncAction}
+          onInitialLibrarySyncActionConsumed={() => setInitialLibrarySyncAction(null)}
+          onLibrarySyncStatusChange={setLibrarySyncStatus}
+          onLibraryUpdated={() => void refreshAllSilently()}
           onSelectSection={(next) => {
             setInitialAiConnection(undefined);
-            setSettingsSection(normalizeSettingsSection(next));
+            setSettingsSection(
+              normalizeSettingsSection(next, {
+                librarySyncEnabled: librarySyncEnabledRef.current,
+              }),
+            );
           }}
           onClose={closeSettings}
-          suppressEscape={searchOpen || addBooksOpen || Boolean(deleteCollectionTarget) || aiSetupVisible}
+          suppressEscape={
+            searchOpen ||
+            addBooksOpen ||
+            Boolean(deleteCollectionTarget) ||
+            aiSetupVisible ||
+            recoveryDialogVisible
+          }
         />
       ) : (
         <>
@@ -1021,6 +1118,15 @@ export default function Home() {
         onClose={() => setAiSetupState({ open: false, isMigration: false })}
         onUseApi={handleSetupUseApi}
       />
+
+      {librarySyncStatus && (
+        <LibrarySyncRecoveryDialog
+          open={recoveryDialogVisible}
+          recovery={librarySyncStatus.recovery}
+          onLater={() => setRecoveryPromptDismissed(true)}
+          onPrimaryAction={handleRecoveryPrimaryAction}
+        />
+      )}
     </div>
   );
 }

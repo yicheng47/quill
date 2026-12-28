@@ -4,6 +4,7 @@ export type SettingsSection =
   | "reading"
   | "dictionary"
   | "tools"
+  | "librarySync"
   | "ai"
   | "mcp"
   | "updates"
@@ -17,9 +18,15 @@ export interface SettingsProps {
   showSavedToast: (msg?: string) => void;
 }
 
-export function normalizeSettingsSection(section?: string): SettingsSection {
+export function normalizeSettingsSection(
+  section?: string,
+  options?: { librarySyncEnabled?: boolean },
+): SettingsSection {
   if (section === "lookup" || section === "translation" || section === "tools") {
     return "tools";
+  }
+  if (section === "librarySync") {
+    return options?.librarySyncEnabled ? "librarySync" : "general";
   }
   if (
     section === "general" ||

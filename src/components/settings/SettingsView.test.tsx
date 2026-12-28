@@ -1104,4 +1104,91 @@ describe("SettingsView and redesigned sections", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shows Library Sync first under Integrations when backend enables controls and keeps outer Escape suppressed for inner dialogs", async () => {
+    const baseImpl = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") {
+        return {
+          platformSupported: true,
+          controlsEnabled: true,
+          disabledReason: null,
+          state: "up_to_date",
+          connectedLibrary: {
+            libraryId: "lib-aabbcc",
+            displayCode: "AABBCC",
+            lastVerifiedSyncAt: 1_735_000_000_000,
+            pendingUploads: 0,
+            pendingDownloads: 0,
+            pendingCoverDownloads: 0,
+            failedDownloads: [],
+            totalBooks: 2,
+            availableOfflineBooks: 2,
+            siblingLibraries: [],
+          },
+          pausedAccountInfo: null,
+          recovery: {
+            needsAttention: false,
+            missingBookCount: 0,
+            invalidBookCount: 0,
+            totalLocalBooks: 2,
+            readableLocalBooks: 2,
+            hasLegacyEvidence: false,
+            incompleteRun: null,
+            lastCompletedRecovery: null,
+          },
+          errorCode: null,
+          disclosureId: "quill.sync.provider_managed.no_quill_e2ee.v1",
+        };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const onClose = vi.fn();
+    await renderView("librarySync", onClose);
+
+    const tabs = Array.from(container.querySelectorAll("button[data-settings-tab]")).map((b) =>
+      b.getAttribute("data-settings-tab"),
+    );
+    expect(tabs).toEqual([
+      "general",
+      "appearance",
+      "reading",
+      "dictionary",
+      "tools",
+      "librarySync",
+      "ai",
+      "mcp",
+      "updates",
+      "about",
+    ]);
+    expect(container.querySelector("h2")?.textContent).toBe("Library Sync");
+    expect(container.textContent).toContain("Up to date");
+
+    // Open Disconnect dialog -> Escape closes ONLY the inner dialog and NOT SettingsView!
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-disconnect-open-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(
+      document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(
+      document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]'),
+    ).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second Escape now closes SettingsView cleanly.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
