@@ -3165,3 +3165,228 @@ async fn membership_cascades_prune_sole_surviving_books_and_collections_offline_
     assert_eq!(fs::read(&b4_abs).unwrap(), b4_bytes_before);
     core_b2.shutdown();
 }
+
+#[tokio::test]
+async fn m5c_ios_pdf_page_locators_round_trip_with_no_initial_echo_and_preserved_raw_identity() {
+    let (pair, _seed_book) = PairedLibraries::new_with_book("Seed Book", false).await;
+
+    // Create a minimal valid PDF on disk and import it into synthetic phone library (core_a).
+    let pdf_path = pair._tmp.path().join("corpus-05-interop.pdf");
+    {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![10.into(), 20.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Phone passage")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(&pdf_path).unwrap();
+    }
+
+    let book_a = crate::commands::books::import_book(
+        &pair.core_a,
+        pdf_path.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    assert_eq!(book_a.format, "pdf");
+    let phone_page = "pdf:page:12";
+    let phone_highlight = "pdf:page:12:10.0,20.0,100.0,20.0";
+
+    crate::commands::books::do_update_reading_progress(&book_a.id, 48, Some(phone_page), &pair.core_a.db)
+        .unwrap();
+    let hl_phone = crate::commands::bookmarks::do_add_highlight(
+        &book_a.id,
+        phone_highlight,
+        Some("yellow"),
+        Some("Phone note"),
+        Some("Phone passage"),
+        &pair.core_a.db,
+    )
+    .unwrap();
+    let bm_phone = crate::commands::bookmarks::do_add_bookmark(
+        &book_a.id,
+        phone_page,
+        Some("Page 12"),
+        &pair.core_a.db,
+    )
+    .unwrap();
+
+    pair.exchange_a_then_b().await;
+
+    // Mac library (core_b) receives the exact raw iOS locators and IDs.
+    let book_b = query_book(&pair.core_b.db, &book_a.id).unwrap();
+    assert_eq!(book_b.current_cfi.as_deref(), Some(phone_page));
+    assert_eq!(book_b.progress, 48);
+    assert!(list_dirty_revisions(&pair.core_b.db).unwrap().is_empty());
+
+    let hls_b = crate::commands::bookmarks::query_highlights(&pair.core_b.db, &book_a.id).unwrap();
+    assert_eq!(hls_b.len(), 1);
+    assert_eq!(hls_b[0].id, hl_phone.id);
+    assert_eq!(hls_b[0].cfi_range, phone_highlight);
+
+    let bms_b = crate::commands::bookmarks::query_bookmarks(&pair.core_b.db, &book_a.id).unwrap();
+    assert_eq!(bms_b.len(), 1);
+    assert_eq!(bms_b[0].id, bm_phone.id);
+    assert_eq!(bms_b[0].cfi, phone_page);
+
+    // Open on Mac, receive PdfViewer's initial-layout callback (`pdf:v1:p12`, initialLayout=true),
+    // close, reopen, and receive initial-layout again -> ZERO new revision!
+    let open1: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&pair.core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": book_a.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(open1.opened);
+    let sid1 = open1.session_id.clone().unwrap();
+    assert_eq!(
+        open1.position.as_ref().and_then(|p| p.locator.as_deref()),
+        Some(phone_page)
+    );
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "update_reading_progress",
+        &json!({
+            "id": book_a.id,
+            "progress": 46,
+            "cfi": "pdf:v1:p12",
+            "initialLayout": true,
+            "sessionId": sid1,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "sync_close_reading_session",
+        &json!({ "sessionId": sid1 }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Reopen and emit initial layout again -> still zero dirty revisions and raw locator intact.
+    let open2: OpenReadingSessionResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&pair.core_b),
+            "sync_open_reading_session",
+            &json!({ "bookId": book_a.id }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let sid2 = open2.session_id.clone().unwrap();
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "update_reading_progress",
+        &json!({
+            "id": book_a.id,
+            "progress": 46,
+            "cfi": "pdf:v1:p12",
+            "initialLayout": true,
+            "sessionId": sid2,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+
+    assert!(list_dirty_revisions(&pair.core_b.db).unwrap().is_empty());
+    let book_b_after_reopen = query_book(&pair.core_b.db, &book_a.id).unwrap();
+    assert_eq!(book_b_after_reopen.current_cfi.as_deref(), Some(phone_page));
+    assert_eq!(book_b_after_reopen.progress, 48);
+    let rs_b = load_replica_state(&pair.core_b.db)
+        .unwrap()
+        .reading_states
+        .get(&book_a.id)
+        .unwrap()
+        .clone();
+    assert_eq!(rs_b.position.candidates().len(), 1);
+    assert_eq!(
+        rs_b.position.candidates()[0].value.locator.as_deref(),
+        Some(phone_page)
+    );
+
+    // Recoloring the phone highlight on Mac preserves its ID and raw pdf:page:* locator.
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "update_highlight_color",
+        &json!({ "id": hl_phone.id, "color": "green" }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    // A deliberate Mac page turn writes normal desktop pdf:v1:p13 cleanly without creating a conflict.
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "update_reading_progress",
+        &json!({
+            "id": book_a.id,
+            "progress": 52,
+            "cfi": "pdf:v1:p13",
+            "initialLayout": false,
+            "sessionId": sid2,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    dispatch(
+        Arc::clone(&pair.core_b),
+        "sync_close_reading_session",
+        &json!({ "sessionId": sid2 }).to_string(),
+    )
+    .await
+    .unwrap();
+
+    pair.exchange_b_then_a().await;
+
+    let book_a_final = query_book(&pair.core_a.db, &book_a.id).unwrap();
+    assert_eq!(book_a_final.current_cfi.as_deref(), Some("pdf:v1:p13"));
+    assert_eq!(book_a_final.progress, 52);
+    let hls_a_final = crate::commands::bookmarks::query_highlights(&pair.core_a.db, &book_a.id).unwrap();
+    assert_eq!(hls_a_final.len(), 1);
+    assert_eq!(hls_a_final[0].id, hl_phone.id);
+    assert_eq!(hls_a_final[0].cfi_range, phone_highlight);
+    assert_eq!(hls_a_final[0].color, "green");
+
+    pair.shutdown();
+}

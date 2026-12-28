@@ -1468,10 +1468,11 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     eng.pendingRowIndex = null;
     onCommittedLinkJump?.();
     const fromPage = eng.currentPage;
-    if (pushHistory) {
+    const samePage = resolved.page === fromPage;
+    if (pushHistory && !samePage) {
       pushHistoryJump(fromPage, resolved.page);
     }
-    scrollToPageLocation(resolved.page, resolved.anchor, pageProxy);
+    scrollToPageLocation(resolved.page, resolved.anchor, pageProxy, samePage);
     return true;
   };
 
@@ -1515,10 +1516,11 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
 
     eng.pendingRowIndex = null;
     const fromPage = eng.currentPage;
-    if (pushHistory) {
+    const samePage = targetPage === fromPage;
+    if (pushHistory && !samePage) {
       pushHistoryJump(fromPage, targetPage);
     }
-    scrollToPageLocation(targetPage, anchor, pageProxy);
+    scrollToPageLocation(targetPage, anchor, pageProxy, samePage);
     return true;
   };
 
@@ -1526,16 +1528,18 @@ const PdfViewer = forwardRef<ReaderViewerHandle, PdfViewerProps>(function PdfVie
     const eng = engineRef.current;
     if (eng.closed || !eng.pdf || eng.rows.length === 0) return;
 
-    const docEpoch = eng.docEpoch;
-    const seq = ++eng.navSeq;
     const baseRowIdx = eng.pendingRowIndex ?? eng.currentRowIndex;
     const nextRowIdx = Math.max(
       0,
       Math.min(eng.rows.length - 1, baseRowIdx + direction),
     );
+    if (nextRowIdx === baseRowIdx) return;
+
     const nextRow = eng.rows[nextRowIdx];
     if (!nextRow || nextRow.pages.length === 0) return;
 
+    const docEpoch = eng.docEpoch;
+    const seq = ++eng.navSeq;
     eng.pendingRowIndex = nextRowIdx;
 
     await probeForNavigation(nextRow.pages[0], null, docEpoch, seq);

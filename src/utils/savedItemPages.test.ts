@@ -133,6 +133,11 @@ describe("createSavedItemPageResolver", () => {
     expect(resolvePdfPageFromCfi("epubcfi(/6/102)", 51)).toBe(51);
     expect(resolvePdfPageFromCfi("pdf:v1:p1", 100)).toBe(1);
     expect(resolvePdfPageFromCfi("pdf:v1:p51-52;r=51:10,20,30,40;52:10,20,30,40", 100)).toBe(51);
+    expect(resolvePdfPageFromCfi("pdf:page:12", 100)).toBe(12);
+    expect(resolvePdfPageFromCfi("pdf:page:12:10.0,20.0,100.0,20.0", 100)).toBe(12);
+    expect(resolvePdfPageFromCfi("pdf:page:101", 100)).toBeNull();
+    expect(resolvePdfPageFromCfi("pdf:page:0", 100)).toBeNull();
+    expect(resolvePdfPageFromCfi("pdf:page:12:10,20,0,20", 100)).toBeNull();
     expect(resolvePdfPageFromCfi("pdf:v1:p101", 100)).toBeNull();
     expect(resolvePdfPageFromCfi("pdf:v1:p0", 100)).toBeNull();
     expect(resolvePdfPageFromCfi("pdf:v1:p5;r=bad", 100)).toBeNull();
@@ -141,13 +146,19 @@ describe("createSavedItemPageResolver", () => {
     const directPages = await directPdfResolver([
       "pdf:v1:p1",
       "pdf:v1:p51;r=51:10,20,30,40",
+      "pdf:page:12",
+      "pdf:page:12:10.0,20.0,100.0,20.0",
       "epubcfi(/6/10!/4/2/1:0)",
       "pdf:v1:p101",
+      "pdf:page:101",
     ]);
     expect(directPages.get("pdf:v1:p1")).toBe(1);
     expect(directPages.get("pdf:v1:p51;r=51:10,20,30,40")).toBe(51);
+    expect(directPages.get("pdf:page:12")).toBe(12);
+    expect(directPages.get("pdf:page:12:10.0,20.0,100.0,20.0")).toBe(12);
     expect(directPages.get("epubcfi(/6/10!/4/2/1:0)")).toBe(5);
     expect(directPages.has("pdf:v1:p101")).toBe(false);
+    expect(directPages.has("pdf:page:101")).toBe(false);
   });
 
   it("loads an EPUB section once when resolving multiple CFIs in that section and computes SectionProgress locations", async () => {

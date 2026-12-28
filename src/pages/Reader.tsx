@@ -2533,12 +2533,13 @@ export default function Reader() {
               programmaticJumpRef.current.consumeTrailingRelocate = true;
               currentCfiRef.current = chosen.locator ?? null;
               setCurrentCfi(chosen.locator ?? null);
+              let committed: boolean | void = undefined;
               try {
-                await viewerHandleRef.current.goTo(navTarget);
+                committed = await viewerHandleRef.current.goTo(navTarget);
               } finally {
                 const jump = programmaticJumpRef.current;
                 jump.inFlight = false;
-                if (jump.sawRelocateDuringJump) {
+                if (jump.sawRelocateDuringJump || committed === false) {
                   clearProgrammaticJump();
                 } else if (jump.consumeTrailingRelocate) {
                   jump.timer = window.setTimeout(() => {

@@ -228,4 +228,99 @@ describe("pdfLocator", () => {
     expect(isSamePdfPageLocator("epubcfi(/6/10!/4/2)", "epubcfi(/6/10!/4/8)")).toBe(false);
     expect(isSamePdfPageLocator("epubcfi(/6/10!/4/2)", "epubcfi(/6/10!/4/2)")).toBe(true);
   });
+
+  it("parses iOS pdf:page locators into internal page/range rects while preserving desktop writes and rejecting unsafe values", () => {
+    // Exact interoperability samples from /tmp/quill-370-interop.ilWHtpIq/locators.json
+    expect(isPdfV1Locator("pdf:page:12")).toBe(false);
+    expect(isPdfV1Locator("pdf:page:12:10.0,20.0,100.0,20.0")).toBe(false);
+    expect(parsePdfLocator("pdf:page:12")).toEqual({ kind: "page", page: 12 });
+    expect(parsePdfLocator("pdf:page:12:10.0,20.0,100.0,20.0")).toEqual({
+      kind: "range",
+      startPage: 12,
+      endPage: 12,
+      pages: [{ page: 12, rects: [[10, 20, 110, 40]] }],
+    });
+    expect(parsePdfLocator("pdf:v1:p12")).toEqual({ kind: "page", page: 12 });
+    expect(parsePdfLocator("pdf:v1:p12;r=12:10,20,110,40")).toEqual({
+      kind: "range",
+      startPage: 12,
+      endPage: 12,
+      pages: [{ page: 12, rects: [[10, 20, 110, 40]] }],
+    });
+    expect(
+      parsePdfLocator("pdf:v1:p12-13;r=12:10,20,110,40|12,4,100,16;13:30,680,66,702"),
+    ).toEqual({
+      kind: "range",
+      startPage: 12,
+      endPage: 13,
+      pages: [
+        {
+          page: 12,
+          rects: [
+            [10, 20, 110, 40],
+            [12, 4, 100, 16],
+          ],
+        },
+        { page: 13, rects: [[30, 680, 66, 702]] },
+      ],
+    });
+
+    // Negative origin (valid PDF bleed/CropBox) and -0 normalization
+    expect(parsePdfLocator("pdf:page:1:-0,-5.5,12.5,20")).toEqual({
+      kind: "range",
+      startPage: 1,
+      endPage: 1,
+      pages: [{ page: 1, rects: [[0, -5.5, 12.5, 14.5]] }],
+    });
+
+    // Desktop writers continue emitting pdf:v1:*
+    expect(formatPdfPageLocator(12)).toBe("pdf:v1:p12");
+    expect(formatPdfRangeLocator([{ page: 12, rects: [[10, 20, 110, 40]] }])).toBe(
+      "pdf:v1:p12;r=12:10,20,110,40",
+    );
+
+    // Bookmark/page equivalence across iOS pdf:page:, desktop pdf:v1:, and legacy forms
+    expect(isSamePdfPageLocator("pdf:page:12", "pdf:v1:p12")).toBe(true);
+    expect(isSamePdfPageLocator("pdf:page:12:10.0,20.0,100.0,20.0", "pdf:v1:p12")).toBe(true);
+    expect(isSamePdfPageLocator("pdf:page:12", "pdf:page:12:10.0,20.0,100.0,20.0")).toBe(true);
+    expect(isSamePdfPageLocator("pdf:page:12", "epubcfi(/6/24)")).toBe(true);
+    expect(isSamePdfPageLocator("pdf:page:12", "page:11")).toBe(true);
+    expect(isSamePdfPageLocator("pdf:page:12", "pdf:v1:p13")).toBe(false);
+    expect(isSamePdfPageLocator("pdf:page:12", "pdf:page:bad")).toBe(false);
+
+    // Malformed & unsafe numeric rejections
+    const invalidPhone = [
+      "pdf:page:",
+      "pdf:page:0",
+      "pdf:page:-1",
+      "pdf:page:01",
+      "pdf:page:012",
+      "pdf:page:12.5",
+      "pdf:page:9007199254740992", // MAX_SAFE_INTEGER + 1
+      "pdf:page:12:",
+      "pdf:page:12:10,20,100",
+      "pdf:page:12:10,20,100,20,5",
+      "pdf:page:12:10,20,0,20", // zero width
+      "pdf:page:12:10,20,100,0", // zero height
+      "pdf:page:12:10,20,-10,20", // negative width
+      "pdf:page:12:10,20,100,-20", // negative height
+      "pdf:page:12:10,20,NaN,20",
+      "pdf:page:12:10,20,Infinity,20",
+      "pdf:page:12:1e2,20,100,20",
+      "pdf:page:12:+10,20,100,20",
+      "pdf:page:12:10.,20,100,20",
+      "pdf:page:12:10, 20, 100, 20",
+      "pdf:page:12:9007199254740991,20,10,20", // x2 exceeds MAX_SAFE_INTEGER
+      "pdf:page:12:9007199254740990,20,0.00001,20", // precision loss (x2 <= x1)
+      "pdf:page:12:99999999999999999999,0,10,10", // unsafe coord magnitude
+      "pdf:page:12:10,20,100,20|30,40,50,60",
+      "pdf:page:12:10,20,100,20;13:10,20,100,20",
+      "pdf:page:0:10,20,100,20",
+      "PDF:page:12",
+      "pdf:v1:p12;r=12:0,0,99999999999999999999,10",
+    ];
+    for (const raw of invalidPhone) {
+      expect(parsePdfLocator(raw), `expected null for ${raw}`).toBeNull();
+    }
+  });
 });

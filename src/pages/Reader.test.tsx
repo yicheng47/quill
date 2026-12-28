@@ -3551,6 +3551,246 @@ describe("Reader shell themes, cascade, and startup navigation", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("interoperates with iOS pdf:page positions, highlights, bookmarks, picker labels, recolor, and initial-layout no-echo in PDF Reader", async () => {
+    const phonePage = "pdf:page:12";
+    const phoneHighlight = "pdf:page:12:10.0,20.0,100.0,20.0";
+    const pdfBook = {
+      id: "book-pdf-ios-interop",
+      title: "Phone Synced PDF",
+      author: "Author",
+      format: "pdf" as const,
+      file_path: "/tmp/corpus-05.pdf",
+      pages: 25,
+      progress: 48,
+      status: "reading" as const,
+      current_cfi: phonePage,
+      available: true,
+    };
+
+    let currentHighlights = [
+      {
+        id: "hl-phone-1",
+        book_id: pdfBook.id,
+        cfi_range: phoneHighlight,
+        color: "yellow",
+        note: "Saved on phone",
+        text_content: "Phone highlighted sentence",
+        created_at: 100,
+        updated_at: 100,
+      },
+    ];
+
+    const conflictPositions = {
+      bookId: pdfBook.id,
+      stateToken: "st1.ios-pdf",
+      hasConflict: true,
+      allVersionTokens: ["v1.phone", "v1.mac"],
+      options: [
+        {
+          status: "reading",
+          progress: 48,
+          locator: phonePage,
+          versionTokens: ["v1.phone"],
+          isProjected: true,
+          isCurrentSession: true,
+          origin: "other_device",
+        },
+        {
+          status: "reading",
+          progress: 80,
+          locator: "pdf:v1:p20",
+          versionTokens: ["v1.mac"],
+          isProjected: false,
+          isCurrentSession: false,
+          origin: "this_device",
+        },
+      ],
+    };
+
+    testState.getBook.mockResolvedValue(pdfBook);
+    testState.getAllSettings.mockResolvedValue({});
+    testState.invoke.mockImplementation((cmd: string, rawArgs?: unknown) => {
+      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      if (cmd === "sync_open_reading_session") {
+        return Promise.resolve({
+          opened: true,
+          sessionId: "sess-ios-pdf",
+          bookAvailability: "ready",
+          coverAvailability: "ready",
+          errorCode: null,
+          position: { status: "reading", progress: 48, locator: phonePage },
+          positions: conflictPositions,
+          survival: null,
+        });
+      }
+      if (cmd === "sync_get_reading_positions") {
+        return Promise.resolve(conflictPositions);
+      }
+      if (cmd === "sync_resolve_reading_position") {
+        return Promise.resolve({
+          status: "resolved",
+          position: {
+            status: args?.status ?? "reading",
+            progress: args?.progress ?? 48,
+            locator: args?.locator ?? phonePage,
+          },
+          positions: {
+            bookId: pdfBook.id,
+            stateToken: "st1.ios-pdf-resolved",
+            hasConflict: false,
+            allVersionTokens: ["v1.res"],
+            options: [
+              {
+                status: "reading",
+                progress: 48,
+                locator: phonePage,
+                versionTokens: ["v1.res"],
+                isProjected: true,
+                isCurrentSession: true,
+                origin: "this_device",
+              },
+            ],
+          },
+        });
+      }
+      if (cmd === "sync_get_highlight_states") {
+        return Promise.resolve([
+          {
+            highlightId: "hl-phone-1",
+            color: currentHighlights[0]?.color ?? "yellow",
+            hasNoteConflict: false,
+            noteVariants: [{ value: "Saved on phone", versionTokens: ["v1.n1"] }],
+            survival: null,
+            deleteStateToken: "dt1.phone-1",
+          },
+        ]);
+      }
+      if (cmd === "update_highlight_color") {
+        currentHighlights = currentHighlights.map((h) =>
+          h.id === args?.id ? { ...h, color: String(args?.color ?? h.color) } : h,
+        );
+        return Promise.resolve();
+      }
+      if (cmd === "list_highlights") return Promise.resolve(currentHighlights);
+      return Promise.resolve([]);
+    });
+
+    await renderReader(`/reader/${pdfBook.id}`);
+    await flushAsync();
+
+    // 1. PdfViewer receives raw phone initialCfi and adds phone highlight overlay under exact raw value
+    expect(testState.pdfViewerProps?.initialCfi).toBe(phonePage);
+    expect(testState.pdfViewerHandle?.addAnnotation).toHaveBeenCalledWith({
+      value: phoneHighlight,
+      color: "yellow",
+      textContent: "Phone highlighted sentence",
+    });
+
+    // 2. Initial layout relocate passes initialLayout=true so core writes zero echo revision
+    testState.updateReadingProgress.mockClear();
+    await act(async () => {
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p12",
+        fraction: 11 / 24,
+        pageInfo: { current: 12, total: 25 },
+        isInitialLayout: true,
+      });
+    });
+    expect(testState.updateReadingProgress).toHaveBeenCalledWith(
+      pdfBook.id,
+      46,
+      "pdf:v1:p12",
+      true,
+      "sess-ios-pdf",
+    );
+
+    // 3. Saved-position picker labels iOS pdf:page:12 as Page 12 and confirms it without echo
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="reader-positions-trigger"]',
+    )!;
+    await act(async () => {
+      trigger.click();
+    });
+    await flushAsync();
+    const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    expect(radios[0].textContent).toContain("Page 12 · 48%");
+    expect(radios[1].textContent).toContain("Page 20 · 80%");
+
+    testState.updateReadingProgress.mockClear();
+    testState.pdfViewerHandle!.goTo.mockImplementation(async (target: string | number) => {
+      expect(target).toBe(phonePage);
+      testState.pdfViewerProps!.onRelocate({
+        cfi: "pdf:v1:p12",
+        fraction: 11 / 24,
+        pageInfo: { current: 12, total: 25 },
+        isInitialLayout: true,
+      });
+      return true;
+    });
+    const confirmBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Use this position"),
+    )!;
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith(
+      "sync_resolve_reading_position",
+      expect.objectContaining({
+        bookId: pdfBook.id,
+        locator: phonePage,
+      }),
+    );
+    expect(testState.updateReadingProgress).not.toHaveBeenCalled();
+
+    // 4. BookmarksPanel page resolver resolves both phone page & phone highlight locators to page 12
+    const bookmarksBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Highlights & Bookmarks"]',
+    )!;
+    expect(bookmarksBtn).not.toBeNull();
+    await act(async () => {
+      bookmarksBtn.click();
+    });
+    await flushAsync();
+    expect(testState.lastBookmarksResolvePages).toBeDefined();
+    const resolvedPages = await testState.lastBookmarksResolvePages!([phonePage, phoneHighlight]);
+    expect(resolvedPages.get(phonePage)).toBe(12);
+    expect(resolvedPages.get(phoneHighlight)).toBe(12);
+
+    // 5. Clicking and recoloring the phone highlight preserves hl-phone-1 ID and raw phone locator
+    await act(async () => {
+      testState.pdfViewerProps!.onShowAnnotation({
+        value: phoneHighlight,
+        x: 120,
+        y: 220,
+        sectionIndex: 11,
+      });
+    });
+    await flushAsync();
+
+    testState.pdfViewerHandle!.deleteAnnotation.mockClear();
+    testState.pdfViewerHandle!.addAnnotation.mockClear();
+    const greenColorBtn = container.querySelector<HTMLButtonElement>('button[aria-label="green"]')!;
+    expect(greenColorBtn).not.toBeNull();
+    await act(async () => {
+      greenColorBtn.click();
+    });
+    await flushAsync();
+    expect(testState.invoke).toHaveBeenCalledWith("update_highlight_color", {
+      id: "hl-phone-1",
+      color: "green",
+    });
+    expect(testState.pdfViewerHandle!.deleteAnnotation).toHaveBeenCalledWith({
+      value: phoneHighlight,
+    });
+    expect(testState.pdfViewerHandle!.addAnnotation).toHaveBeenCalledWith({
+      value: phoneHighlight,
+      color: "green",
+      textContent: "Phone highlighted sentence",
+    });
+  });
 });
 
 describe("getPageInfoFromRelocate", () => {
