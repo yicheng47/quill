@@ -121,6 +121,26 @@ fn fast_worker_config() -> SyncWorkerConfig {
     }
 }
 
+/// Dispatch `library_sync_sync_now` and retry boundedly ONLY on
+/// `sync_error:operation_in_progress`, which can occur under heavy parallel CI
+/// load when the background pending-publication follow-up (`fast_worker_config`
+/// 25 ms interval) holds `op_guard` immediately after `library_sync_confirm`.
+async fn sync_now_settled(core: Arc<Core>) -> LibrarySyncStatusSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match dispatch(Arc::clone(&core), "library_sync_sync_now", "{}").await {
+            Ok(val) => return serde_json::from_value(val).unwrap(),
+            Err(err)
+                if err.to_string() == "sync_error:operation_in_progress"
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("library_sync_sync_now failed unexpectedly: {err}"),
+        }
+    }
+}
+
 fn make_valid_epub_bytes(title: &str) -> Vec<u8> {
     let mut buf = Vec::new();
     {
@@ -1088,12 +1108,7 @@ async fn stale_join_80_vs_20_deleted_book_one_offline_highlight_and_consent_bind
     .unwrap();
     assert!(!core_a.sync_worker.is_active(), "worker must not attach while M5a run is Publishing");
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_a), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_a)).await;
     container.confirm_all_staged_uploads();
     let _ = core_a.sync_worker.flush_now(Duration::from_secs(5), false);
     assert!(core_a.sync_worker.is_active(), "worker attaches once M5a finalizes");
@@ -1209,12 +1224,7 @@ async fn stale_join_80_vs_20_deleted_book_one_offline_highlight_and_consent_bind
 
     // Confirm Device B's publication -> finalize via sync_now -> reconcile Device A!
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_b), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_b)).await;
     container.confirm_all_staged_uploads();
     let _ = core_b.sync_worker.flush_now(Duration::from_secs(5), false);
     let _ = core_a.sync_worker.flush_now(Duration::from_secs(5), false);
@@ -1451,12 +1461,7 @@ async fn ambiguous_65_vs_80_choice_validates_decisions_and_keeps_both_positions(
     assert_eq!(conf.phase, "publishing");
     assert!(!core.sync_worker.is_active());
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
     let dune = commands::books::get_book(&core, "book-dune".to_string()).unwrap();
     assert_eq!(dune.progress, 80);
@@ -1544,12 +1549,7 @@ async fn pending_restart_last_verified_time_low_disk_quota_retry_and_siblings() 
 
         // Confirm cloud uploads -> M5a finalizes + attaches worker -> verified sync time advances!
         container.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
         container.confirm_all_staged_uploads();
         let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
         let st_verified: LibrarySyncStatusSnapshot = serde_json::from_value(
@@ -1617,12 +1617,7 @@ async fn pending_restart_last_verified_time_low_disk_quota_retry_and_siblings() 
 
     // Resume confirmed destination and confirm pending upload -> clears to up_to_date!
     container.confirm_all_staged_uploads();
-    let st_after_sync: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core2), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_after_sync: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     container.confirm_all_staged_uploads();
     let _ = core2.sync_worker.flush_now(Duration::from_secs(5), false);
     let st_up: LibrarySyncStatusSnapshot = serde_json::from_value(
@@ -1641,12 +1636,7 @@ async fn pending_restart_last_verified_time_low_disk_quota_retry_and_siblings() 
         .join("Documents/v2/libraries/lib-sibling-bc2190/writers");
     fs::create_dir_all(&sibling_dir).unwrap();
     fs::write(sibling_dir.join("placeholder.txt"), b"x").unwrap();
-    let st_sib: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core2), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_sib: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     assert_eq!(st_sib.state, "paused_siblings");
     let sibs = &st_sib.connected_library.as_ref().unwrap().sibling_libraries;
     assert!(sibs.len() >= 2);
@@ -1808,12 +1798,7 @@ async fn account_sign_out_same_account_resume_and_explicit_account_swap() {
     )
     .unwrap();
     container_alpha.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
     let dest_alpha = load_active_destination(&core.db).unwrap().unwrap().destination;
 
@@ -2000,12 +1985,7 @@ async fn account_sign_out_same_account_resume_and_explicit_account_swap() {
         conf_beta.phase
     );
     container_beta.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
 
     // Old Account Alpha row is now disconnected & data-free; Account Beta has its OWN consent!
@@ -2030,12 +2010,7 @@ async fn account_sign_out_same_account_resume_and_explicit_account_swap() {
         commands::books::import_book(&core, epub_path.to_string_lossy().into_owned()).unwrap();
     let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
     container_beta.confirm_all_staged_uploads();
-    let st_beta_done: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_beta_done: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     assert_eq!(st_beta_done.state, "up_to_date");
 
     // Decode Beta's remote generation and verify it contains the imported book!
@@ -2273,12 +2248,7 @@ async fn interruption_resume_disconnect_reset_prep_and_redacted_payloads() {
     )
     .unwrap();
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     let _ = core.sync_worker.flush_now(Duration::from_secs(5), false);
     assert!(core.sync_worker.is_active());
 
@@ -2333,12 +2303,7 @@ async fn interruption_resume_disconnect_reset_prep_and_redacted_payloads() {
     )
     .unwrap();
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     assert!(core.sync_worker.is_active());
     host.clear();
 
@@ -2642,12 +2607,7 @@ async fn recovery_run_validation_blocks_arbitrary_ids_and_stale_rollback_preserv
     )
     .unwrap();
     container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
     assert!(core.sync_worker.is_active());
 
     // Malformed / traversal / unknown canonical run IDs MUST be rejected BEFORE stopping worker!
@@ -2932,12 +2892,7 @@ async fn blocked_confirm_vs_disconnect_reset_and_worker_stop_timeout_fail_closed
     .unwrap();
     container2.confirm_all_staged_uploads();
     backend2.set_observer_stop_hook(Some(Arc::new(|_d| false)));
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core2), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     assert!(core2.sync_worker.is_active());
 
     // `prepare_for_local_reset` MUST fail closed on worker stop timeout (never report worker_stopped=true)!
@@ -3324,12 +3279,7 @@ async fn discovery_pinning_blocks_concurrent_sibling_and_clean_mac_with_legacy_o
     )
     .unwrap();
     join_container.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_a), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_a)).await;
     core_a.shutdown();
 
     // Now an older Quill client writes legacy files into the same container alongside v2:
@@ -3730,12 +3680,7 @@ async fn event_privacy_sentinel_evicted_retry_accurate_counts_and_post_copy_back
         )
         .unwrap();
         priv_container.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&priv_core), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&priv_core)).await;
 
         let active_priv = load_active_destination(&priv_core.db)
             .unwrap()
@@ -3943,12 +3888,7 @@ async fn teardown_blocks_late_preview_handles_rejects_retry_and_catches_lingerin
     )
     .unwrap();
     container_l.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_l), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_l)).await;
     assert!(core_l.sync_worker.is_active());
 
     // Block the worker loop thread inside `account_token_hook` so it lingers across
@@ -4233,7 +4173,7 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
         let lid = c.preview.as_ref().unwrap().library_id.clone().unwrap();
         let _: ConfirmSyncResult = serde_json::from_value(dispatch(Arc::clone(&ca), "library_sync_confirm", &json!({"previewHandle": c.preview.unwrap().preview_handle, "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID}).to_string()).await.unwrap()).unwrap();
         container_s.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(dispatch(Arc::clone(&ca), "library_sync_sync_now", "{}").await.unwrap()).unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&ca)).await;
         ca.shutdown();
         lid
     };
@@ -4289,12 +4229,7 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
     )
     .unwrap();
     container_s.confirm_all_staged_uploads();
-    let st_sib: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&cb), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_sib: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&cb)).await;
     assert_eq!(st_sib.state, "paused_siblings");
     let conn_lib = st_sib.connected_library.expect("connected lib");
     assert_eq!(conn_lib.pending_uploads, 0, "must not invent fictitious pending upload when paused on siblings");
@@ -4400,9 +4335,7 @@ async fn pending_publication_account_sign_out_and_swap_reach_durable_pause_with_
     {
         let (_h, core) = boot_disposable_core(&dev_swap);
         core.sync_controller.inject_test_backend(Arc::clone(&backend_b), Some(false));
-        let st_sync: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core), "library_sync_sync_now", "{}").await.unwrap(),
-        ).unwrap();
+        let st_sync: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core)).await;
         assert_eq!(st_sync.state, "paused_account_mismatch");
         assert_eq!(st_sync.paused_account_info.as_ref().unwrap().reason, "account_changed");
         assert!(
@@ -5121,9 +5054,7 @@ async fn legacy_migration_evicted_retry_book_from_remote_count_and_stale_join_le
         ).await.unwrap(),
     ).unwrap();
     container2.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_a), "library_sync_sync_now", "{}").await.unwrap(),
-    ).unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_a)).await;
     core_a.shutdown();
 
     // Seed an existing old-client legacy log alongside the v2 library!
@@ -5376,12 +5307,7 @@ async fn cold_restart_resolves_before_token_and_highlight_anchor_blocker_omits_r
     )
     .unwrap();
     container_a.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_a), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_a)).await;
     core_a.shutdown();
 
     // Device B has the SAME book + SAME highlight ID (`hl-raw-anchor-999`) with a DIFFERENT CFI anchor!
@@ -5609,12 +5535,7 @@ async fn corrupt_recovery_run_inventory_fails_closed_on_sync_boot_and_same_accou
     .unwrap();
     // Pause via sign-out, then sign back into the same account & corrupt `sync_recovery_runs`!
     backend_p.set_account(None);
-    let st_p_paused: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_p), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_p_paused: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_p)).await;
     assert_eq!(st_p_paused.state, "paused_account_mismatch");
     backend_p.set_account(Some(SimulatedAccountToken::new("acct-24p", 1)));
     core_p
@@ -5763,12 +5684,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_b1.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core_b_seed), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_b_seed)).await;
         core_b_seed.shutdown();
     }
 
@@ -5818,12 +5734,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_a1.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core1), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core1)).await;
 
     // Add highlight with sentinel note/text, sync, then DELETE highlight and sync!
     let hl1 = commands::bookmarks::add_highlight(
@@ -6038,12 +5949,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_a1.confirm_all_staged_uploads();
-    let st_a1_up: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core1_re), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_a1_up: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core1_re)).await;
     assert_eq!(st_a1_up.state, "up_to_date");
     let _ = core1_re.sync_worker.flush_now(Duration::from_secs(5), false);
     cont_a1.confirm_all_staged_uploads();
@@ -6107,12 +6013,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_a2.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core2), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     let hl_nd = commands::bookmarks::add_highlight(
         &core2,
         "book-nodirty".to_string(),
@@ -6251,12 +6152,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_a3.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core3), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core3)).await;
     let hl3 = commands::bookmarks::add_highlight(
         &core3,
         "book-same-lib".to_string(),
@@ -6434,12 +6330,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_a4.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core4), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core4)).await;
     let _: LibrarySyncStatusSnapshot = serde_json::from_value(
         dispatch(Arc::clone(&core4), "library_sync_disconnect", "{}")
             .await
@@ -6478,12 +6369,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     cont_b4.confirm_all_staged_uploads();
-    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core4), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core4)).await;
 
     let epub_b4_path = tmp.path().join("clean-b4.epub");
     fs::write(&epub_b4_path, make_valid_epub_bytes("Clean B4 Book")).unwrap();
@@ -6491,12 +6377,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         commands::books::import_book(&core4, epub_b4_path.to_string_lossy().into_owned()).unwrap();
     let _ = core4.sync_worker.flush_now(Duration::from_secs(5), false);
     cont_b4.confirm_all_staged_uploads();
-    let st_b4: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core4), "library_sync_sync_now", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let st_b4: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core4)).await;
     assert_eq!(st_b4.state, "up_to_date");
 
     // Decode the actual remote generation published to B4 and verify exact contents!
@@ -6582,12 +6463,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_b5.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core5), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core5)).await;
         let _: LibrarySyncStatusSnapshot = serde_json::from_value(
             dispatch(Arc::clone(&core5), "library_sync_disconnect", "{}")
                 .await
@@ -6620,12 +6496,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a5.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core5), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core5)).await;
         let _: LibrarySyncStatusSnapshot = serde_json::from_value(
             dispatch(Arc::clone(&core5), "library_sync_disconnect", "{}")
                 .await
@@ -6826,12 +6697,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a5.confirm_all_staged_uploads();
-        let st_a5_up: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core5_re), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_a5_up: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core5_re)).await;
         assert_eq!(st_a5_up.state, "up_to_date");
         assert!(
             container_contains_sentinel(cont_a5.container_root(), sentinel_two_empty.as_bytes()),
@@ -7038,12 +6904,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a6.confirm_all_staged_uploads();
-        let st_up6: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core6_re), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_up6: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core6_re)).await;
         assert_eq!(st_up6.state, "up_to_date");
         assert!(commands::books::get_book(&core6_re, imported_a6_id).is_ok());
         core6_re.shutdown();
@@ -7106,12 +6967,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_b7.confirm_all_staged_uploads();
-        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core_b7), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core_b7)).await;
         core_b7.shutdown();
     }
 
@@ -7167,12 +7023,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a7.confirm_all_staged_uploads();
-        let st_a7: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core7), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_a7: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core7)).await;
         assert_eq!(st_a7.state, "up_to_date");
         assert!(st_a7
             .connected_library
@@ -7368,12 +7219,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a7.confirm_all_staged_uploads();
-        let st_a7_up: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core7_re), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_a7_up: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core7_re)).await;
         assert_eq!(st_a7_up.state, "up_to_date");
         assert!(st_a7_up
             .connected_library
@@ -7496,12 +7342,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
             .unwrap(),
         )
         .unwrap();
-        let st_join8: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core8), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_join8: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core8)).await;
         assert_eq!(st_join8.state, "up_to_date");
 
         // Verify this join-only peer truly has ZERO confirmed local writer gens!
@@ -7653,12 +7494,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         )
         .unwrap();
         cont_a7.confirm_all_staged_uploads();
-        let st_ok8: LibrarySyncStatusSnapshot = serde_json::from_value(
-            dispatch(Arc::clone(&core8_ok), "library_sync_sync_now", "{}")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let st_ok8: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core8_ok)).await;
         assert_eq!(st_ok8.state, "up_to_date");
         assert!(
             !commands::bookmarks::list_highlights(&core8_ok, book7_id.clone())
