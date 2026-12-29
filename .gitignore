@@ -10,11 +10,14 @@ lerna-debug.log*
 node_modules
 dist
 dist-electron
+dist-electron-sync-test
 dist-ssr
 out
+out-sync-test
 *.node
 *.local
 build/embedded.provisionprofile
+build/embedded.sync-test.provisionprofile
 *.provisionprofile
 
 # Editor directories and files

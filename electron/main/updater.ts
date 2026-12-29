@@ -355,6 +355,7 @@ export interface QuillUpdaterDeps {
   getVersion: () => string;
   loadAutoUpdater: () => UpdaterLike;
   markQuitting: () => void;
+  disabled?: boolean;
   registerNativeQuitForUpdate?: (onQuitForUpdate: () => void) => void;
   createCancellationToken?: () => CancellationTokenLike;
   platform?: () => NodeJS.Platform;
@@ -515,7 +516,7 @@ export class QuillUpdaterService {
   }
 
   async checkForUpdate(): Promise<AvailableUpdateInfo | null> {
-    if (!this.deps.isPackaged()) {
+    if (this.deps.disabled || !this.deps.isPackaged()) {
       return null;
     }
 
@@ -541,7 +542,7 @@ export class QuillUpdaterService {
   }
 
   cancelDownload(): boolean {
-    if (!this.activeDownload || !this.activeCancellationToken) {
+    if (this.deps.disabled || !this.activeDownload || !this.activeCancellationToken) {
       return false;
     }
     this.activeCancellationToken.cancel();
@@ -549,6 +550,9 @@ export class QuillUpdaterService {
   }
 
   async downloadAndInstall(onProgress: (event: UpdateProgressEvent) => void): Promise<DownloadResult> {
+    if (this.deps.disabled) {
+      throw new Error("In-app updates are disabled in this build");
+    }
     if (!this.deps.isPackaged()) {
       throw new Error("In-app updates are only available in packaged builds");
     }
@@ -621,6 +625,9 @@ export class QuillUpdaterService {
   }
 
   async relaunchAndInstall(): Promise<void> {
+    if (this.deps.disabled) {
+      throw new Error("In-app updates are disabled in this build");
+    }
     if (!this.deps.isPackaged()) {
       return;
     }
@@ -658,11 +665,13 @@ export function createElectronUpdaterService(options: {
   isPackaged: () => boolean;
   getVersion: () => string;
   markQuitting: () => void;
+  disabled?: boolean;
 }): QuillUpdaterService {
   return new QuillUpdaterService({
     isPackaged: options.isPackaged,
     getVersion: options.getVersion,
     markQuitting: options.markQuitting,
+    disabled: options.disabled,
     loadAutoUpdater: () => {
       const mod = require("electron-updater") as typeof import("electron-updater");
       return mod.autoUpdater;

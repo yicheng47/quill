@@ -8,6 +8,13 @@ const sharedRenderer: ViteUserConfig = { plugins, clearScreen, server };
 
 export default defineConfig({
   main: {
+    define: {
+      __QUILL_APP_VARIANT__: JSON.stringify("standard"),
+      __QUILL_EXPECTED_PRODUCT_NAME__: JSON.stringify("Quill"),
+      __QUILL_EXPECTED_BUNDLE_ID__: JSON.stringify("com.wycstudios.quill"),
+      __QUILL_EXPECTED_ICLOUD_CONTAINER_ID__: JSON.stringify("iCloud.com.wycstudios.quill"),
+      __QUILL_EXPECTED_TEAM_ID__: JSON.stringify("49B2V2W538"),
+    },
     build: {
       outDir: "out/main",
       externalizeDeps: {
@@ -33,6 +40,9 @@ export default defineConfig({
   },
   renderer: mergeConfig(sharedRenderer, {
     root: ".",
+    define: {
+      __QUILL_APP_VARIANT__: JSON.stringify("standard"),
+    },
     plugins: [{
       name: "quill-app-base",
       enforce: "post",

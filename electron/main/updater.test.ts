@@ -525,4 +525,25 @@ describe("QuillUpdaterService", () => {
     });
     expect(events).toEqual([{ event: "Finished", data: { chunkLength: 0 } }]);
   });
+
+  it("blocks all updater checks, downloads, and installs with zero autoUpdater loads when disabled", async () => {
+    const loadAutoUpdater = vi.fn(() => new FakeAutoUpdater());
+    const service = new QuillUpdaterService({
+      isPackaged: () => true,
+      getVersion: () => "2.0.0",
+      loadAutoUpdater,
+      markQuitting: vi.fn(),
+      disabled: true,
+    });
+
+    await expect(service.checkForUpdate()).resolves.toBeNull();
+    await expect(service.downloadAndInstall(vi.fn())).rejects.toThrow(
+      /In-app updates are disabled/,
+    );
+    await expect(service.relaunchAndInstall()).rejects.toThrow(
+      /In-app updates are disabled/,
+    );
+    expect(service.cancelDownload()).toBe(false);
+    expect(loadAutoUpdater).not.toHaveBeenCalled();
+  });
 });

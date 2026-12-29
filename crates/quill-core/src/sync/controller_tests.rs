@@ -100,6 +100,7 @@ fn boot_disposable_core(base: &Path) -> (Arc<RecordingHost>, Arc<Core>) {
         mcp_binary_path: base.join("quill-mcp"),
         pdfium_path: None,
         dict_path: None,
+        expected_identity: None,
     };
     let core = boot_with_mcp_config_paths(
         config,

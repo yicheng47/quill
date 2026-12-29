@@ -15,8 +15,38 @@ use crate::paths;
 /// Runs outside any shell runtime — stderr is reserved for diagnostics so
 /// it does not pollute the MCP wire on stdout.
 pub fn mcp_stdio_main() {
+    let _ = paths::build_identity_marker();
     let local_dir = paths::resolve_app_data_dir(cfg!(debug_assertions));
+
+    #[cfg(feature = "macos-sync-test-app")]
+    {
+        let dir_valid = if cfg!(debug_assertions) {
+            local_dir.file_name().and_then(|n| n.to_str()) == Some(paths::SYNC_TEST_DEV_IDENTIFIER)
+                && paths::validate_no_symlinked_direct_storage_entries(&local_dir).is_ok()
+        } else {
+            paths::is_valid_sync_test_data_dir(&local_dir)
+        };
+        if !dir_valid {
+            eprintln!(
+                "quill mcp: refused non-isolated or aliased sync-test data directory {}",
+                local_dir.display()
+            );
+            std::process::exit(1);
+        }
+    }
+
     let db_path = local_dir.join("quill.db");
+
+    #[cfg(feature = "macos-sync-test-app")]
+    if let Ok(meta) = std::fs::symlink_metadata(&db_path) {
+        if meta.file_type().is_symlink() {
+            eprintln!(
+                "quill mcp: refused symlinked sync-test database at {}",
+                db_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
 
     if !db_path.exists() {
         eprintln!(

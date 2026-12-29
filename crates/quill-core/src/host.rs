@@ -170,6 +170,7 @@ pub struct BootConfig {
     pub mcp_binary_path: PathBuf,
     pub pdfium_path: Option<PathBuf>,
     pub dict_path: Option<PathBuf>,
+    pub expected_identity: Option<paths::ExpectedBuildIdentity>,
 }
 
 pub struct Core {
@@ -253,6 +254,32 @@ fn boot_inner(
     host: Arc<dyn ShellHost>,
     mcp_config_paths: Option<(Option<&Path>, Option<&Path>)>,
 ) -> AppResult<Arc<Core>> {
+    // Validate build-time identity, isolated paths, and signed host bundle
+    // BEFORE creating directories, initializing logs, opening SQLite, or
+    // touching any library or cloud API.
+    if let Some(ref expected) = config.expected_identity {
+        paths::validate_expected_build_identity(expected).map_err(AppError::Other)?;
+    }
+
+    let local_dir = paths::resolve_data_dir_from_base(&config.app_data_base_dir, config.is_dev);
+
+    #[cfg(feature = "macos-sync-test-app")]
+    if !config.is_dev {
+        let Some(ref expected) = config.expected_identity else {
+            return Err(AppError::Other(
+                "Quill Sync Test requires explicit expected build identity at boot".to_string(),
+            ));
+        };
+        paths::validate_expected_build_identity(expected).map_err(AppError::Other)?;
+        paths::validate_isolated_sync_test_paths(&local_dir, &config.log_dir)
+            .map_err(AppError::Other)?;
+        crate::sync::icloud::native_macos::verify_signed_mac_host_bundle().map_err(|reason| {
+            AppError::Other(format!(
+                "Quill Sync Test refused unsigned or mis-entitled host bundle: {reason}"
+            ))
+        })?;
+    }
+
     // Install the panic hook before anything else so any panic during setup
     // still lands in the log file once logging is active.
     panic_hook::install();
@@ -270,7 +297,6 @@ fn boot_inner(
         pdfium::set_configured_path(pdfium_path);
     }
 
-    let local_dir = paths::resolve_data_dir_from_base(&config.app_data_base_dir, config.is_dev);
     std::fs::create_dir_all(&local_dir)?;
 
     let device = DeviceIdentity::load_or_create(&local_dir)?;

@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APP_BUILD_IDENTITY } from "./buildIdentity";
 import type { IcloudProbeOutcome } from "./core";
 
 export const ICLOUD_PROBE_FLAG = "--probe-icloud-container";
-export const ICLOUD_CONTAINER_ID = "iCloud.com.wycstudios.quill";
+export const ICLOUD_CONTAINER_ID = APP_BUILD_IDENTITY.icloudContainerId;
 
 const ALLOWED_STATUSES = new Set([
   "resolved",
@@ -16,34 +17,57 @@ const ALLOWED_STATUSES = new Set([
   "probe_failed",
 ]);
 
-export const PROBE_FAILURE_OUTCOME: IcloudProbeOutcome = {
-  status: "probe_failed",
-  containerId: ICLOUD_CONTAINER_ID,
-  offMainThread: false,
-};
+export function makeProbeFailureOutcome(
+  expectedContainerId: string = ICLOUD_CONTAINER_ID,
+): IcloudProbeOutcome {
+  return {
+    status: "probe_failed",
+    containerId: expectedContainerId,
+    offMainThread: false,
+  };
+}
+
+export const PROBE_FAILURE_OUTCOME: IcloudProbeOutcome = makeProbeFailureOutcome();
 
 export function isIcloudProbeMode(argv: readonly string[]): boolean {
   return argv.slice(1).includes(ICLOUD_PROBE_FLAG);
 }
 
-export function sanitizeProbeOutcome(outcome: IcloudProbeOutcome): IcloudProbeOutcome {
+export function sanitizeProbeOutcome(
+  outcome: IcloudProbeOutcome,
+  expectedContainerId: string = ICLOUD_CONTAINER_ID,
+): IcloudProbeOutcome {
+  if (outcome.containerId !== expectedContainerId) {
+    return makeProbeFailureOutcome(expectedContainerId);
+  }
   return {
     status: ALLOWED_STATUSES.has(outcome.status) ? outcome.status : "unavailable",
-    containerId: ICLOUD_CONTAINER_ID,
+    containerId: expectedContainerId,
     offMainThread: Boolean(outcome.offMainThread),
   };
 }
 
-export function formatProbeOutcomeLine(outcome: IcloudProbeOutcome): string {
-  return `${JSON.stringify(sanitizeProbeOutcome(outcome))}\n`;
+export function formatProbeOutcomeLine(
+  outcome: IcloudProbeOutcome,
+  expectedContainerId: string = ICLOUD_CONTAINER_ID,
+): string {
+  return `${JSON.stringify(sanitizeProbeOutcome(outcome, expectedContainerId))}\n`;
 }
 
-export function formatProbeFailureLine(): string {
-  return formatProbeOutcomeLine(PROBE_FAILURE_OUTCOME);
+export function formatProbeFailureLine(
+  expectedContainerId: string = ICLOUD_CONTAINER_ID,
+): string {
+  return formatProbeOutcomeLine(
+    makeProbeFailureOutcome(expectedContainerId),
+    expectedContainerId,
+  );
 }
 
-export function probeOutcomeExitCode(outcome: IcloudProbeOutcome): number {
-  const status = sanitizeProbeOutcome(outcome).status;
+export function probeOutcomeExitCode(
+  outcome: IcloudProbeOutcome,
+  expectedContainerId: string = ICLOUD_CONTAINER_ID,
+): number {
+  const status = sanitizeProbeOutcome(outcome, expectedContainerId).status;
   if (status === "resolved") return 0;
   if (status === "probe_failed") return 1;
   return 2;
@@ -58,19 +82,23 @@ export interface RunIcloudProbeDeps {
   probe: (isDev: boolean) => IcloudProbeOutcome;
   writeStdout: (line: string) => void;
   cleanup?: () => void;
+  expectedContainerId?: string;
+  preflight?: () => void;
 }
 
 export function runIcloudContainerProbe(deps: RunIcloudProbeDeps): number {
+  const expectedContainerId = deps.expectedContainerId ?? ICLOUD_CONTAINER_ID;
   try {
     let bounded: IcloudProbeOutcome;
     try {
+      deps.preflight?.();
       const rawOutcome = deps.probe(deps.isDev);
-      bounded = sanitizeProbeOutcome(rawOutcome);
+      bounded = sanitizeProbeOutcome(rawOutcome, expectedContainerId);
     } catch {
-      bounded = PROBE_FAILURE_OUTCOME;
+      bounded = makeProbeFailureOutcome(expectedContainerId);
     }
-    deps.writeStdout(formatProbeOutcomeLine(bounded));
-    return probeOutcomeExitCode(bounded);
+    deps.writeStdout(formatProbeOutcomeLine(bounded, expectedContainerId));
+    return probeOutcomeExitCode(bounded, expectedContainerId);
   } finally {
     try {
       deps.cleanup?.();
@@ -90,9 +118,12 @@ export interface ExecuteCliIcloudProbeDeps {
   createTempDir?: (prefix: string) => string;
   removeTempDir?: (dir: string) => void;
   writeStdout?: (line: string) => void;
+  expectedContainerId?: string;
+  preflight?: () => void;
 }
 
 export function executeCliIcloudProbe(deps: ExecuteCliIcloudProbeDeps): number {
+  const expectedContainerId = deps.expectedContainerId ?? ICLOUD_CONTAINER_ID;
   const writeStdout = deps.writeStdout ?? writeProbeStdoutLine;
   const createTempDir = deps.createTempDir ?? ((prefix: string) => fs.mkdtempSync(prefix));
   const removeTempDir =
@@ -121,11 +152,13 @@ export function executeCliIcloudProbe(deps: ExecuteCliIcloudProbeDeps): number {
       probe: deps.probe,
       writeStdout,
       cleanup: cleanupProbeDir,
+      expectedContainerId,
+      preflight: deps.preflight,
     });
   } catch {
     cleanupProbeDir();
     try {
-      writeStdout(formatProbeFailureLine());
+      writeStdout(formatProbeFailureLine(expectedContainerId));
     } catch {
       // Never leak raw I/O errors or skip process exit on broken stdout.
     }

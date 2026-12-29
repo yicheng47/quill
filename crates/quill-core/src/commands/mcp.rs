@@ -355,7 +355,7 @@ pub(crate) fn repair_legacy_mcp_configs_with_paths(
     claude_path: Option<&Path>,
     codex_path: Option<&Path>,
 ) {
-    if is_dev {
+    if is_dev || cfg!(feature = "macos-sync-test-app") {
         return;
     }
 
@@ -385,7 +385,7 @@ pub(crate) fn repair_legacy_mcp_configs_with_paths(
 /// Inspect `~/.claude.json` and `~/.codex/config.toml` on packaged boot and
 /// rewrite legacy packaged Quill entries to the active `quill-mcp` binary.
 pub(crate) fn repair_legacy_mcp_configs(is_dev: bool, mcp_binary_path: &Path) {
-    if is_dev {
+    if is_dev || cfg!(feature = "macos-sync-test-app") {
         return;
     }
     let binary = mcp_binary_path.to_string_lossy().into_owned();
@@ -397,12 +397,18 @@ pub(crate) fn repair_legacy_mcp_configs(is_dev: bool, mcp_binary_path: &Path) {
 // --- Commands -------------------------------------------------------
 
 pub fn mcp_integration_status(core: &Core) -> AppResult<McpIntegrationStatus> {
-    let claude_code = claude_code_path()
-        .and_then(|p| claude_code_is_enabled_at(&p))
-        .unwrap_or(false);
-    let codex = codex_path()
-        .and_then(|p| codex_is_enabled_at(&p))
-        .unwrap_or(false);
+    let (claude_code, codex) = if cfg!(feature = "macos-sync-test-app") {
+        (false, false)
+    } else {
+        (
+            claude_code_path()
+                .and_then(|p| claude_code_is_enabled_at(&p))
+                .unwrap_or(false),
+            codex_path()
+                .and_then(|p| codex_is_enabled_at(&p))
+                .unwrap_or(false),
+        )
+    };
     let write_enabled = {
         let conn = core.db.reader();
         conn.query_row(
@@ -422,6 +428,11 @@ pub fn mcp_integration_status(core: &Core) -> AppResult<McpIntegrationStatus> {
 }
 
 pub fn mcp_set_integration(core: &Core, client: String, enabled: bool) -> AppResult<()> {
+    if cfg!(feature = "macos-sync-test-app") {
+        return Err(AppError::Other(
+            "Host MCP client registration is disabled in Quill Sync Test".to_string(),
+        ));
+    }
     let bin = core.mcp_binary_path.to_string_lossy().into_owned();
     match Client::parse(&client)? {
         Client::ClaudeCode => claude_code_write_at(&claude_code_path()?, enabled, &bin),
@@ -598,6 +609,7 @@ mod tests {
     // --- Boot repair ------------------------------------------------
 
     #[test]
+    #[cfg(not(feature = "macos-sync-test-app"))]
     fn repair_rewrites_legacy_macos_entries_and_preserves_siblings() {
         let dir = TempDir::new().unwrap();
         let claude = dir.path().join(".claude.json");
@@ -648,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "macos-sync-test-app"))]
     fn repair_rewrites_legacy_windows_entries() {
         let dir = TempDir::new().unwrap();
         let claude = dir.path().join(".claude.json");
@@ -798,5 +811,68 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&claude).unwrap(), claude_orig);
         assert_eq!(std::fs::read_to_string(&codex).unwrap(), codex_orig);
+    }
+
+    #[test]
+    #[cfg(feature = "macos-sync-test-app")]
+    fn sync_test_build_never_repairs_or_registers_host_mcp_configs() {
+        let dir = TempDir::new().unwrap();
+        let claude = dir.path().join(".claude.json");
+        let codex = dir.path().join("config.toml");
+
+        let claude_orig = r#"{"mcpServers":{"quill":{"command":"/Applications/Quill.app/Contents/MacOS/quill","args":["mcp"]}}}"#;
+        let codex_orig = "[mcp_servers.quill]\ncommand = \"/Applications/Quill.app/Contents/MacOS/quill\"\nargs = [\"mcp\"]\n";
+        std::fs::write(&claude, claude_orig).unwrap();
+        std::fs::write(&codex, codex_orig).unwrap();
+
+        repair_legacy_mcp_configs_with_paths(
+            false,
+            "/Applications/Quill Sync Test.app/Contents/Resources/quill-mcp",
+            Some(&claude),
+            Some(&codex),
+        );
+
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), claude_orig);
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), codex_orig);
+
+        struct NoopHost;
+        impl crate::host::ShellHost for NoopHost {
+            fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+            fn emit_to(&self, _window: &str, _event: &str, _payload: serde_json::Value) {}
+            fn open_url(&self, _url: &str) -> AppResult<()> {
+                Ok(())
+            }
+            fn reveal_path(&self, _path: &Path) -> AppResult<()> {
+                Ok(())
+            }
+        }
+        let core = crate::host::boot_with_mcp_config_paths(
+            crate::host::BootConfig {
+                app_data_base_dir: dir.path().join("appdata"),
+                log_dir: dir.path().join("logs"),
+                is_dev: true,
+                mcp_binary_path: dir.path().join("quill-mcp"),
+                pdfium_path: None,
+                dict_path: None,
+                expected_identity: None,
+            },
+            std::sync::Arc::new(NoopHost),
+            Some(&claude),
+            Some(&codex),
+        )
+        .unwrap();
+
+        let status = mcp_integration_status(&core).unwrap();
+        assert!(!status.claude_code);
+        assert!(!status.codex);
+
+        let err_claude = mcp_set_integration(&core, "claude_code".to_string(), true).unwrap_err();
+        assert!(err_claude.to_string().contains("disabled in Quill Sync Test"));
+        let err_codex = mcp_set_integration(&core, "codex".to_string(), true).unwrap_err();
+        assert!(err_codex.to_string().contains("disabled in Quill Sync Test"));
+
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), claude_orig);
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), codex_orig);
+        core.shutdown();
     }
 }

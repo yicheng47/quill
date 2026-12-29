@@ -105,6 +105,7 @@ fn boot_disposable_core(base: &Path) -> (Arc<RecordingHost>, Arc<Core>) {
         mcp_binary_path: base.join("quill-mcp"),
         pdfium_path: None,
         dict_path: None,
+        expected_identity: None,
     };
     let core = boot(cfg, Arc::clone(&host) as Arc<dyn ShellHost>).unwrap();
     (host, core)
@@ -494,7 +495,7 @@ async fn m6_normal_build_v14_upgrade_offline_zero_outbox_and_no_provider_traffic
 
     let tmp = TempDir::new().unwrap();
     let appdata = tmp.path().join("appdata");
-    let local_dir = appdata.join("com.wycstudios.quill-dev");
+    let local_dir = crate::paths::resolve_data_dir_from_base(&appdata, true);
     fs::create_dir_all(local_dir.join("books")).unwrap();
     fs::create_dir_all(local_dir.join("covers")).unwrap();
 

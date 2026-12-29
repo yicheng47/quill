@@ -11,6 +11,9 @@ const BACK_PAGE_PATH =
 const FRONT_QUILL_PATH =
   "M 18.39 77.43 C 21.13 64.46 25.85 51.09 35.45 38.89 L 37.22 45.82 L 38.87 34.51 C 48.11 25.07 61.56 18.6 73.86 17.71 C 73.59 31.84 66 49.2 52.26 62.03 C 41.27 71.86 29.47 76.53 19.21 78.17 L 39.33 57.14 A 3.6 3.6 0 1 0 37.59 55.55 L 18.39 77.43 Z";
 
+const SYNC_TEST_T_PATH =
+  "M 76.5 76 H 91.5 V 80 H 86.3 V 92 H 81.7 V 80 H 76.5 Z";
+
 export default function QuillLogo({ size = 28, className = "" }: QuillLogoProps) {
   const uid = useId();
   const tileGradId = `${uid}-tile`;
@@ -20,6 +23,9 @@ export default function QuillLogo({ size = 28, className = "" }: QuillLogoProps)
   const clipId = `${uid}-clip`;
   const shadowId = `${uid}-shadow`;
   const useDropShadow = size >= 40;
+  const isSyncTestVariant =
+    typeof __QUILL_APP_VARIANT__ !== "undefined" && __QUILL_APP_VARIANT__ === "macos_sync_test";
+  const syncTestBadgeMode = !isSyncTestVariant ? "none" : size < 24 ? "dot" : "t";
 
   return (
     <svg
@@ -91,6 +97,19 @@ export default function QuillLogo({ size = 28, className = "" }: QuillLogoProps)
           strokeWidth={size >= 48 ? 1.2 : 2.2}
         />
       </g>
+      {syncTestBadgeMode === "t" && (
+        <g data-sync-test-badge="t">
+          <circle cx="84" cy="84" r="16" fill="#2B1F62" />
+          <circle cx="84" cy="84" r="14" fill="#FFC44D" />
+          <path d={SYNC_TEST_T_PATH} fill="#2B1F62" />
+        </g>
+      )}
+      {syncTestBadgeMode === "dot" && (
+        <g data-sync-test-badge="dot">
+          <circle cx="84" cy="84" r="16" fill="#2B1F62" />
+          <circle cx="84" cy="84" r="10" fill="#FFC44D" />
+        </g>
+      )}
     </svg>
   );
 }

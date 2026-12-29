@@ -493,6 +493,7 @@ mod tests {
                 mcp_binary_path: dir.path().join("quill-mcp"),
                 pdfium_path: None,
                 dict_path: None,
+                expected_identity: None,
             },
             Arc::new(NoopHost),
         )
@@ -568,6 +569,7 @@ mod tests {
                 mcp_binary_path: dir.path().join("quill-mcp"),
                 pdfium_path: None,
                 dict_path: None,
+                expected_identity: None,
             },
             Arc::new(NoopHost),
         )

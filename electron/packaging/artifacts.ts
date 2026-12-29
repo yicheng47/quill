@@ -3,11 +3,25 @@ import path from "node:path";
 import type { AfterPackContext } from "electron-builder";
 import { Arch } from "electron-builder";
 import { assertBinaryArch, type BinaryArch } from "../../scripts/binary-arch.mjs";
+import {
+  SYNC_TEST_PROFILE_POLICY,
+  assertBinaryBuildVariant,
+  assertMainBundleContentVariant,
+  validateProvisioningProfileFile,
+  type PackBuildVariant,
+} from "../../scripts/sync-test-profile.mjs";
 
 export const PROVISIONING_PROFILE_PATH = "build/embedded.provisionprofile";
+export const SYNC_TEST_PROVISIONING_PROFILE_PATH = "build/embedded.sync-test.provisionprofile";
 export const MAC_BASE_ENTITLEMENTS_PATH = "build/entitlements.mac.plist";
 export const MAC_ICLOUD_ENTITLEMENTS_PATH = "build/entitlements.mac.icloud.plist";
+export const MAC_SYNC_TEST_ENTITLEMENTS_PATH = "build/entitlements.mac.icloud-sync-test.plist";
 export const MAC_INHERIT_ENTITLEMENTS_PATH = "build/entitlements.mac.inherit.plist";
+
+export const SYNC_TEST_APP_ID = "com.wycstudios.quill.test";
+export const SYNC_TEST_PRODUCT_NAME = "Quill Sync Test";
+export const SYNC_TEST_TEAM_ID = "49B2V2W538";
+export const SYNC_TEST_ICLOUD_CONTAINER_ID = "iCloud.com.wycstudios.quill.test";
 
 export interface MacSigningConfig {
   entitlements: string;
@@ -53,6 +67,59 @@ export function resolveMacSigningConfig(
     entitlements: MAC_BASE_ENTITLEMENTS_PATH,
     entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
     useIcloudEntitlements: false,
+  };
+}
+
+/**
+ * Dedicated signing configuration for `Quill Sync Test.app` (`com.wycstudios.quill.test`).
+ * Mac-only, never falls back to unsigned/base entitlements, never uses the
+ * production provisioning profile path, and requires a validated non-symlink
+ * sync-test provisioning profile authorizing ONLY `iCloud.com.wycstudios.quill.test`.
+ */
+export function resolveMacSyncTestSigningConfig(
+  projectDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    platform?: NodeJS.Platform;
+    validateProfile?: (profilePath: string) => void;
+  } = {},
+): MacSigningConfig {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") {
+    throw new Error("Quill Sync Test signing is supported on macOS only");
+  }
+  if (isMacSigningDisabled(env)) {
+    throw new Error(
+      "Quill Sync Test requires local Developer ID signing (unsigned packaging is refused)",
+    );
+  }
+  const profileAbsPath = path.resolve(projectDir, SYNC_TEST_PROVISIONING_PROFILE_PATH);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(profileAbsPath);
+  } catch {
+    throw new Error(
+      `Missing staged sync-test provisioning profile at ${SYNC_TEST_PROVISIONING_PROFILE_PATH}`,
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) {
+    throw new Error(
+      `Invalid staged sync-test provisioning profile at ${SYNC_TEST_PROVISIONING_PROFILE_PATH}`,
+    );
+  }
+
+  const validator =
+    options.validateProfile ??
+    ((p: string) => {
+      validateProvisioningProfileFile(p, SYNC_TEST_PROFILE_POLICY);
+    });
+  validator(profileAbsPath);
+
+  return {
+    entitlements: MAC_SYNC_TEST_ENTITLEMENTS_PATH,
+    entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+    provisioningProfile: SYNC_TEST_PROVISIONING_PROFILE_PATH,
+    useIcloudEntitlements: true,
   };
 }
 
@@ -170,6 +237,7 @@ export function resolveNativeBundleSources(
     hostPlatform?: NodeJS.Platform;
     hostArch?: string;
     cargoTargetDir?: string;
+    verifyBuildVariant?: PackBuildVariant;
   } = {},
 ): NativeBundleSources {
   const spec = resolvePackagingTarget(electronPlatformName, arch, options.envRustTarget);
@@ -190,6 +258,9 @@ export function resolveNativeBundleSources(
     );
   }
   assertBinaryArch(nodeAddon, spec.expectedBinaryArch);
+  if (options.verifyBuildVariant) {
+    assertBinaryBuildVariant(nodeAddon, options.verifyBuildVariant);
+  }
 
   const mcpCandidates = [
     path.join(cargoTargetRoot, spec.rustTarget, "release", spec.mcpBinaryName),
@@ -212,6 +283,9 @@ export function resolveNativeBundleSources(
     );
   }
   assertBinaryArch(mcpBinary, spec.expectedBinaryArch);
+  if (options.verifyBuildVariant) {
+    assertBinaryBuildVariant(mcpBinary, options.verifyBuildVariant);
+  }
 
   // Never fall back to `binaries/macos/libpdfium.dylib`, which tracks whichever
   // target ran build.rs last and can contain the wrong architecture in cross-builds.
@@ -247,20 +321,80 @@ export function resolveNativeBundleSources(
   };
 }
 
-export async function stageNativeResourcesIntoPack(context: AfterPackContext): Promise<void> {
-  const projectDir = context.packager.projectDir;
-  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
-  const sources = resolveNativeBundleSources(
-    projectDir,
-    context.electronPlatformName,
-    context.arch,
-    {
-      allowDebugFallback: process.env.QUILL_PACK_ALLOW_DEBUG === "1",
-      envRustTarget: process.env.QUILL_RUST_TARGET,
-      cargoTargetDir: process.env.CARGO_TARGET_DIR,
-    },
-  );
+/**
+ * Resolve native artifacts strictly from the isolated `out-sync-test/native/<target>/`
+ * staging area. Never falls back to ordinary `crates/quill-node/index.node`,
+ * `out/native/`, or `target/{debug,release}` so stale ordinary or debug artifacts
+ * can never enter `Quill Sync Test.app`.
+ */
+export function resolveSyncTestNativeBundleSources(
+  projectDir: string,
+  electronPlatformName: string,
+  arch: Arch | "arm64" | "x64",
+  options: {
+    allowTestDictFallback?: boolean;
+    envRustTarget?: string;
+  } = {},
+): NativeBundleSources {
+  if (electronPlatformName !== "darwin") {
+    throw new Error(
+      `Quill Sync Test packaging is macOS-only (got ${electronPlatformName})`,
+    );
+  }
+  const spec = resolvePackagingTarget(electronPlatformName, arch, options.envRustTarget);
+  const nativeStageDir = path.join(projectDir, "out-sync-test", "native", spec.rustTarget);
 
+  const nodeAddon = path.join(nativeStageDir, "index.node");
+  if (!fs.existsSync(nodeAddon)) {
+    throw new Error(
+      `Missing isolated sync-test quill-node addon at ${nodeAddon}`,
+    );
+  }
+  assertBinaryArch(nodeAddon, spec.expectedBinaryArch);
+  assertBinaryBuildVariant(nodeAddon, "macos_sync_test");
+
+  const mcpBinary = path.join(nativeStageDir, spec.mcpBinaryName);
+  if (!fs.existsSync(mcpBinary)) {
+    throw new Error(
+      `Missing isolated sync-test quill-mcp binary at ${mcpBinary}`,
+    );
+  }
+  assertBinaryArch(mcpBinary, spec.expectedBinaryArch);
+  assertBinaryBuildVariant(mcpBinary, "macos_sync_test");
+
+  const pdfiumLib = path.join(projectDir, spec.pdfiumRelativePath);
+  if (!fs.existsSync(pdfiumLib)) {
+    throw new Error(
+      `Missing target-arch pdfium library for ${spec.rustTarget} at ${pdfiumLib}`,
+    );
+  }
+  assertBinaryArch(pdfiumLib, spec.expectedBinaryArch);
+
+  const dictCandidates = [
+    path.join(projectDir, "crates", "quill-core", "resources", "dict.db"),
+  ];
+  if (options.allowTestDictFallback ?? true) {
+    dictCandidates.push(
+      path.join(projectDir, "crates", "quill-core", "resources", "dict-test.db"),
+    );
+  }
+  const dictDb = firstExisting(dictCandidates);
+  if (!dictDb) {
+    throw new Error(
+      `Missing built-in dictionary database (checked ${dictCandidates.join(", ")})`,
+    );
+  }
+
+  return {
+    spec,
+    nodeAddon,
+    mcpBinary,
+    pdfiumLib,
+    dictDb,
+  };
+}
+
+function copyStagedNativeResources(resourcesDir: string, sources: NativeBundleSources): void {
   const nodeDest = path.join(resourcesDir, "quill-node", "index.node");
   fs.mkdirSync(path.dirname(nodeDest), { recursive: true });
   fs.copyFileSync(sources.nodeAddon, nodeDest);
@@ -276,4 +410,52 @@ export async function stageNativeResourcesIntoPack(context: AfterPackContext): P
 
   const dictDest = path.join(resourcesDir, "dict.db");
   fs.copyFileSync(sources.dictDb, dictDest);
+}
+
+export async function stageNativeResourcesIntoPack(context: AfterPackContext): Promise<void> {
+  const projectDir = context.packager.projectDir;
+  const mainEntry = path.join(projectDir, "out", "main", "index.js");
+  if (fs.existsSync(mainEntry)) {
+    assertMainBundleContentVariant(fs.readFileSync(mainEntry, "utf8"), "standard", mainEntry);
+  }
+  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
+  const sources = resolveNativeBundleSources(
+    projectDir,
+    context.electronPlatformName,
+    context.arch,
+    {
+      allowDebugFallback: process.env.QUILL_PACK_ALLOW_DEBUG === "1",
+      envRustTarget: process.env.QUILL_RUST_TARGET,
+      cargoTargetDir: process.env.CARGO_TARGET_DIR,
+      verifyBuildVariant: "standard",
+    },
+  );
+  copyStagedNativeResources(resourcesDir, sources);
+}
+
+export async function stageSyncTestNativeResourcesIntoPack(
+  context: AfterPackContext,
+): Promise<void> {
+  const projectDir = context.packager.projectDir;
+  const mainEntry = path.join(projectDir, "out-sync-test", "main", "index.js");
+  if (!fs.existsSync(mainEntry)) {
+    throw new Error(`Missing sync-test Electron main bundle at ${mainEntry}`);
+  }
+  assertMainBundleContentVariant(
+    fs.readFileSync(mainEntry, "utf8"),
+    "macos_sync_test",
+    mainEntry,
+  );
+
+  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
+  const sources = resolveSyncTestNativeBundleSources(
+    projectDir,
+    context.electronPlatformName,
+    context.arch,
+    {
+      allowTestDictFallback: true,
+      envRustTarget: process.env.QUILL_RUST_TARGET,
+    },
+  );
+  copyStagedNativeResources(resourcesDir, sources);
 }
