@@ -1,6 +1,6 @@
 # Privacy Policy
 
-*Last updated: December 28, 2026*
+*Last updated: December 29, 2026*
 
 ## Overview
 
@@ -12,13 +12,18 @@ By default, Quill stores your library, books, covers, highlights, bookmarks, ann
 
 ## Optional Library Sync (`#370`)
 
-### Current availability and unverified pairings
+### Current availability, supported platforms, and known limitations
 
-In current desktop builds on `main` — including ordinary builds, public `nightly` builds, development builds, and all Windows builds — optional cloud sync is **locked off** (`MAC_REAL_ICLOUD_QUALIFIED = false`) and makes zero cloud network or container calls. Live signed Mac ↔ Mac iCloud sync remains **unverified** pending isolated two-Mac signed qualification, and live Mac ↔ iPhone v2 sync is qualified separately and also remains **unverified**. Windows stays local-only until Google Drive sync follows in a later release after iCloud ships.
+Optional v2 Library Sync is **off by default** on every platform so local reading stays the default.
+
+- **Signed regular Mac Nightly (`arm64` and `x64`, `com.wycstudios.quill`):** Open **Settings → Library Sync** to opt in. To stay local-only, leave Library Sync off (the unlinked state is preserved across updates and restarts with zero iCloud calls on unlinked startup) or click **Disconnect** at any time to keep local books, edits, and history while stopping sync and leaving remote iCloud files untouched. Once linked, launching Mac Nightly automatically resumes background sync and can publish local edits made offline or while on a disabled build until you disconnect.
+- **Stable releases, RC builds, ordinary developer/unsigned builds, and all Windows builds (including Windows Nightly):** Remain **local-only** with `MAC_REAL_ICLOUD_QUALIFIED = false`, no Library Sync UI, and zero cloud sync network or container calls. Windows stays local-only until Google Drive sync follows in a later release after iCloud ships.
+- **Known qualification limits:** Prior signed two-Mac testing (`#391`) proved a scoped normal round trip and online PDF position-conflict resolution only in `#391`'s separate test environment. Full signed qualification in the regular `iCloud.com.wycstudios.quill` container — including signed offline conflicts, interrupted transfers, account switching, and signed legacy recovery — remains open on `#370`. Live **Mac ↔ iPhone v2** sync is qualified separately and remains **unverified**.
+- **Shared local library when switching between Nightly and same-schema `2.0.0` builds:** Mac Nightly (`2.0.0-nightly`) and same-schema `2.0.0` builds share `~/Library/Application Support/com.wycstudios.quill` (schema 018). Automated/simulated tests (not yet live signed runs) verify that if you stay unlinked, switching between same-schema `2.0.0` builds remains local-only with zero sync traffic; if you linked a library in Mac Nightly and later install a sync-locked same-schema `2.0.0` build, the disabled build pauses all sync traffic and hides Settings → Library Sync connection controls (retained local conflict prompts can still appear if unresolved conflicts exist from an earlier linked session) without discarding local data, pending uploads/downloads, consent, or bindings, and continues capturing local desktop and `quill-mcp` edits into local sync history. While on a sync-locked `2.0.0` build, pending uploads and downloads do not transfer and undownloaded cloud-only books remain unavailable locally until you return to Mac Nightly, which automatically resumes an active matching binding and can publish changes made while on the disabled build unless you disconnected first. Downgrading from `2.0.0-nightly` (schema 018) to pre-`2.0.0` `1.x` (`v1.3.4`, schema 014) is **not** a supported rollback because `1.x` does not update v2 sync history or understand `2.0.0` storage formats.
 
 ### Provider-managed storage (no Quill end-to-end encryption)
 
-When optional v2 Library Sync is enabled on a future qualified Mac build (and later Google Drive), Quill stores library objects directly in your own cloud storage provider (your Apple iCloud Drive ubiquity container `iCloud.com.wycstudios.quill` under `Documents/v2/libraries/<library-id>/`, and later your Google Drive) under `protection_mode = "provider_managed"`.
+When optional v2 Library Sync is enabled (currently opt-in on signed regular Mac Nightly builds, and later qualified Mac releases and Google Drive), Quill stores library objects directly in your own cloud storage provider (your Apple iCloud Drive ubiquity container `iCloud.com.wycstudios.quill` under `Documents/v2/libraries/<library-id>/`, and later your Google Drive) under `protection_mode = "provider_managed"`.
 
 **Quill does not encrypt your books, covers, notes, highlights, bookmarks, vocabulary, collections, or chats before uploading them.** There is no Quill-managed encryption key, no Quill key recovery, and no Quill end-to-end encryption claim. Synced library objects rely solely on your chosen cloud storage provider's transport and storage protections.
 
@@ -56,9 +61,9 @@ Each writer publishes numbered immutable manifests referencing reusable domain c
 
 ### Legacy upgrade warning, recovery, and destination isolation
 
-Before replacing an older Mac build that has legacy iCloud Sync enabled in Settings (such as `v1.3.4` or an earlier pre-`#370` M1 nightly) with a current local-only desktop build, open that older build, turn off iCloud Sync, wait for the local copy-back to finish, and verify a book opens before replacing the app. Until signed legacy recovery passes qualification, current local-only builds open only local app data and do not automatically copy legacy files back from iCloud Drive.
+Before replacing an older Mac build that has legacy iCloud Sync enabled in Settings (such as `v1.3.4` or an earlier pre-`#370` M1 nightly) with a `2.0.0` stable or Nightly desktop build, open that older build, turn off legacy iCloud Sync, wait for the local copy-back to finish, and verify a book opens before replacing the app. Unlinked desktop builds open only local app data and do not automatically copy legacy files back from iCloud Drive, and signed production-container legacy recovery qualification remains open.
 
-On future qualified builds, legacy iCloud recovery inspects older iCloud data read-only, leaves legacy originals untouched, and offers either a one-time **local-only copy-back** (sync off, zero cloud writes) or an opt-in upgrade into a new `v2` library with a verified local rollback backup. Rollback refuses to run if newer local edits have occurred since recovery so recent work is not overwritten.
+When enabled (currently opt-in in signed Mac Nightly builds), legacy iCloud recovery inspects older iCloud data read-only only after explicit user action, leaves legacy originals untouched, and offers either a one-time **local-only copy-back** (sync off, zero cloud writes, no upload consent) or an opt-in upgrade into a new `v2` library with a verified local rollback backup. Rollback refuses to run if newer local edits have occurred since recovery so recent work is not overwritten.
 
 Each Quill library binds to at most one active cloud destination `(provider, account_id, library_id)`. Local sync history, tombstones, pending revisions, and migration baselines stay bound to that destination. If you disconnect and point Quill at a different Apple Account or a different library while non-local sync history is retained (even with zero pending edits or a matching `library_id`), Quill blocks the switch before writing anything so foreign accounts never receive or mix another library's history. You can reconnect your original account and library with fresh unchecked consent or remain local-only. Disconnecting stops background sync, keeps all local books, edits, and history intact, and leaves cloud files untouched.
 
@@ -74,7 +79,7 @@ Quill does not collect analytics, usage data, or telemetry. There are no third-p
 
 ## Data Deletion
 
-You can delete any of your local data at any time from within the app — highlights, bookmarks, vocabulary, chat history, and imported books can all be removed from their respective screens. If optional Library Sync is enabled in a future qualified build, deleting an item removes it from active views across connected devices unless an unseen concurrent edit on another device triggers Keep/Delete survival (keeping the edited item and its parent visible until you explicitly resolve the conflict), while retaining causal deletion markers and (in the first release) shared cloud blobs as described under Storage retention above; disconnecting leaves existing remote iCloud files untouched so you can manage or delete them directly in iCloud Drive.
+You can delete any of your local data at any time from within the app — highlights, bookmarks, vocabulary, chat history, and imported books can all be removed from their respective screens. If optional Library Sync is enabled (currently opt-in in signed Mac Nightly builds), deleting an item removes it from active views across connected devices unless an unseen concurrent edit on another device triggers Keep/Delete survival (keeping the edited item and its parent visible until you explicitly resolve the conflict), while retaining causal deletion markers and (in the first release) shared cloud blobs as described under Storage retention above; disconnecting leaves existing remote iCloud files untouched so you can manage or delete them directly in iCloud Drive.
 
 ## Contact
 

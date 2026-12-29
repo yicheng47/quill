@@ -15,6 +15,12 @@ sync-local-test-backend = []
 # container `iCloud.com.wycstudios.quill.test`). Never enabled in ordinary
 # releases, nightlies, development builds, CI defaults, or Windows.
 macos-sync-test-app = []
+# Narrowly scoped build-time opt-in ONLY for the signed regular macOS Nightly
+# pipeline ("Quill.app", bundle ID `com.wycstudios.quill`, iCloud container
+# `iCloud.com.wycstudios.quill`, signed `-nightly.<stamp>` bundle version).
+# Never enabled in stable releases, RC builds, development builds, unsigned
+# builds, CI defaults, or Windows. `MAC_REAL_ICLOUD_QUALIFIED` stays `false`.
+macos-nightly-icloud = []
 
 [dependencies]
 log = "0.4"

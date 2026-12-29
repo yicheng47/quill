@@ -1017,6 +1017,96 @@ pub fn disconnect_destination(db: &Db, token: &BindingToken) -> DurablePublishRe
     Ok(())
 }
 
+/// Disconnect a destination that the active worker already paused
+/// (`PausedAccountMismatch` or `PausedUnsupported`) when no active destination
+/// has superseded it. Fails closed with `StaleBinding` if any destination is
+/// active or if this destination row has a different status or older epoch.
+pub(crate) fn disconnect_paused_destination(
+    db: &Db,
+    token: &BindingToken,
+) -> DurablePublishResult<()> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut conn = db
+        .conn
+        .lock()
+        .map_err(|e| AppError::Other(format!("db conn mutex: {e}")))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_publication_schema_ready_on(&tx)?;
+
+    if load_active_destination_on(&tx)?.is_some() {
+        return Err(DurablePublishError::StaleBinding {
+            reason: "cannot disconnect paused destination while an active destination exists"
+                .to_string(),
+        });
+    }
+
+    let Some(row) = load_destination_on(&tx, &token.destination)? else {
+        return Err(DurablePublishError::StaleBinding {
+            reason: "destination does not exist".to_string(),
+        });
+    };
+    if row.is_active || row.binding_epoch < token.binding_epoch {
+        return Err(DurablePublishError::StaleBinding {
+            reason: "paused destination state superseded or invalid".to_string(),
+        });
+    }
+    if row.status == DestinationStatus::Disconnected {
+        tx.commit()?;
+        return Ok(());
+    }
+    if !matches!(
+        row.status,
+        DestinationStatus::PausedAccountMismatch | DestinationStatus::PausedUnsupported
+    ) {
+        return Err(DurablePublishError::StaleBinding {
+            reason: format!(
+                "destination status {:?} cannot be disconnected as paused",
+                row.status
+            ),
+        });
+    }
+    if token.binding_epoch.checked_add(1) != Some(row.binding_epoch) {
+        return Err(DurablePublishError::StaleBinding {
+            reason: format!(
+                "paused destination epoch {} does not match immediate pause from token epoch {}",
+                row.binding_epoch, token.binding_epoch
+            ),
+        });
+    }
+
+    let next_epoch = row
+        .binding_epoch
+        .checked_add(1)
+        .ok_or_else(|| DurablePublishError::CorruptState("binding_epoch overflow".into()))?;
+    tx.execute(
+        "UPDATE sync_destinations
+         SET binding_epoch = ?1, status = 'disconnected', is_active = 0,
+             pause_reason = NULL, updated_at = ?2
+         WHERE provider = ?3 AND account_id = ?4 AND library_id = ?5
+           AND is_active = 0 AND binding_epoch = ?6",
+        params![
+            next_epoch as i64,
+            now,
+            row.destination.provider,
+            row.destination.account_id,
+            row.destination.library_id.as_str(),
+            row.binding_epoch as i64,
+        ],
+    )?;
+
+    if let Some(local) = load_local_state_opt_on(&tx)? {
+        if local.capture_state == CaptureState::Active {
+            tx.execute(
+                "UPDATE sync_local_state SET capture_state = 'disconnected', updated_at = ?1 WHERE id = 1",
+                params![now],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 /// Explicitly discard a purely local, never-submitted staged generation on a
 /// paused or disconnected destination (recording an `'abandoned'` receipt so
 /// its generation number is never reused and removing only its owned pins)

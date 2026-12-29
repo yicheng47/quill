@@ -4,8 +4,10 @@ import fs from "node:fs";
 import { app, nativeImage, powerMonitor, protocol } from "electron";
 import {
   APP_BUILD_IDENTITY,
+  COMPILED_MAIN_BUNDLE_MARKER,
   readMacBundleIdentifierFromExecPath,
   resolveChromiumUserDataDirName,
+  validateNightlyIcloudHostEnvironment,
   validateSyncTestHostEnvironment,
 } from "./buildIdentity";
 import {
@@ -37,8 +39,21 @@ const isDev = !app.isPackaged;
 const icloudProbeMode = isIcloudProbeMode(process.argv);
 
 function assertRuntimeStartupIsolation(): void {
+  if (!COMPILED_MAIN_BUNDLE_MARKER.includes(`variant=${APP_BUILD_IDENTITY.variant};`)) {
+    throw new Error("Compiled main bundle identity marker mismatch");
+  }
   // Always verifies compiled-in Electron identity matches quill-node native identity.
   getNativeBuildIdentity();
+  if (APP_BUILD_IDENTITY.isNightlyIcloud) {
+    validateNightlyIcloudHostEnvironment({
+      identity: APP_BUILD_IDENTITY,
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      appName: app.getName(),
+      bundleIdentifier: readMacBundleIdentifierFromExecPath(process.execPath),
+    });
+    return;
+  }
   if (!APP_BUILD_IDENTITY.isSyncTestApp) {
     return;
   }
@@ -66,7 +81,7 @@ if (icloudProbeMode) {
     expectedContainerId: APP_BUILD_IDENTITY.icloudContainerId,
     preflight: () => {
       getNativeBuildIdentity();
-      if (APP_BUILD_IDENTITY.isSyncTestApp && !isDev) {
+      if ((APP_BUILD_IDENTITY.isSyncTestApp || APP_BUILD_IDENTITY.isNightlyIcloud) && !isDev) {
         assertRuntimeStartupIsolation();
       }
     },

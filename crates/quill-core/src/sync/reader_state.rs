@@ -529,6 +529,7 @@ fn classify_book_and_cover_availability(
     cover_path: Option<&str>,
     sync_book: Option<&BookRecord>,
     active_dest: Option<&DestinationKey>,
+    controls_enabled: bool,
     worker_state: WorkerState,
     worker_err: Option<&str>,
     strict_verify_result: Option<Result<(), &'static str>>,
@@ -542,6 +543,10 @@ fn classify_book_and_cover_availability(
         "ready".to_string()
     } else if sync_book.and_then(|b| b.cover_ref.as_ref()).is_none() {
         "none".to_string()
+    } else if !controls_enabled {
+        // Sync controls are disabled in this build (e.g., returning from a linked
+        // Nightly to a sync-locked stable build): never spin "downloading" forever.
+        "missing".to_string()
     } else if let Some(ref cq) = cover_queue {
         match cq.status {
             DownloadStatus::Pending | DownloadStatus::InProgress => "downloading".to_string(),
@@ -572,7 +577,15 @@ fn classify_book_and_cover_availability(
 
     // A locally verified book with no active replacement queue item is ALWAYS
     // ready for offline reading regardless of sync/network/low-space/disconnect.
-    if file_ok && book_queue.is_none() {
+    // On a sync-disabled build (e.g. a same-schema stable build opening a
+    // library that was linked in Nightly), no worker exists to clear a retained
+    // download row left behind after an interrupted atomic rename before SQLite
+    // commit, so honor a strict SHA-256 verification hit while keeping the fast
+    // length-only check conservative and preserving the queue row.
+    if file_ok
+        && (book_queue.is_none()
+            || (!controls_enabled && matches!(strict_verify_result, Some(Ok(())))))
+    {
         return AvailabilityEval {
             book_availability: "ready".to_string(),
             cover_availability,
@@ -582,27 +595,29 @@ fn classify_book_and_cover_availability(
 
     // Corrupt local bytes must NEVER be opened or treated as deleted.
     if file_corrupt_or_wrong_len {
-        if let Some(ref bq) = book_queue {
-            if matches!(bq.status, DownloadStatus::Pending | DownloadStatus::InProgress) {
-                if worker_err == Some("low_disk_space") {
+        if controls_enabled {
+            if let Some(ref bq) = book_queue {
+                if matches!(bq.status, DownloadStatus::Pending | DownloadStatus::InProgress) {
+                    if worker_err == Some("low_disk_space") {
+                        return AvailabilityEval {
+                            book_availability: "low_space".to_string(),
+                            cover_availability,
+                            error_code: Some("low_disk_space".to_string()),
+                        };
+                    }
+                    if worker_err == Some("offline") {
+                        return AvailabilityEval {
+                            book_availability: "offline".to_string(),
+                            cover_availability,
+                            error_code: Some("offline".to_string()),
+                        };
+                    }
                     return AvailabilityEval {
-                        book_availability: "low_space".to_string(),
+                        book_availability: "downloading".to_string(),
                         cover_availability,
-                        error_code: Some("low_disk_space".to_string()),
+                        error_code: None,
                     };
                 }
-                if worker_err == Some("offline") {
-                    return AvailabilityEval {
-                        book_availability: "offline".to_string(),
-                        cover_availability,
-                        error_code: Some("offline".to_string()),
-                    };
-                }
-                return AvailabilityEval {
-                    book_availability: "downloading".to_string(),
-                    cover_availability,
-                    error_code: None,
-                };
             }
         }
         return AvailabilityEval {
@@ -621,7 +636,7 @@ fn classify_book_and_cover_availability(
         };
     }
 
-    if active_dest.is_none() {
+    if active_dest.is_none() || !controls_enabled {
         return AvailabilityEval {
             book_availability: "disconnected".to_string(),
             cover_availability,
@@ -2054,6 +2069,7 @@ pub fn get_book_sync_states(
             cover_path.as_deref(),
             sync_book.as_ref(),
             active_dest.as_ref(),
+            core.sync_controller.is_controls_enabled(),
             worker_status.state,
             worker_status.last_error_code.as_deref(),
             None,
@@ -2316,6 +2332,7 @@ pub fn open_reading_session(core: &Core, book_id: &str) -> AppResult<OpenReading
             cover_path.as_deref(),
             sync_book.as_ref(),
             active_dest.as_ref(),
+            core.sync_controller.is_controls_enabled(),
             worker_status.state,
             worker_status.last_error_code.as_deref(),
             Some(strict_verify),

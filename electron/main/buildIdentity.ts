@@ -9,11 +9,12 @@ declare const __QUILL_EXPECTED_BUNDLE_ID__: string | undefined;
 declare const __QUILL_EXPECTED_ICLOUD_CONTAINER_ID__: string | undefined;
 declare const __QUILL_EXPECTED_TEAM_ID__: string | undefined;
 
-export type AppBuildVariant = "standard" | "macos_sync_test";
+export type AppBuildVariant = "standard" | "macos_nightly_icloud" | "macos_sync_test";
 
 export interface AppBuildIdentity {
   readonly variant: AppBuildVariant;
   readonly isSyncTestApp: boolean;
+  readonly isNightlyIcloud: boolean;
   readonly productName: string;
   readonly bundleId: string;
   readonly devBundleId: string;
@@ -31,6 +32,7 @@ export interface NativeBuildIdentity {
   teamId: string;
   applicationIdentifier: string;
   isSyncTestApp: boolean;
+  isNightlyIcloud: boolean;
 }
 
 export interface NativeHostVerification {
@@ -53,6 +55,19 @@ export const SYNC_TEST_PRODUCT_NAME = "Quill Sync Test";
 export const STANDARD_BUILD_IDENTITY: AppBuildIdentity = Object.freeze({
   variant: "standard",
   isSyncTestApp: false,
+  isNightlyIcloud: false,
+  productName: PROD_PRODUCT_NAME,
+  bundleId: PROD_BUNDLE_ID,
+  devBundleId: DEV_BUNDLE_ID,
+  icloudContainerId: PROD_ICLOUD_CONTAINER_ID,
+  teamId: APPLE_TEAM_ID,
+  applicationIdentifier: `${APPLE_TEAM_ID}.${PROD_BUNDLE_ID}`,
+});
+
+export const MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY: AppBuildIdentity = Object.freeze({
+  variant: "macos_nightly_icloud",
+  isSyncTestApp: false,
+  isNightlyIcloud: true,
   productName: PROD_PRODUCT_NAME,
   bundleId: PROD_BUNDLE_ID,
   devBundleId: DEV_BUNDLE_ID,
@@ -64,6 +79,7 @@ export const STANDARD_BUILD_IDENTITY: AppBuildIdentity = Object.freeze({
 export const MACOS_SYNC_TEST_BUILD_IDENTITY: AppBuildIdentity = Object.freeze({
   variant: "macos_sync_test",
   isSyncTestApp: true,
+  isNightlyIcloud: false,
   productName: SYNC_TEST_PRODUCT_NAME,
   bundleId: SYNC_TEST_BUNDLE_ID,
   devBundleId: SYNC_TEST_DEV_BUNDLE_ID,
@@ -72,9 +88,18 @@ export const MACOS_SYNC_TEST_BUILD_IDENTITY: AppBuildIdentity = Object.freeze({
   applicationIdentifier: `${APPLE_TEAM_ID}.${SYNC_TEST_BUNDLE_ID}`,
 });
 
+const COMPILED_VARIANT_TAG =
+  typeof __QUILL_APP_VARIANT__ !== "undefined" ? __QUILL_APP_VARIANT__ : "standard";
+
+export const COMPILED_MAIN_BUNDLE_MARKER =
+  COMPILED_VARIANT_TAG === "macos_sync_test"
+    ? "QUILL_MAIN_BUNDLE_V1:variant=macos_sync_test;bundle_id=com.wycstudios.quill.test"
+    : COMPILED_VARIANT_TAG === "macos_nightly_icloud"
+      ? "QUILL_MAIN_BUNDLE_V1:variant=macos_nightly_icloud;bundle_id=com.wycstudios.quill"
+      : "QUILL_MAIN_BUNDLE_V1:variant=standard;bundle_id=com.wycstudios.quill";
+
 function resolveCompiledBuildIdentity(): AppBuildIdentity {
-  const variant =
-    typeof __QUILL_APP_VARIANT__ !== "undefined" ? __QUILL_APP_VARIANT__ : "standard";
+  const variant = COMPILED_VARIANT_TAG;
   if (variant === "macos_sync_test") {
     const productName =
       typeof __QUILL_EXPECTED_PRODUCT_NAME__ !== "undefined"
@@ -101,6 +126,33 @@ function resolveCompiledBuildIdentity(): AppBuildIdentity {
       throw new Error("Inconsistent compile-time identity for macos_sync_test build");
     }
     return MACOS_SYNC_TEST_BUILD_IDENTITY;
+  }
+  if (variant === "macos_nightly_icloud") {
+    const productName =
+      typeof __QUILL_EXPECTED_PRODUCT_NAME__ !== "undefined"
+        ? __QUILL_EXPECTED_PRODUCT_NAME__
+        : PROD_PRODUCT_NAME;
+    const bundleId =
+      typeof __QUILL_EXPECTED_BUNDLE_ID__ !== "undefined"
+        ? __QUILL_EXPECTED_BUNDLE_ID__
+        : PROD_BUNDLE_ID;
+    const icloudContainerId =
+      typeof __QUILL_EXPECTED_ICLOUD_CONTAINER_ID__ !== "undefined"
+        ? __QUILL_EXPECTED_ICLOUD_CONTAINER_ID__
+        : PROD_ICLOUD_CONTAINER_ID;
+    const teamId =
+      typeof __QUILL_EXPECTED_TEAM_ID__ !== "undefined"
+        ? __QUILL_EXPECTED_TEAM_ID__
+        : APPLE_TEAM_ID;
+    if (
+      productName !== PROD_PRODUCT_NAME ||
+      bundleId !== PROD_BUNDLE_ID ||
+      icloudContainerId !== PROD_ICLOUD_CONTAINER_ID ||
+      teamId !== APPLE_TEAM_ID
+    ) {
+      throw new Error("Inconsistent compile-time identity for macos_nightly_icloud build");
+    }
+    return MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY;
   }
   if (variant !== "standard") {
     throw new Error(`Unsupported compile-time Quill build variant: ${variant}`);
@@ -134,6 +186,16 @@ export function validateAddonBuildIdentity(
       `Native addon sync-test flag mismatch: expected ${String(expected.isSyncTestApp)}, got ${String(actual.isSyncTestApp)}`,
     );
   }
+  if (Boolean(actual.isNightlyIcloud) !== expected.isNightlyIcloud) {
+    throw new Error(
+      `Native addon nightly-icloud flag mismatch: expected ${String(expected.isNightlyIcloud)}, got ${String(actual.isNightlyIcloud)}`,
+    );
+  }
+  if (actual.productName !== expected.productName) {
+    throw new Error(
+      `Native addon productName mismatch: expected ${expected.productName}, got ${actual.productName}`,
+    );
+  }
   if (actual.bundleId !== expected.bundleId) {
     throw new Error(
       `Native addon bundleId mismatch: expected ${expected.bundleId}, got ${actual.bundleId}`,
@@ -154,6 +216,13 @@ export function validateAddonBuildIdentity(
     (actual.bundleId === PROD_BUNDLE_ID || actual.icloudContainerId === PROD_ICLOUD_CONTAINER_ID)
   ) {
     throw new Error("Quill Sync Test refused production native identity");
+  }
+  if (
+    !expected.isSyncTestApp &&
+    (actual.bundleId === SYNC_TEST_BUNDLE_ID ||
+      actual.icloudContainerId === SYNC_TEST_ICLOUD_CONTAINER_ID)
+  ) {
+    throw new Error("Standard/Nightly Quill refused sync-test native identity");
   }
 }
 
@@ -231,6 +300,46 @@ function rejectSymlinkIfPresent(targetPath: string, label: string): void {
   }
   if (stat.isSymbolicLink()) {
     throw new Error(`Quill Sync Test refused symlinked ${label}`);
+  }
+}
+
+export interface ValidateNightlyIcloudHostInput {
+  identity: AppBuildIdentity;
+  isPackaged: boolean;
+  platform: NodeJS.Platform;
+  appName: string;
+  bundleIdentifier: string | null;
+}
+
+/**
+ * Fail closed before creating `userData`, logs, or opening SQLite whenever a
+ * `macos_nightly_icloud` build runs on non-macOS, in unpackaged/dev mode, or
+ * inside a bundle whose product name or bundle ID does not match standard Quill.
+ * Signature, entitlement, provisioning profile, and `-nightly.` version checks
+ * are enforced natively in `quill-core` so unsigned/mis-entitled bundles remain
+ * strictly local-only without losing access to local reading.
+ */
+export function validateNightlyIcloudHostEnvironment(
+  input: ValidateNightlyIcloudHostInput,
+): void {
+  if (!input.identity.isNightlyIcloud) {
+    return;
+  }
+  if (input.platform !== "darwin") {
+    throw new Error("Quill Mac Nightly iCloud build is supported on macOS only");
+  }
+  if (!input.isPackaged) {
+    throw new Error("Quill Mac Nightly iCloud build refuses development/unpackaged execution");
+  }
+  if (input.appName !== PROD_PRODUCT_NAME) {
+    throw new Error(
+      `Quill Mac Nightly iCloud product name mismatch: expected ${PROD_PRODUCT_NAME}, got ${input.appName}`,
+    );
+  }
+  if (input.bundleIdentifier !== PROD_BUNDLE_ID) {
+    throw new Error(
+      `Quill Mac Nightly iCloud bundle identifier mismatch: expected ${PROD_BUNDLE_ID}, got ${input.bundleIdentifier ?? "missing"}`,
+    );
   }
 }
 

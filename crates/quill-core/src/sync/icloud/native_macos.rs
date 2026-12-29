@@ -56,9 +56,10 @@ use objc2_foundation::{
     NSURLUbiquitousItemUploadingErrorKey, NSUbiquityIdentityDidChangeNotification, NSURL,
 };
 
-use crate::paths::{ACTIVE_BUILD_IDENTITY, APPLE_TEAM_ID, PROD_ICLOUD_CONTAINER_ID, PROD_IDENTIFIER, SYNC_TEST_IDENTIFIER};
-#[cfg(test)]
-use crate::paths::SYNC_TEST_ICLOUD_CONTAINER_ID;
+use crate::paths::{
+    ACTIVE_BUILD_IDENTITY, APPLE_TEAM_ID, PROD_ICLOUD_CONTAINER_ID, PROD_IDENTIFIER,
+    SYNC_TEST_ICLOUD_CONTAINER_ID, SYNC_TEST_IDENTIFIER,
+};
 use crate::sync::icloud_probe::{
     is_expected_container_url_path, is_expected_mac_bundle, is_off_main_thread,
     EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
@@ -413,17 +414,70 @@ pub(crate) fn validate_provisioning_profile_plist_bytes(
     })
 }
 
+/// Strictly validate a macOS Nightly `CFBundleShortVersionString` matching
+/// `.github/workflows/nightly.yml` and `resolveMacBundleVersion`:
+/// `<major>.<minor>.<patch>-nightly.<12-digit UTC stamp>`.
+#[cfg(any(feature = "macos-nightly-icloud", test))]
+pub(crate) fn is_valid_nightly_short_version(version: &str) -> bool {
+    let Some((base, stamp)) = version.split_once("-nightly.") else {
+        return false;
+    };
+    let mut base_parts = base.split('.');
+    let (Some(major), Some(minor), Some(patch), None) = (
+        base_parts.next(),
+        base_parts.next(),
+        base_parts.next(),
+        base_parts.next(),
+    ) else {
+        return false;
+    };
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    all_digits(major)
+        && all_digits(minor)
+        && all_digits(patch)
+        && stamp.len() == 12
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(any(feature = "macos-nightly-icloud", test))]
+pub(crate) fn validate_nightly_info_dict(
+    info_dict: &NSDictionary<NSString, AnyObject>,
+) -> Result<(), &'static str> {
+    let key = NSString::from_str("CFBundleShortVersionString");
+    let Some(short_version) = info_dict
+        .objectForKey(&key)
+        .and_then(|o| o.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+    else {
+        return Err("nightly_version_missing");
+    };
+    if !is_valid_nightly_short_version(&short_version) {
+        return Err("nightly_version_mismatch");
+    }
+    Ok(())
+}
+
 /// Verify at runtime that the active macOS host is the signed bundle matching
 /// the compile-time build identity (`EXPECTED_MAC_BUNDLE_ID`, `APPLE_TEAM_ID`),
 /// carrying the exact scoped restricted iCloud entitlements for
 /// `ICLOUD_CONTAINER_ID` AND a valid non-symlink embedded provisioning profile
 /// matching the exact same application ID, team, and container lists.
+///
+/// When compiled with `macos-nightly-icloud`, additionally requires that the
+/// code-signature-sealed `Info.plist` `CFBundleShortVersionString` is a strict
+/// Nightly version string (`<major>.<minor>.<patch>-nightly.<12 digits>`).
 pub fn verify_signed_mac_host_bundle() -> Result<(), &'static str> {
     if ACTIVE_BUILD_IDENTITY.is_sync_test_app
         && (EXPECTED_MAC_BUNDLE_ID == PROD_IDENTIFIER
             || ICLOUD_CONTAINER_ID == PROD_ICLOUD_CONTAINER_ID)
     {
         return Err("sync_test_production_identity_forbidden");
+    }
+    if !ACTIVE_BUILD_IDENTITY.is_sync_test_app
+        && (EXPECTED_MAC_BUNDLE_ID == SYNC_TEST_IDENTIFIER
+            || ICLOUD_CONTAINER_ID == SYNC_TEST_ICLOUD_CONTAINER_ID)
+    {
+        return Err("standard_sync_test_identity_forbidden");
     }
     if !is_expected_mac_bundle() {
         return Err("bundle_identifier_mismatch");
@@ -516,6 +570,14 @@ pub fn verify_signed_mac_host_bundle() -> Result<(), &'static str> {
             ICLOUD_CONTAINER_ID,
             now_epoch_secs,
         )?;
+
+        #[cfg(feature = "macos-nightly-icloud")]
+        {
+            let Some(bundle_info) = NSBundle::mainBundle().infoDictionary() else {
+                return Err("bundle_info_missing");
+            };
+            validate_nightly_info_dict(&bundle_info)?;
+        }
 
         Ok(())
     })
@@ -2105,5 +2167,164 @@ mod tests {
 
         assert_eq!(decode_cms_content(b""), Err("profile_empty"));
         assert!(decode_cms_content(b"not-valid-cms-bytes").is_err());
+    }
+
+    #[test]
+    fn nightly_short_version_validator_accepts_strict_nightly_and_rejects_stable_rc_and_malformed() {
+        assert!(is_valid_nightly_short_version("2.0.0-nightly.202612290830"));
+        assert!(is_valid_nightly_short_version("2.1.14-nightly.202701012359"));
+
+        for rejected in [
+            "",
+            "2.0.0",
+            "2.0.0-rc.1",
+            "2.0.0-beta.1",
+            "2.0.0-nightly",
+            "2.0.0-nightly.",
+            "2.0.0-nightly.20261229",
+            "2.0.0-nightly.2026122908301",
+            "2.0.0-nightly.20261229083a",
+            "2.0-nightly.202612290830",
+            "v2.0.0-nightly.202612290830",
+            "2.0.0-rc.1-nightly.202612290830",
+            "2.0.0-nightly.202612290830-extra",
+        ] {
+            assert!(
+                !is_valid_nightly_short_version(rejected),
+                "expected {rejected:?} to be rejected as a nightly version"
+            );
+        }
+    }
+
+    #[test]
+    fn nightly_info_dict_validator_enforces_signed_bundle_short_version() {
+        fn parse_info_dict(xml: &str) -> Retained<NSDictionary<NSString, AnyObject>> {
+            let ns_data = NSData::with_bytes(xml.as_bytes());
+            let data_ptr = (&*ns_data as *const NSData).cast::<std::ffi::c_void>();
+            let mut cf_err: *const std::ffi::c_void = std::ptr::null();
+            let plist_ptr = unsafe {
+                CFPropertyListCreateWithData(
+                    std::ptr::null(),
+                    data_ptr,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut cf_err,
+                )
+            };
+            let _err_guard = CfGuard(cf_err);
+            assert!(!plist_ptr.is_null());
+            unsafe { Retained::from_raw(plist_ptr as *mut NSDictionary<NSString, AnyObject>) }
+                .expect("retained info dict")
+        }
+
+        let nightly_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key><string>2.0.0-nightly.202612290830</string>
+</dict></plist>"#;
+        assert!(validate_nightly_info_dict(&parse_info_dict(nightly_plist)).is_ok());
+
+        let stable_plist = nightly_plist.replace("2.0.0-nightly.202612290830", "2.0.0");
+        assert_eq!(
+            validate_nightly_info_dict(&parse_info_dict(&stable_plist)),
+            Err("nightly_version_mismatch")
+        );
+
+        let rc_plist = nightly_plist.replace("2.0.0-nightly.202612290830", "2.0.0-rc.1");
+        assert_eq!(
+            validate_nightly_info_dict(&parse_info_dict(&rc_plist)),
+            Err("nightly_version_mismatch")
+        );
+
+        let missing_plist = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>"#;
+        assert_eq!(
+            validate_nightly_info_dict(&parse_info_dict(missing_plist)),
+            Err("nightly_version_missing")
+        );
+
+        let non_string_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key><integer>200</integer>
+</dict></plist>"#;
+        assert_eq!(
+            validate_nightly_info_dict(&parse_info_dict(non_string_plist)),
+            Err("nightly_version_missing")
+        );
+    }
+
+    #[test]
+    fn signed_entitlements_and_profile_validators_enforce_standard_nightly_production_identity() {
+        let now_2026 = 1_798_450_000.0;
+        let valid_prod_ent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.application-identifier</key><string>49B2V2W538.com.wycstudios.quill</string>
+  <key>com.apple.developer.team-identifier</key><string>49B2V2W538</string>
+  <key>com.apple.developer.icloud-services</key><array><string>CloudDocuments</string></array>
+  <key>com.apple.developer.icloud-container-identifiers</key><array><string>iCloud.com.wycstudios.quill</string></array>
+  <key>com.apple.developer.ubiquity-container-identifiers</key><array><string>iCloud.com.wycstudios.quill</string></array>
+  <key>com.apple.developer.icloud-container-environment</key><string>Production</string>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict></plist>"#;
+
+        assert!(validate_signed_entitlements_dict(
+            &parse_xml_plist_dict(valid_prod_ent),
+            PROD_IDENTIFIER,
+            APPLE_TEAM_ID,
+            PROD_ICLOUD_CONTAINER_ID
+        )
+        .is_ok());
+
+        // Test container in production/nightly entitlements must be rejected.
+        let test_container_ent = valid_prod_ent.replace(
+            "iCloud.com.wycstudios.quill",
+            "iCloud.com.wycstudios.quill.test",
+        );
+        assert_eq!(
+            validate_signed_entitlements_dict(
+                &parse_xml_plist_dict(&test_container_ent),
+                PROD_IDENTIFIER,
+                APPLE_TEAM_ID,
+                PROD_ICLOUD_CONTAINER_ID
+            ),
+            Err("entitlement_icloud_containers_mismatch")
+        );
+
+        let valid_prod_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>ExpirationDate</key><date>2028-01-01T00:00:00Z</date>
+  <key>Platform</key><array><string>OSX</string></array>
+  <key>DeveloperCertificates</key><array><data>AQID</data></array>
+  <key>Entitlements</key><dict>
+    <key>com.apple.application-identifier</key><string>49B2V2W538.com.wycstudios.quill</string>
+    <key>com.apple.developer.team-identifier</key><string>49B2V2W538</string>
+    <key>com.apple.developer.icloud-services</key><string>*</string>
+    <key>com.apple.developer.icloud-container-identifiers</key><array><string>iCloud.com.wycstudios.quill</string></array>
+    <key>com.apple.developer.ubiquity-container-identifiers</key><array><string>iCloud.com.wycstudios.quill</string></array>
+    <key>com.apple.developer.icloud-container-environment</key><string>Production</string>
+  </dict>
+</dict></plist>"#;
+
+        assert!(validate_provisioning_profile_plist_bytes(
+            valid_prod_profile.as_bytes(),
+            PROD_IDENTIFIER,
+            APPLE_TEAM_ID,
+            PROD_ICLOUD_CONTAINER_ID,
+            now_2026
+        )
+        .is_ok());
+
+        let sync_test_profile = valid_prod_profile
+            .replace("com.wycstudios.quill", "com.wycstudios.quill.test");
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                sync_test_profile.as_bytes(),
+                PROD_IDENTIFIER,
+                APPLE_TEAM_ID,
+                PROD_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_app_id_mismatch")
+        );
     }
 }

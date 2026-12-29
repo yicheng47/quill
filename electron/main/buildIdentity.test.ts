@@ -5,9 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   APP_BUILD_IDENTITY,
   APPLE_TEAM_ID,
+  COMPILED_MAIN_BUNDLE_MARKER,
+  MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY,
   MACOS_SYNC_TEST_BUILD_IDENTITY,
   PROD_BUNDLE_ID,
   PROD_ICLOUD_CONTAINER_ID,
+  PROD_PRODUCT_NAME,
   STANDARD_BUILD_IDENTITY,
   SYNC_TEST_BUNDLE_ID,
   SYNC_TEST_ICLOUD_CONTAINER_ID,
@@ -15,6 +18,7 @@ import {
   resolveChromiumUserDataDirName,
   resolveMacBundleInfoPlistPath,
   validateAddonBuildIdentity,
+  validateNightlyIcloudHostEnvironment,
   validateSyncTestHostEnvironment,
   type NativeBuildIdentity,
 } from "./buildIdentity";
@@ -43,17 +47,35 @@ function nativeIdentityFrom(id: typeof STANDARD_BUILD_IDENTITY): NativeBuildIden
     teamId: id.teamId,
     applicationIdentifier: id.applicationIdentifier,
     isSyncTestApp: id.isSyncTestApp,
+    isNightlyIcloud: id.isNightlyIcloud,
   };
 }
 
 describe("buildIdentity", () => {
   it("defaults to standard Quill build identity and keeps Chromium userData directories strictly distinct", () => {
     expect(APP_BUILD_IDENTITY).toEqual(STANDARD_BUILD_IDENTITY);
+    expect(COMPILED_MAIN_BUNDLE_MARKER).toBe(
+      "QUILL_MAIN_BUNDLE_V1:variant=standard;bundle_id=com.wycstudios.quill",
+    );
+    expect(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY).toEqual({
+      variant: "macos_nightly_icloud",
+      isSyncTestApp: false,
+      isNightlyIcloud: true,
+      productName: PROD_PRODUCT_NAME,
+      bundleId: PROD_BUNDLE_ID,
+      devBundleId: "com.wycstudios.quill-dev",
+      icloudContainerId: PROD_ICLOUD_CONTAINER_ID,
+      teamId: APPLE_TEAM_ID,
+      applicationIdentifier: `${APPLE_TEAM_ID}.${PROD_BUNDLE_ID}`,
+    });
     expect(resolveChromiumUserDataDirName(STANDARD_BUILD_IDENTITY, false)).toBe(
       "com.wycstudios.quill-chromium",
     );
     expect(resolveChromiumUserDataDirName(STANDARD_BUILD_IDENTITY, true)).toBe(
       "com.wycstudios.quill-chromium-dev",
+    );
+    expect(resolveChromiumUserDataDirName(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, false)).toBe(
+      "com.wycstudios.quill-chromium",
     );
     expect(resolveChromiumUserDataDirName(MACOS_SYNC_TEST_BUILD_IDENTITY, false)).toBe(
       "com.wycstudios.quill.test-chromium",
@@ -72,26 +94,52 @@ describe("buildIdentity", () => {
     ).not.toThrow();
     expect(() =>
       validateAddonBuildIdentity(
+        MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY,
+        nativeIdentityFrom(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY),
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateAddonBuildIdentity(
         MACOS_SYNC_TEST_BUILD_IDENTITY,
         nativeIdentityFrom(MACOS_SYNC_TEST_BUILD_IDENTITY),
       ),
     ).not.toThrow();
 
-    // Standard Electron paired with sync-test addon must fail closed.
-    expect(() =>
-      validateAddonBuildIdentity(
-        STANDARD_BUILD_IDENTITY,
-        nativeIdentityFrom(MACOS_SYNC_TEST_BUILD_IDENTITY),
-      ),
-    ).toThrow(/variant mismatch/);
+    // Every cross-variant pairing among standard, macos_nightly_icloud, and macos_sync_test fails closed.
+    for (const [expected, actual] of [
+      [STANDARD_BUILD_IDENTITY, MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY],
+      [STANDARD_BUILD_IDENTITY, MACOS_SYNC_TEST_BUILD_IDENTITY],
+      [MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, STANDARD_BUILD_IDENTITY],
+      [MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, MACOS_SYNC_TEST_BUILD_IDENTITY],
+      [MACOS_SYNC_TEST_BUILD_IDENTITY, STANDARD_BUILD_IDENTITY],
+      [MACOS_SYNC_TEST_BUILD_IDENTITY, MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY],
+    ] as const) {
+      expect(() =>
+        validateAddonBuildIdentity(expected, nativeIdentityFrom(actual)),
+      ).toThrow(/variant mismatch/);
+    }
 
-    // Sync-test Electron paired with standard addon must fail closed.
+    // Wrong nightly-icloud flag with matching variant fails closed.
     expect(() =>
-      validateAddonBuildIdentity(
-        MACOS_SYNC_TEST_BUILD_IDENTITY,
-        nativeIdentityFrom(STANDARD_BUILD_IDENTITY),
-      ),
-    ).toThrow(/variant mismatch/);
+      validateAddonBuildIdentity(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, {
+        ...nativeIdentityFrom(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY),
+        isNightlyIcloud: false,
+      }),
+    ).toThrow(/nightly-icloud flag mismatch/);
+
+    // Test bundle or test container inside nightly/standard identity fails closed.
+    expect(() =>
+      validateAddonBuildIdentity(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, {
+        ...nativeIdentityFrom(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY),
+        icloudContainerId: SYNC_TEST_ICLOUD_CONTAINER_ID,
+      }),
+    ).toThrow(/iCloud container mismatch/);
+    expect(() =>
+      validateAddonBuildIdentity(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY, {
+        ...nativeIdentityFrom(MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY),
+        bundleId: SYNC_TEST_BUNDLE_ID,
+      }),
+    ).toThrow(/bundleId mismatch/);
 
     // Production container or bundle ID under sync-test variant must fail closed.
     expect(() =>
@@ -334,6 +382,35 @@ describe("buildIdentity", () => {
     }
   });
 
+  it("enforces Mac Nightly iCloud host invariants (packaged macOS standard Quill only)", () => {
+    const valid = {
+      identity: MACOS_NIGHTLY_ICLOUD_BUILD_IDENTITY,
+      isPackaged: true,
+      platform: "darwin" as const,
+      appName: PROD_PRODUCT_NAME,
+      bundleIdentifier: PROD_BUNDLE_ID,
+    };
+    expect(() => validateNightlyIcloudHostEnvironment(valid)).not.toThrow();
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, identity: STANDARD_BUILD_IDENTITY, platform: "win32", isPackaged: false }),
+    ).not.toThrow();
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, platform: "win32" }),
+    ).toThrow(/macOS only/);
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, isPackaged: false }),
+    ).toThrow(/unpackaged/);
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, appName: SYNC_TEST_PRODUCT_NAME }),
+    ).toThrow(/product name mismatch/);
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, bundleIdentifier: SYNC_TEST_BUNDLE_ID }),
+    ).toThrow(/bundle identifier mismatch/);
+    expect(() =>
+      validateNightlyIcloudHostEnvironment({ ...valid, bundleIdentifier: null }),
+    ).toThrow(/bundle identifier mismatch/);
+  });
+
   it("wires preflight isolation before userData/single-instance/boot/probe and disables auto-import, lsregister, and updater in sync-test", () => {
     const mainIndex = fs
       .readFileSync(path.resolve(__dirname, "index.ts"), "utf8")
@@ -348,13 +425,17 @@ describe("buildIdentity", () => {
     expect(lockIdx).toBeGreaterThan(userDataIdx);
     expect(bootIdx).toBeGreaterThan(lockIdx);
 
-    // Probe branch must also invoke assertRuntimeStartupIsolation for packaged sync-test builds.
+    // Probe branch must also invoke assertRuntimeStartupIsolation for packaged sync-test and nightly builds.
     const probeBranch = mainIndex.slice(
       mainIndex.indexOf("if (icloudProbeMode) {"),
       mainIndex.indexOf("} else {"),
     );
-    expect(probeBranch).toContain("if (APP_BUILD_IDENTITY.isSyncTestApp && !isDev)");
+    expect(probeBranch).toContain(
+      "if ((APP_BUILD_IDENTITY.isSyncTestApp || APP_BUILD_IDENTITY.isNightlyIcloud) && !isDev)",
+    );
     expect(probeBranch).toContain("assertRuntimeStartupIsolation();");
+    expect(mainIndex).toContain("COMPILED_MAIN_BUNDLE_MARKER");
+    expect(mainIndex).toContain("validateNightlyIcloudHostEnvironment(");
 
     expect(mainIndex).toContain(
       "if (!APP_BUILD_IDENTITY.isSyncTestApp) {\n          const liveCore = core;\n          void refreshMacBundleIconIfVersionChanged(",

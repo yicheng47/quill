@@ -532,6 +532,82 @@ fn quill_mcp_print_build_identity_matches_compile_time_variant() {
         id["isSyncTestApp"],
         serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app)
     );
+    assert_eq!(
+        id["isNightlyIcloud"],
+        serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.is_nightly_icloud)
+    );
+}
+
+#[test]
+fn quill_mcp_writes_on_never_linked_library_keep_capture_inactive_and_zero_dirty_rows() {
+    let home = TempDir::new().unwrap();
+    let app_data = quill_core::paths::macos_app_data_dir(home.path(), true);
+    std::fs::create_dir_all(&app_data).unwrap();
+
+    {
+        let db = quill_core::db::Db::init(&app_data).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('mcp_write_enabled', 'true')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let binary = mcp_binary();
+    let mut child = Command::new(&binary)
+        .arg("mcp")
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quill-mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"integration-test","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized","params":{{}}}}"#
+    )
+    .unwrap();
+    let _init = read_line(&mut reader);
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"create_collection","arguments":{{"name":"Unlinked MCP Shelf"}}}}}}"#
+    )
+    .unwrap();
+    let resp: serde_json::Value = serde_json::from_str(&read_line(&mut reader)).unwrap();
+    assert!(resp.get("result").is_some(), "expected MCP write ok: {resp}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let db = quill_core::db::Db::init(&app_data).unwrap();
+    assert_eq!(
+        quill_core::sync::identity::load_local_state(&db)
+            .unwrap()
+            .capture_state,
+        quill_core::sync::identity::CaptureState::Inactive
+    );
+    assert!(quill_core::sync::capture::list_dirty_revisions(&db)
+        .unwrap()
+        .is_empty());
+    let conn = db.conn.lock().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM collections WHERE name = 'Unlinked MCP Shelf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[test]

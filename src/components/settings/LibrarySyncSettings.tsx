@@ -523,6 +523,14 @@ export default function LibrarySyncSettings({
 
   const checkSeqRef = useRef(0);
   const consumedInitialActionRef = useRef<LibrarySyncInitialAction>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialStatus !== undefined) {
@@ -545,7 +553,7 @@ export default function LibrarySyncSettings({
   const refreshStatus = useCallback(async () => {
     try {
       const next = await getLibrarySyncStatus();
-      if (next) {
+      if (next && mountedRef.current) {
         setStatus(next);
         onStatusChangeRef.current?.(next);
       }
@@ -554,17 +562,46 @@ export default function LibrarySyncSettings({
     }
   }, []);
 
-  // Strictly local status load on mount + live backend status event listener
-  // ONLY when parent is not already managing the global status subscription
-  // (avoids redundant status fetches on every progress notification).
+  const handleOpenDisconnectModal = useCallback(async () => {
+    if (actionBusy) return;
+    setErrorBanner(null);
+    try {
+      const next = await getLibrarySyncStatus();
+      if (!mountedRef.current) return;
+      if (!next) {
+        setErrorBanner(t("settings.librarySync.error.generic"));
+        return;
+      }
+      setStatus(next);
+      onStatusChangeRef.current?.(next);
+      setConfirmModal("disconnect");
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorBanner(localizedError(err, t));
+      }
+    }
+  }, [actionBusy, t]);
+
+  // Strictly local SQLite status refresh on mount and window focus (ZERO iCloud
+  // calls) so pending upload/download counts stay fresh after edits made while
+  // paused or in another Reader window, even when the parent owns the event sub.
+  useEffect(() => {
+    void refreshStatus();
+    const onFocus = () => {
+      void refreshStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshStatus]);
+
+  // Subscribe to backend status push notifications ONLY when parent is not
+  // already managing the global status subscription (avoids redundant fetches).
   useEffect(() => {
     if (parentManagesStatus) {
-      if (initialStatus === null) {
-        void refreshStatus();
-      }
       return;
     }
-    void refreshStatus();
     let active = true;
     let unlisten: (() => void) | undefined;
     void onLibrarySyncStatusChanged(() => {
@@ -581,7 +618,7 @@ export default function LibrarySyncSettings({
       active = false;
       unlisten?.();
     };
-  }, [parentManagesStatus, initialStatus, refreshStatus]);
+  }, [parentManagesStatus, refreshStatus]);
 
   const openPreviewStage = useCallback(
     (
@@ -1958,7 +1995,7 @@ export default function LibrarySyncSettings({
                           size="sm"
                           data-testid="library-sync-reapproval-disconnect-btn"
                           disabled={actionBusy}
-                          onClick={() => setConfirmModal("disconnect")}
+                          onClick={() => void handleOpenDisconnectModal()}
                         >
                           {t("settings.librarySync.actions.disconnectOpen")}
                         </Button>
@@ -2189,7 +2226,7 @@ export default function LibrarySyncSettings({
                       variant="secondary"
                       size="sm"
                       data-testid="library-sync-disconnect-open-btn"
-                      onClick={() => setConfirmModal("disconnect")}
+                      onClick={() => void handleOpenDisconnectModal()}
                     >
                       <Cloud size={13.5} className="text-text-secondary" />
                       <span>{t("settings.librarySync.actions.disconnectOpen")}</span>
