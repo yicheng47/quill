@@ -121,4 +121,18 @@ describe("installAppMenu Check for Updates", () => {
       Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
     }
   });
+
+  it("omits Check for Updates on macOS and Windows when disableUpdates is true", () => {
+    const originalPlatform = process.platform;
+    try {
+      for (const platform of ["darwin", "win32"] as const) {
+        Object.defineProperty(process, "platform", { value: platform, configurable: true });
+        menuState.builtTemplate = [];
+        installAppMenu(core, async () => false, { disableUpdates: true });
+        expect(() => findCheckForUpdatesItem()).toThrow(/not found/);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    }
+  });
 });

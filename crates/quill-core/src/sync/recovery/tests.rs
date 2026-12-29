@@ -10014,7 +10014,7 @@ fn m4b_combined_018_upgrade_restart_worker_disabled_mcp_and_rollback_protections
 
     let tmp = TempDir::new().unwrap();
     let app_base = tmp.path().join("appdata");
-    let dev_data_dir = app_base.join("com.wycstudios.quill-dev");
+    let dev_data_dir = crate::paths::resolve_data_dir_from_base(&app_base, true);
     fs::create_dir_all(dev_data_dir.join("books")).unwrap();
     fs::create_dir_all(dev_data_dir.join("covers")).unwrap();
 
@@ -10060,6 +10060,7 @@ fn m4b_combined_018_upgrade_restart_worker_disabled_mcp_and_rollback_protections
         mcp_binary_path: tmp.path().join("quill-mcp"),
         pdfium_path: None,
         dict_path: None,
+        expected_identity: None,
     };
     let core1 = boot(boot_cfg.clone(), Arc::new(NoopHost)).unwrap();
     assert_eq!(core1.db.schema_version(), 18);

@@ -642,6 +642,7 @@ fn all_domain_writes_noops_batch_edits_last_page_turn_cascades_and_exclusions() 
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         },
         Arc::new(NoopHost),
     )
@@ -1729,6 +1730,7 @@ async fn ordered_dispatch_preserves_last_page_across_bursts_delays_backward_and_
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         },
         Arc::new(NoopHost),
     )

@@ -10,6 +10,11 @@ default = []
 # Never enabled in ordinary releases, nightlies, development builds, or Windows;
 # never touches native Apple APIs or personal/installed app data.
 sync-local-test-backend = []
+# Opt-in build-time variant ONLY for isolated signed macOS two-Mac testing
+# ("Quill Sync Test.app", bundle ID `com.wycstudios.quill.test`, iCloud
+# container `iCloud.com.wycstudios.quill.test`). Never enabled in ordinary
+# releases, nightlies, development builds, CI defaults, or Windows.
+macos-sync-test-app = []
 
 [dependencies]
 log = "0.4"

@@ -46,7 +46,7 @@ describe("icloudProbe", () => {
   it("bounds and sanitizes outcomes so no extra fields, paths, or account details can leak", () => {
     const raw = {
       status: "resolved",
-      containerId: "/Users/secret/Library/Mobile Documents/iCloud~com~wycstudios~quill",
+      containerId: ICLOUD_CONTAINER_ID,
       offMainThread: true,
       extraPath: "/Users/secret",
       account: "user@example.com",
@@ -67,11 +67,54 @@ describe("icloudProbe", () => {
     });
   });
 
-  it("coerces unknown statuses to unavailable", () => {
+  it("fails closed with probe_failed and zero leaks when reported containerId mismatches expected", () => {
+    const leaked = {
+      status: "resolved",
+      containerId: "/Users/secret/Library/Mobile Documents/iCloud~com~wycstudios~quill",
+      offMainThread: true,
+      account: "user@example.com",
+    } as unknown as Parameters<typeof formatProbeOutcomeLine>[0];
+
+    const line = formatProbeOutcomeLine(leaked);
+    expect(line).not.toContain("/Users/");
+    expect(line).not.toContain("Mobile Documents");
+    expect(line).not.toContain("user@example.com");
+    expect(JSON.parse(line)).toEqual({
+      status: "probe_failed",
+      containerId: ICLOUD_CONTAINER_ID,
+      offMainThread: false,
+    });
+    expect(probeOutcomeExitCode(leaked)).toBe(1);
+
+    // Sync-test build must refuse production container reported by a mismatched native addon.
+    const testContainer = "iCloud.com.wycstudios.quill.test";
+    const prodInTest = {
+      status: "resolved",
+      containerId: "iCloud.com.wycstudios.quill",
+      offMainThread: true,
+    };
+    expect(sanitizeProbeOutcome(prodInTest, testContainer)).toEqual({
+      status: "probe_failed",
+      containerId: testContainer,
+      offMainThread: false,
+    });
+    expect(probeOutcomeExitCode(prodInTest, testContainer)).toBe(1);
+
+    // Matching sync-test container passes cleanly.
+    const validTest = {
+      status: "resolved",
+      containerId: testContainer,
+      offMainThread: true,
+    };
+    expect(sanitizeProbeOutcome(validTest, testContainer)).toEqual(validTest);
+    expect(probeOutcomeExitCode(validTest, testContainer)).toBe(0);
+  });
+
+  it("coerces unknown statuses to unavailable when containerId matches", () => {
     expect(
       sanitizeProbeOutcome({
         status: "unexpected_error_with_/Users/path",
-        containerId: "other",
+        containerId: ICLOUD_CONTAINER_ID,
         offMainThread: false,
       }),
     ).toEqual({
@@ -352,5 +395,34 @@ describe("icloudProbe", () => {
     expect(normalStartupBranch).not.toContain("executeCliIcloudProbe");
     expect(normalStartupBranch).not.toContain("probeIcloudContainer");
     expect(normalStartupBranch).not.toContain("ICLOUD_PROBE_FLAG");
+  });
+
+  it("fails closed with probe_failed and cleans up scratch dir when preflight rejects a mismatch", () => {
+    const tmpRoot = makeTempDir();
+    const stdout: string[] = [];
+    const probe = vi.fn();
+    const exit = vi.fn();
+    const testContainer = "iCloud.com.wycstudios.quill.test";
+
+    const code = executeCliIcloudProbe({
+      isDev: false,
+      tmpRoot,
+      expectedContainerId: testContainer,
+      preflight: () => {
+        throw new Error("Native addon build variant mismatch /Users/secret");
+      },
+      disableHardwareAcceleration: () => {},
+      setUserDataPath: () => {},
+      probe,
+      writeStdout: (line) => stdout.push(line),
+      exit,
+    });
+
+    expect(code).toBe(1);
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(probe).not.toHaveBeenCalled();
+    expect(stdout).toEqual([formatProbeFailureLine(testContainer)]);
+    expect(stdout[0]).not.toContain("/Users/");
+    expect(fs.readdirSync(tmpRoot)).toEqual([]);
   });
 });

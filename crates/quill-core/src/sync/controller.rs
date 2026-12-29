@@ -969,20 +969,37 @@ impl LibrarySyncController {
         }
         #[cfg(target_os = "macos")]
         {
-            #[cfg(feature = "sync-local-test-backend")]
+            #[cfg(feature = "macos-sync-test-app")]
             {
-                if let Some(synth) =
-                    crate::sync::test_harness::SyntheticQaIcloudBackend::try_load(local_dir, is_dev)
+                if !is_dev
+                    && crate::paths::is_valid_sync_test_data_dir(local_dir)
+                    && crate::sync::icloud::native_macos::is_signed_and_entitled_mac_app()
                 {
-                    return SyncBackend::SyntheticQa(synth);
+                    return SyncBackend::MacOs(Arc::new(
+                        crate::sync::icloud::native_macos::MacOsIcloudBackend::new(),
+                    ));
                 }
+                SyncBackend::Unsupported
             }
-            if MAC_REAL_ICLOUD_QUALIFIED && !is_dev {
-                return SyncBackend::MacOs(Arc::new(
-                    crate::sync::icloud::native_macos::MacOsIcloudBackend::new(),
-                ));
+            #[cfg(not(feature = "macos-sync-test-app"))]
+            {
+                #[cfg(feature = "sync-local-test-backend")]
+                {
+                    if let Some(synth) =
+                        crate::sync::test_harness::SyntheticQaIcloudBackend::try_load(
+                            local_dir, is_dev,
+                        )
+                    {
+                        return SyncBackend::SyntheticQa(synth);
+                    }
+                }
+                if MAC_REAL_ICLOUD_QUALIFIED && !is_dev {
+                    return SyncBackend::MacOs(Arc::new(
+                        crate::sync::icloud::native_macos::MacOsIcloudBackend::new(),
+                    ));
+                }
+                SyncBackend::Unsupported
             }
-            SyncBackend::Unsupported
         }
     }
 

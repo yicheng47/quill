@@ -132,6 +132,7 @@ fn boot_test_core(root: &Path) -> (Arc<Core>, Arc<RecordingHost>) {
         mcp_binary_path: root.join("quill-mcp"),
         pdfium_path: None,
         dict_path: None,
+        expected_identity: None,
     };
     let core = boot(config, host.clone()).unwrap();
     (core, host)
@@ -3665,6 +3666,7 @@ fn boot_test_core_leaves_sentinel_packaged_mcp_configs_unchanged() {
             mcp_binary_path: dev_boot_dir.join("quill-mcp"),
             pdfium_path: None,
             is_dev: true,
+            expected_identity: None,
         },
         dev_host,
         Some(&claude_dev),
@@ -3716,18 +3718,34 @@ fn boot_test_core_leaves_sentinel_packaged_mcp_configs_unchanged() {
         Some(&codex_pkg),
     );
 
-    let claude_val: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&claude_pkg).unwrap()).unwrap();
-    assert_eq!(
-        claude_val["mcpServers"]["quill"]["command"].as_str(),
-        Some(replacement_bin.as_str())
-    );
-    let codex_doc: toml_edit::DocumentMut =
-        fs::read_to_string(&codex_pkg).unwrap().parse().unwrap();
-    assert_eq!(
-        codex_doc["mcp_servers"]["quill"]["command"].as_str(),
-        Some(replacement_bin.as_str())
-    );
+    #[cfg(not(feature = "macos-sync-test-app"))]
+    {
+        let claude_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_pkg).unwrap()).unwrap();
+        assert_eq!(
+            claude_val["mcpServers"]["quill"]["command"].as_str(),
+            Some(replacement_bin.as_str())
+        );
+        let codex_doc: toml_edit::DocumentMut =
+            fs::read_to_string(&codex_pkg).unwrap().parse().unwrap();
+        assert_eq!(
+            codex_doc["mcp_servers"]["quill"]["command"].as_str(),
+            Some(replacement_bin.as_str())
+        );
+    }
+    #[cfg(feature = "macos-sync-test-app")]
+    {
+        assert_eq!(
+            fs::read_to_string(&claude_pkg).unwrap(),
+            sentinel_claude_orig,
+            "sync-test build must never repair host Claude MCP config"
+        );
+        assert_eq!(
+            fs::read_to_string(&codex_pkg).unwrap(),
+            sentinel_codex_orig,
+            "sync-test build must never repair host Codex MCP config"
+        );
+    }
 }
 
 #[test]

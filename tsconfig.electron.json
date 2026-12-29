@@ -12,5 +12,11 @@
     "allowSyntheticDefaultImports": true,
     "noEmit": true
   },
-  "include": ["electron.vite.config.ts", "electron-builder.ts", "electron/**/*.ts"]
+  "include": [
+    "electron.vite.config.ts",
+    "electron.vite.sync-test.config.ts",
+    "electron-builder.ts",
+    "electron-builder.sync-test.ts",
+    "electron/**/*.ts"
+  ]
 }

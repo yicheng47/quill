@@ -498,3 +498,70 @@ fn quill_mcp_on_pre_upgrade_v14_db_reads_cleanly_and_refuses_writes_without_migr
     assert!(!app_data.join(".sync-install-token").exists());
     assert!(!app_data.join(".mcp-notify").exists());
 }
+
+#[test]
+fn quill_mcp_print_build_identity_matches_compile_time_variant() {
+    let binary = mcp_binary();
+    let out = Command::new(&binary)
+        .arg("--print-build-identity")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run quill-mcp --print-build-identity");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse build identity JSON");
+    assert_eq!(
+        id["variant"],
+        serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.variant)
+    );
+    assert_eq!(
+        id["bundleId"],
+        serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.bundle_id)
+    );
+    assert_eq!(
+        id["icloudContainerId"],
+        serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.icloud_container_id)
+    );
+    assert_eq!(
+        id["isSyncTestApp"],
+        serde_json::json!(quill_core::paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app)
+    );
+}
+
+#[test]
+#[cfg(feature = "macos-sync-test-app")]
+fn quill_mcp_sync_test_refuses_symlinked_database_and_storage_entries() {
+    let sentinel_home = TempDir::new().unwrap();
+    let _sentinel_conn = seed_db(sentinel_home.path());
+    let sentinel_db =
+        quill_core::paths::macos_app_data_dir(sentinel_home.path(), true).join("quill.db");
+
+    let home = TempDir::new().unwrap();
+    let app_data = quill_core::paths::macos_app_data_dir(home.path(), true);
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::os::unix::fs::symlink(&sentinel_db, app_data.join("quill.db")).unwrap();
+
+    let binary = mcp_binary();
+    let out = Command::new(&binary)
+        .arg("mcp")
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run quill-mcp against symlinked DB");
+
+    assert!(!out.status.success(), "symlinked sync-test DB must fail closed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refused"),
+        "expected refusal on stderr, got: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "stdout must stay clean");
+}

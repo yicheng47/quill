@@ -15,6 +15,29 @@ pub struct JsBootConfig {
     pub mcp_binary_path: String,
     pub pdfium_path: Option<String>,
     pub dict_path: Option<String>,
+    pub expected_variant: Option<String>,
+    pub expected_bundle_id: Option<String>,
+    pub expected_icloud_container_id: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsBuildIdentity {
+    pub variant: String,
+    pub product_name: String,
+    pub bundle_id: String,
+    pub dev_bundle_id: String,
+    pub icloud_container_id: String,
+    pub team_id: String,
+    pub application_identifier: String,
+    pub is_sync_test_app: bool,
+}
+
+#[napi(object)]
+pub struct JsHostVerificationResult {
+    pub ok: bool,
+    pub reason: String,
+    pub bundle_id: String,
+    pub icloud_container_id: String,
 }
 
 #[napi(object)]
@@ -126,6 +149,34 @@ pub struct QuillCore {
     inner: Arc<Core>,
 }
 
+fn parse_expected_identity(config: &JsBootConfig) -> Result<Option<paths::ExpectedBuildIdentity>> {
+    match (
+        config.expected_variant.as_ref(),
+        config.expected_bundle_id.as_ref(),
+        config.expected_icloud_container_id.as_ref(),
+    ) {
+        (Some(variant), Some(bundle_id), Some(icloud_container_id)) => {
+            Ok(Some(paths::ExpectedBuildIdentity {
+                variant: variant.clone(),
+                bundle_id: bundle_id.clone(),
+                icloud_container_id: icloud_container_id.clone(),
+            }))
+        }
+        (None, None, None) => {
+            if cfg!(feature = "macos-sync-test-app") {
+                Err(Error::from_reason(
+                    "Quill Sync Test requires expectedVariant, expectedBundleId, and expectedIcloudContainerId",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(Error::from_reason(
+            "Incomplete expected build identity in BootConfig",
+        )),
+    }
+}
+
 #[napi]
 impl QuillCore {
     #[napi]
@@ -134,6 +185,16 @@ impl QuillCore {
         config: JsBootConfig,
         on_host_event: Function<'env, JsHostEvent, ()>,
     ) -> Result<PromiseRaw<'env, QuillCore>> {
+        let _ = paths::build_identity_marker();
+        if cfg!(feature = "macos-sync-test-app") && config.is_dev {
+            return Err(Error::from_reason(
+                "Quill Sync Test refuses development/unpackaged mode",
+            ));
+        }
+        let expected_identity = parse_expected_identity(&config)?;
+        if let Some(ref expected) = expected_identity {
+            paths::validate_expected_build_identity(expected).map_err(Error::from_reason)?;
+        }
         let tsfn: HostCallback = on_host_event
             .build_threadsafe_function::<JsHostEvent>()
             .weak::<true>()
@@ -146,6 +207,7 @@ impl QuillCore {
             mcp_binary_path: PathBuf::from(config.mcp_binary_path),
             pdfium_path: config.pdfium_path.map(PathBuf::from),
             dict_path: config.dict_path.map(PathBuf::from),
+            expected_identity,
         };
         env.spawn_future(async move {
             let core = boot_blocking(boot_config, host).await?;
@@ -214,6 +276,61 @@ pub struct JsIcloudProbeOutcome {
 }
 
 #[napi]
+pub fn get_build_identity() -> JsBuildIdentity {
+    let _ = paths::build_identity_marker();
+    let id = paths::ACTIVE_BUILD_IDENTITY;
+    JsBuildIdentity {
+        variant: id.variant.to_string(),
+        product_name: id.product_name.to_string(),
+        bundle_id: id.bundle_id.to_string(),
+        dev_bundle_id: id.dev_bundle_id.to_string(),
+        icloud_container_id: id.icloud_container_id.to_string(),
+        team_id: id.team_id.to_string(),
+        application_identifier: id.application_identifier.to_string(),
+        is_sync_test_app: id.is_sync_test_app,
+    }
+}
+
+#[napi]
+pub fn verify_signed_host_bundle(is_dev: bool) -> JsHostVerificationResult {
+    let id = paths::ACTIVE_BUILD_IDENTITY;
+    if is_dev {
+        return JsHostVerificationResult {
+            ok: false,
+            reason: "refused_in_dev".to_string(),
+            bundle_id: id.bundle_id.to_string(),
+            icloud_container_id: id.icloud_container_id.to_string(),
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match quill_core::sync::icloud::native_macos::verify_signed_mac_host_bundle() {
+            Ok(()) => JsHostVerificationResult {
+                ok: true,
+                reason: "ok".to_string(),
+                bundle_id: id.bundle_id.to_string(),
+                icloud_container_id: id.icloud_container_id.to_string(),
+            },
+            Err(reason) => JsHostVerificationResult {
+                ok: false,
+                reason: reason.to_string(),
+                bundle_id: id.bundle_id.to_string(),
+                icloud_container_id: id.icloud_container_id.to_string(),
+            },
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        JsHostVerificationResult {
+            ok: false,
+            reason: "unsupported_platform".to_string(),
+            bundle_id: id.bundle_id.to_string(),
+            icloud_container_id: id.icloud_container_id.to_string(),
+        }
+    }
+}
+
+#[napi]
 pub fn resolve_default_log_dir(is_dev: bool) -> String {
     paths::resolve_log_dir(is_dev)
         .to_string_lossy()
@@ -271,6 +388,7 @@ mod tests {
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         };
         let err = boot_blocking(bad_config, Arc::new(NoopHost))
             .await
@@ -289,6 +407,7 @@ mod tests {
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         };
         let core = boot_blocking(config, Arc::new(NoopHost)).await.unwrap();
 
@@ -296,7 +415,8 @@ mod tests {
         let roots = tokio::task::spawn_blocking(move || collect_media_roots(&core_clone))
             .await
             .unwrap();
-        assert!(roots.iter().any(|r| r.contains("com.wycstudios.quill-dev")));
+        let expected_dev_id = paths::ACTIVE_BUILD_IDENTITY.dev_bundle_id;
+        assert!(roots.iter().any(|r| r.contains(expected_dev_id)));
         assert!(
             roots.iter().all(|r| !r.contains("Mobile Documents")),
             "media roots must not include iCloud Mobile Documents: {roots:?}"
@@ -313,6 +433,7 @@ mod tests {
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         };
         let core = boot_blocking(config, Arc::new(NoopHost)).await.unwrap();
         assert!(!core.sync_worker.is_active());
@@ -330,9 +451,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_icloud_container_refuses_dev_and_unbundled_hosts() {
+        let expected_container = paths::ACTIVE_BUILD_IDENTITY.icloud_container_id;
         let dev = probe_icloud_container(true).await.unwrap();
         assert_eq!(dev.status, "refused_in_dev");
-        assert_eq!(dev.container_id, "iCloud.com.wycstudios.quill");
+        assert_eq!(dev.container_id, expected_container);
         assert!(dev.off_main_thread);
 
         let non_dev = probe_icloud_container(false).await.unwrap();
@@ -340,12 +462,12 @@ mod tests {
         assert_eq!(non_dev.status, "refused_unbundled");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(non_dev.status, "unsupported_platform");
-        assert_eq!(non_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert_eq!(non_dev.container_id, expected_container);
         assert!(non_dev.off_main_thread);
 
         let sync_dev = probe_icloud_container_sync(true);
         assert_eq!(sync_dev.status, "refused_in_dev");
-        assert_eq!(sync_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert_eq!(sync_dev.container_id, expected_container);
         assert!(sync_dev.off_main_thread);
 
         let sync_non_dev = probe_icloud_container_sync(false);
@@ -353,7 +475,7 @@ mod tests {
         assert_eq!(sync_non_dev.status, "refused_unbundled");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(sync_non_dev.status, "unsupported_platform");
-        assert_eq!(sync_non_dev.container_id, "iCloud.com.wycstudios.quill");
+        assert_eq!(sync_non_dev.container_id, expected_container);
         assert!(sync_non_dev.off_main_thread);
     }
 
@@ -367,6 +489,7 @@ mod tests {
             mcp_binary_path: dir.path().join("quill-mcp"),
             pdfium_path: None,
             dict_path: None,
+            expected_identity: None,
         };
         let core = boot_blocking(config, Arc::new(NoopHost)).await.unwrap();
 
@@ -421,5 +544,97 @@ mod tests {
         assert_eq!(confirm_err.to_string(), expected_disabled_err);
 
         core.shutdown();
+    }
+
+    #[tokio::test]
+    async fn build_identity_and_mismatch_guards_fail_closed_before_touching_disk() {
+        let id = get_build_identity();
+        assert_eq!(id.variant, paths::ACTIVE_BUILD_IDENTITY.variant);
+        assert_eq!(id.bundle_id, paths::ACTIVE_BUILD_IDENTITY.bundle_id);
+        assert_eq!(
+            id.icloud_container_id,
+            paths::ACTIVE_BUILD_IDENTITY.icloud_container_id
+        );
+        assert_eq!(
+            id.is_sync_test_app,
+            paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app
+        );
+
+        let verify_dev = verify_signed_host_bundle(true);
+        assert!(!verify_dev.ok);
+        assert_eq!(verify_dev.reason, "refused_in_dev");
+
+        let verify_unbundled = verify_signed_host_bundle(false);
+        assert!(!verify_unbundled.ok);
+        #[cfg(target_os = "macos")]
+        assert_eq!(verify_unbundled.reason, "bundle_identifier_mismatch");
+
+        // Mismatched expected identity must fail closed BEFORE creating local_dir or log_dir.
+        let dir = TempDir::new().unwrap();
+        let appdata = dir.path().join("appdata");
+        let logs = dir.path().join("logs");
+        let wrong_identity = paths::ExpectedBuildIdentity {
+            variant: if paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app {
+                paths::STANDARD_BUILD_VARIANT.to_string()
+            } else {
+                paths::SYNC_TEST_BUILD_VARIANT.to_string()
+            },
+            bundle_id: if paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app {
+                paths::PROD_IDENTIFIER.to_string()
+            } else {
+                paths::SYNC_TEST_IDENTIFIER.to_string()
+            },
+            icloud_container_id: if paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app {
+                paths::PROD_ICLOUD_CONTAINER_ID.to_string()
+            } else {
+                paths::SYNC_TEST_ICLOUD_CONTAINER_ID.to_string()
+            },
+        };
+        let err = boot_blocking(
+            BootConfig {
+                app_data_base_dir: appdata.clone(),
+                log_dir: logs.clone(),
+                is_dev: true,
+                mcp_binary_path: dir.path().join("quill-mcp"),
+                pdfium_path: None,
+                dict_path: None,
+                expected_identity: Some(wrong_identity),
+            },
+            Arc::new(NoopHost),
+        )
+        .await
+        .err()
+        .expect("mismatched expected identity must fail closed");
+        assert!(err.reason.contains("mismatch"));
+        assert!(!appdata.exists());
+        assert!(!logs.exists());
+
+        #[cfg(feature = "macos-sync-test-app")]
+        {
+            // Packaged sync-test boot outside signed bundle must fail closed before touching disk.
+            let pkg_appdata = dir.path().join("pkg-appdata");
+            let pkg_logs = dir
+                .path()
+                .join("pkg-logs")
+                .join(paths::SYNC_TEST_IDENTIFIER);
+            let pkg_err = boot_blocking(
+                BootConfig {
+                    app_data_base_dir: pkg_appdata.clone(),
+                    log_dir: pkg_logs.clone(),
+                    is_dev: false,
+                    mcp_binary_path: dir.path().join("quill-mcp"),
+                    pdfium_path: None,
+                    dict_path: None,
+                    expected_identity: Some(paths::ExpectedBuildIdentity::active()),
+                },
+                Arc::new(NoopHost),
+            )
+            .await
+            .err()
+            .expect("unsigned/unbundled sync-test packaged boot must fail closed");
+            assert!(pkg_err.reason.contains("unsigned or mis-entitled"));
+            assert!(!pkg_appdata.exists());
+            assert!(!pkg_logs.exists());
+        }
     }
 }

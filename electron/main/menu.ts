@@ -1,4 +1,5 @@
 import { app, Menu, type MenuItemConstructorOptions } from "electron";
+import { APP_BUILD_IDENTITY } from "./buildIdentity";
 import type { QuillCoreInstance } from "./core";
 import {
   broadcastEvent,
@@ -12,9 +13,11 @@ import {
 export function installAppMenu(
   core: QuillCoreInstance,
   isInitialDark: () => Promise<boolean | InitialAppearance>,
+  options: { disableUpdates?: boolean } = {},
 ): void {
   const isMac = process.platform === "darwin";
   const isDev = !app.isPackaged;
+  const disableUpdates = options.disableUpdates ?? APP_BUILD_IDENTITY.isSyncTestApp;
 
   const revealLogsItem: MenuItemConstructorOptions = {
     label: isMac ? "Reveal Logs in Finder" : "Show Logs in Explorer",
@@ -51,7 +54,7 @@ export function installAppMenu(
             label: app.name,
             submenu: [
               { role: "about" as const },
-              checkForUpdatesItem,
+              ...(disableUpdates ? [] : [checkForUpdatesItem]),
               { type: "separator" as const },
               { role: "services" as const },
               { type: "separator" as const },
@@ -95,7 +98,7 @@ export function installAppMenu(
       : [{ role: "windowMenu" as const }]),
     {
       role: "help",
-      submenu: isMac ? [revealLogsItem] : [revealLogsItem, checkForUpdatesItem],
+      submenu: isMac || disableUpdates ? [revealLogsItem] : [revealLogsItem, checkForUpdatesItem],
     },
   ];
 

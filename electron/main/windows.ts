@@ -1,5 +1,6 @@
 import path from "node:path";
 import { app, BrowserWindow, nativeTheme, screen, shell, type BaseWindow } from "electron";
+import { APP_BUILD_IDENTITY } from "./buildIdentity";
 import { isAllowedNavigation, isSafeHttpUrl, resolveWindowUrl } from "./urlSecurity";
 import {
   loadWindowState,
@@ -580,7 +581,7 @@ export function createMainWindow(
   const win = createWindow({
     label: "main",
     routePath: "/",
-    title: "Quill",
+    title: APP_BUILD_IDENTITY.productName,
     width: resolved.width,
     height: resolved.height,
     ...(resolved.x !== undefined && resolved.y !== undefined

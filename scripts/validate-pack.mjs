@@ -2,8 +2,23 @@ import console from "node:console";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 import { assertBinaryArch } from "./binary-arch.mjs";
+import {
+  STANDARD_PROFILE_POLICY,
+  SYNC_TEST_PROFILE_POLICY,
+  assertBinaryBuildVariant,
+  assertMainBundleContentVariant,
+  sha256File,
+  validateProvisioningProfileFile,
+  verifySignedMacBundle,
+} from "./sync-test-profile.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PROD_MAC_ICON_PATH = path.join(REPO_ROOT, "build", "icons", "icon.icns");
+const SYNC_TEST_MAC_ICON_PATH = path.join(REPO_ROOT, "build", "icons", "sync-test.icns");
+const SYNC_TEST_LOGO_T_PATH = "M 76.5 76 H 91.5 V 80 H 86.3 V 92 H 81.7 V 80 H 76.5 Z";
 
 function parseArgs(argv) {
   const parsed = {};
@@ -17,10 +32,17 @@ function parseArgs(argv) {
   return parsed;
 }
 
-function readAsarFileList(asarPath) {
+function parseAsar(asarPath) {
   const buf = fs.readFileSync(asarPath);
-  const headerSize = buf.readUInt32LE(12);
-  const header = JSON.parse(buf.subarray(16, 16 + headerSize).toString("utf8"));
+  const headerPickleSize = buf.readUInt32LE(4);
+  const headerStringSize = buf.readUInt32LE(12);
+  const header = JSON.parse(buf.subarray(16, 16 + headerStringSize).toString("utf8"));
+  const payloadOffset = 8 + headerPickleSize;
+  return { buf, header, payloadOffset };
+}
+
+function readAsarFileList(asarPath) {
+  const { header } = parseAsar(asarPath);
   const paths = [];
   function walk(node, prefix) {
     for (const [name, entry] of Object.entries(node.files || {})) {
@@ -34,6 +56,48 @@ function readAsarFileList(asarPath) {
   }
   walk(header, "");
   return paths;
+}
+
+function readAsarTextFile(asarPath, relPath) {
+  const { buf, header, payloadOffset } = parseAsar(asarPath);
+  let node = header;
+  for (const part of relPath.split("/")) {
+    node = node?.files?.[part];
+    if (!node) {
+      throw new Error(`Missing ${relPath} inside ${asarPath}`);
+    }
+  }
+  if (typeof node.size !== "number" || typeof node.offset !== "string") {
+    throw new Error(`Unexpected ASAR entry metadata for ${relPath}`);
+  }
+  const start = payloadOffset + Number.parseInt(node.offset, 10);
+  return buf.subarray(start, start + node.size).toString("utf8");
+}
+
+function assertRendererBundleLogoVariant(asarPath, expectedVariant) {
+  const files = readAsarFileList(asarPath).filter(
+    (file) =>
+      file.startsWith("out/renderer/assets/") &&
+      file.endsWith(".js") &&
+      !file.includes("pdf.worker"),
+  );
+  if (files.length === 0) {
+    throw new Error(`No renderer JS assets found inside ${asarPath}`);
+  }
+  const combined = files.map((file) => readAsarTextFile(asarPath, file)).join("\n");
+  const hasBadgeAttr = combined.includes("data-sync-test-badge");
+  const hasBadgeTPath = combined.includes(SYNC_TEST_LOGO_T_PATH);
+  if (expectedVariant === "macos_sync_test") {
+    if (!hasBadgeAttr || !hasBadgeTPath) {
+      throw new Error(
+        `Quill Sync Test renderer bundle in ${asarPath} is missing expected sync-test QuillLogo badge`,
+      );
+    }
+  } else if (hasBadgeAttr || hasBadgeTPath) {
+    throw new Error(
+      `Standard renderer bundle in ${asarPath} unexpectedly contains Quill Sync Test QuillLogo badge`,
+    );
+  }
 }
 
 function assertPdfjsPackLayout(resourcesDir) {
@@ -63,12 +127,23 @@ function assertPdfjsPackLayout(resourcesDir) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const rawVariant = args.variant ?? "standard";
+if (!["standard", "macos-sync-test"].includes(rawVariant)) {
+  throw new Error(`Unsupported pack validation variant: ${rawVariant}`);
+}
+const variant = rawVariant === "macos-sync-test" ? "macos_sync_test" : "standard";
+const isSyncTest = variant === "macos_sync_test";
 const platform = args.platform ?? process.platform;
 const arch = args.arch ?? (process.arch === "arm64" ? "arm64" : "x64");
-const distDir = path.resolve(args.dist ?? "dist-electron");
+const distDir = path.resolve(
+  args.dist ?? (isSyncTest ? "dist-electron-sync-test" : "dist-electron"),
+);
 
 if (!["darwin", "win32"].includes(platform)) {
   throw new Error(`Unsupported platform for pack validation: ${platform}`);
+}
+if (isSyncTest && platform !== "darwin") {
+  throw new Error("macos-sync-test pack validation is macOS-only");
 }
 if (!["arm64", "x64"].includes(arch)) {
   throw new Error(`Unsupported arch for pack validation: ${arch}`);
@@ -81,7 +156,8 @@ if (fs.existsSync(forbiddenTauriUpdate)) {
 
 if (platform === "darwin") {
   const macOutDir = arch === "arm64" ? path.join(distDir, "mac-arm64") : path.join(distDir, "mac");
-  const appDir = path.join(macOutDir, "Quill.app");
+  const productName = isSyncTest ? "Quill Sync Test" : "Quill";
+  const appDir = path.join(macOutDir, `${productName}.app`);
   if (!fs.existsSync(appDir)) {
     throw new Error(`Unpacked macOS app not found at ${appDir}`);
   }
@@ -89,7 +165,7 @@ if (platform === "darwin") {
   const resourcesDir = path.join(contentsDir, "Resources");
 
   const requiredFiles = [
-    path.join(contentsDir, "MacOS", "Quill"),
+    path.join(contentsDir, "MacOS", productName),
     path.join(contentsDir, "Info.plist"),
     path.join(resourcesDir, "app.asar"),
     path.join(resourcesDir, "icon.icns"),
@@ -104,33 +180,122 @@ if (platform === "darwin") {
     }
   }
 
-  assertBinaryArch(path.join(contentsDir, "MacOS", "Quill"), arch);
+  assertBinaryArch(path.join(contentsDir, "MacOS", productName), arch);
   assertBinaryArch(path.join(resourcesDir, "quill-mcp"), arch);
   assertBinaryArch(path.join(resourcesDir, "libpdfium.dylib"), arch);
   assertBinaryArch(path.join(resourcesDir, "quill-node", "index.node"), arch);
+  assertBinaryBuildVariant(path.join(resourcesDir, "quill-mcp"), variant);
+  assertBinaryBuildVariant(path.join(resourcesDir, "quill-node", "index.node"), variant);
   assertPdfjsPackLayout(resourcesDir);
 
+  const mainBundleJs = readAsarTextFile(path.join(resourcesDir, "app.asar"), "out/main/index.js");
+  assertMainBundleContentVariant(mainBundleJs, variant, "app.asar:out/main/index.js");
+  assertRendererBundleLogoVariant(path.join(resourcesDir, "app.asar"), variant);
+
+  const asarPkg = JSON.parse(
+    readAsarTextFile(path.join(resourcesDir, "app.asar"), "package.json"),
+  );
+  if (isSyncTest) {
+    if (asarPkg.productName !== "Quill Sync Test") {
+      throw new Error(
+        `app.asar:package.json productName mismatch for Quill Sync Test: expected "Quill Sync Test", got ${JSON.stringify(asarPkg.productName)}`,
+      );
+    }
+  } else if (asarPkg.productName === "Quill Sync Test") {
+    throw new Error("Standard app.asar:package.json must not declare Quill Sync Test productName");
+  }
+
   const infoPlist = fs.readFileSync(path.join(contentsDir, "Info.plist"), "utf8");
-  for (const expected of ["com.wycstudios.quill", "epub", "pdf"]) {
-    if (!infoPlist.includes(expected)) {
-      throw new Error(`Info.plist missing expected entry "${expected}"`);
+  if (!/<key>CFBundleIconFile<\/key>\s*<string>icon\.icns<\/string>/.test(infoPlist)) {
+    throw new Error("Info.plist must declare CFBundleIconFile as icon.icns");
+  }
+  if (infoPlist.includes("<key>CFBundleIconName</key>")) {
+    throw new Error("Info.plist must not declare CFBundleIconName when using baked icon.icns");
+  }
+  if (fs.existsSync(path.join(resourcesDir, "Assets.car"))) {
+    throw new Error("Unexpected Assets.car found alongside baked icon.icns");
+  }
+
+  const packagedIconSha = sha256File(path.join(resourcesDir, "icon.icns"));
+  const prodIconSha = sha256File(PROD_MAC_ICON_PATH);
+  const syncTestIconSha = fs.existsSync(SYNC_TEST_MAC_ICON_PATH)
+    ? sha256File(SYNC_TEST_MAC_ICON_PATH)
+    : null;
+  if (isSyncTest) {
+    if (!syncTestIconSha) {
+      throw new Error(`Missing dedicated sync-test icon source at ${SYNC_TEST_MAC_ICON_PATH}`);
+    }
+    if (syncTestIconSha === prodIconSha) {
+      throw new Error("Dedicated build/icons/sync-test.icns must differ from production icon.icns");
+    }
+    if (packagedIconSha !== syncTestIconSha) {
+      throw new Error(
+        `Quill Sync Test Contents/Resources/icon.icns mismatch: expected ${syncTestIconSha}, got ${packagedIconSha}`,
+      );
+    }
+    if (packagedIconSha === prodIconSha) {
+      throw new Error("Quill Sync Test must not package production icon.icns");
+    }
+  } else {
+    if (packagedIconSha !== prodIconSha) {
+      throw new Error(
+        `Standard Quill Contents/Resources/icon.icns mismatch: expected ${prodIconSha}, got ${packagedIconSha}`,
+      );
+    }
+    if (syncTestIconSha && packagedIconSha === syncTestIconSha) {
+      throw new Error("Standard Quill must not package sync-test.icns");
+    }
+  }
+
+  if (isSyncTest) {
+    for (const expected of [
+      "<string>com.wycstudios.quill.test</string>",
+      "<string>Quill Sync Test</string>",
+    ]) {
+      if (!infoPlist.includes(expected)) {
+        throw new Error(`Info.plist missing expected sync-test entry ${expected}`);
+      }
+    }
+    if (infoPlist.includes("<string>com.wycstudios.quill</string>")) {
+      throw new Error("Quill Sync Test Info.plist must not reference production bundle ID");
+    }
+    if (infoPlist.includes("<key>CFBundleDocumentTypes</key>")) {
+      throw new Error(
+        "Quill Sync Test Info.plist must not register CFBundleDocumentTypes (prevents default handler takeover)",
+      );
+    }
+  } else {
+    for (const expected of ["com.wycstudios.quill", "epub", "pdf"]) {
+      if (!infoPlist.includes(expected)) {
+        throw new Error(`Info.plist missing expected entry "${expected}"`);
+      }
+    }
+    if (infoPlist.includes("com.wycstudios.quill.test")) {
+      throw new Error("Standard Quill Info.plist must not reference sync-test bundle ID");
     }
   }
 
   const profilePath = path.join(contentsDir, "embedded.provisionprofile");
-  const expectProfile = args["expect-provisioning-profile"] === "true";
+  const expectProfile = isSyncTest || args["expect-provisioning-profile"] === "true";
   if (expectProfile) {
     if (!fs.existsSync(profilePath) || fs.statSync(profilePath).size === 0) {
       throw new Error(`Missing or empty embedded provisioning profile at ${profilePath}`);
+    }
+    if (process.platform === "darwin") {
+      validateProvisioningProfileFile(
+        profilePath,
+        isSyncTest ? SYNC_TEST_PROFILE_POLICY : STANDARD_PROFILE_POLICY,
+      );
     }
   } else if (fs.existsSync(profilePath)) {
     throw new Error(`Unexpected embedded provisioning profile found in unsigned/unprofiled bundle at ${profilePath}`);
   }
 
+  const helperPrefix = `${productName} Helper`;
   const frameworksDir = path.join(contentsDir, "Frameworks");
   if (fs.existsSync(frameworksDir)) {
     for (const entry of fs.readdirSync(frameworksDir)) {
-      if (!entry.startsWith("Quill Helper") || !entry.endsWith(".app")) continue;
+      if (!entry.startsWith(helperPrefix) || !entry.endsWith(".app")) continue;
       const helperProfile = path.join(frameworksDir, entry, "Contents", "embedded.provisionprofile");
       if (fs.existsSync(helperProfile)) {
         throw new Error(`Helper bundle must not contain an embedded provisioning profile: ${helperProfile}`);
@@ -140,7 +305,11 @@ if (platform === "darwin") {
 
   const dictDbPath = path.join(resourcesDir, "dict.db");
   const appUpdateYmlPath = path.join(resourcesDir, "app-update.yml");
-  if (args["require-app-update"] === "true") {
+  if (isSyncTest) {
+    if (fs.existsSync(appUpdateYmlPath)) {
+      throw new Error(`Quill Sync Test must not ship app-update.yml at ${appUpdateYmlPath}`);
+    }
+  } else if (args["require-app-update"] === "true") {
     const dictBytes = fs.statSync(dictDbPath).size;
     if (dictBytes < 1_000_000) {
       throw new Error(
@@ -156,7 +325,15 @@ if (platform === "darwin") {
     }
   }
 
-  console.log(`Validated macOS (${arch}) unpacked bundle at ${appDir}`);
+  if (args["verify-signed"] === "true") {
+    verifySignedMacBundle({
+      appDir,
+      variant,
+      sourceProfilePath: args["source-profile"],
+    });
+  }
+
+  console.log(`Validated macOS (${arch}, ${rawVariant}) unpacked bundle at ${appDir}`);
 } else {
   const winOutDir = path.join(distDir, "win-unpacked");
   if (!fs.existsSync(winOutDir)) {
@@ -191,7 +368,13 @@ if (platform === "darwin") {
   assertBinaryArch(path.join(resourcesDir, "quill-mcp.exe"), "x64");
   assertBinaryArch(path.join(resourcesDir, "pdfium.dll"), "x64");
   assertBinaryArch(path.join(resourcesDir, "quill-node", "index.node"), "x64");
+  assertBinaryBuildVariant(path.join(resourcesDir, "quill-mcp.exe"), "standard");
+  assertBinaryBuildVariant(path.join(resourcesDir, "quill-node", "index.node"), "standard");
   assertPdfjsPackLayout(resourcesDir);
+
+  const mainBundleJs = readAsarTextFile(path.join(resourcesDir, "app.asar"), "out/main/index.js");
+  assertMainBundleContentVariant(mainBundleJs, "standard", "app.asar:out/main/index.js");
+  assertRendererBundleLogoVariant(path.join(resourcesDir, "app.asar"), "standard");
 
   console.log(`Validated Windows (${arch}) unpacked bundle at ${winOutDir}`);
 }

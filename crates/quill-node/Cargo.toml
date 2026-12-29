@@ -8,6 +8,8 @@ authors.workspace = true
 default = []
 # Forward opt-in test-only synthetic backend for isolated macOS QA builds only.
 sync-local-test-backend = ["quill-core/sync-local-test-backend"]
+# Forward opt-in isolated signed macOS two-Mac sync test app identity.
+macos-sync-test-app = ["quill-core/macos-sync-test-app"]
 
 [lib]
 crate-type = ["cdylib"]

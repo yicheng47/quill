@@ -4,14 +4,19 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# Forward opt-in isolated signed macOS two-Mac sync test app identity.
+macos-sync-test-app = ["quill-core/macos-sync-test-app"]
+
 [[bin]]
 name = "quill-mcp"
 path = "src/main.rs"
 
 [dependencies]
 quill-core = { path = "../quill-core" }
+serde_json = "1"
 
 [dev-dependencies]
 rusqlite = "0.31"
-serde_json = "1"
 tempfile = "3"

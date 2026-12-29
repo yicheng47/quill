@@ -2,6 +2,12 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { app, shell } from "electron";
+import {
+  APP_BUILD_IDENTITY,
+  validateAddonBuildIdentity,
+  type NativeBuildIdentity,
+  type NativeHostVerification,
+} from "./buildIdentity";
 import { findRepoRoot, resolveDictPath, resolveMcpBinaryPath, resolvePdfiumPath } from "./paths";
 import { isSafeHttpUrl } from "./urlSecurity";
 
@@ -14,6 +20,9 @@ export interface JsBootConfig {
   mcpBinaryPath: string;
   pdfiumPath?: string;
   dictPath?: string;
+  expectedVariant?: string;
+  expectedBundleId?: string;
+  expectedIcloudContainerId?: string;
 }
 
 export interface JsHostEvent {
@@ -73,6 +82,8 @@ interface QuillNodeModule {
       onHostEvent: (event: JsHostEvent) => void,
     ): Promise<QuillCoreInstance>;
   };
+  getBuildIdentity(): NativeBuildIdentity;
+  verifySignedHostBundle(isDev: boolean): NativeHostVerification;
   resolveDefaultLogDir(isDev: boolean): string;
   probeIcloudContainer(isDev: boolean): Promise<IcloudProbeOutcome>;
   probeIcloudContainerSync(isDev: boolean): IcloudProbeOutcome;
@@ -111,9 +122,22 @@ let cachedModule: QuillNodeModule | null = null;
 
 function getModule(): QuillNodeModule {
   if (!cachedModule) {
-    cachedModule = loadQuillNode();
+    const loaded = loadQuillNode();
+    if (typeof loaded.getBuildIdentity !== "function") {
+      throw new Error("Loaded quill-node native addon is missing getBuildIdentity()");
+    }
+    validateAddonBuildIdentity(APP_BUILD_IDENTITY, loaded.getBuildIdentity());
+    cachedModule = loaded;
   }
   return cachedModule;
+}
+
+export function getNativeBuildIdentity(): NativeBuildIdentity {
+  return getModule().getBuildIdentity();
+}
+
+export function verifySignedHostBundle(isDev: boolean): NativeHostVerification {
+  return getModule().verifySignedHostBundle(isDev);
 }
 
 export function getLogDir(isDev: boolean): string {
@@ -149,6 +173,9 @@ export async function bootQuillCore(callbacks: HostCallbacks): Promise<QuillCore
       resourcesPath: process.resourcesPath,
       envDictPath: process.env.QUILL_DICT_PATH,
     }),
+    expectedVariant: APP_BUILD_IDENTITY.variant,
+    expectedBundleId: APP_BUILD_IDENTITY.bundleId,
+    expectedIcloudContainerId: APP_BUILD_IDENTITY.icloudContainerId,
   };
 
   return mod.QuillCore.boot(config, (ev) => {

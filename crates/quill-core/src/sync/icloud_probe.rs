@@ -4,13 +4,19 @@
 //! iCloud container off the UI/main thread without touching any library files,
 //! guessing container paths, or leaking account details or filesystem paths.
 
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub const ICLOUD_CONTAINER_ID: &str = "iCloud.com.wycstudios.quill";
-pub const EXPECTED_MAC_BUNDLE_ID: &str = "com.wycstudios.quill";
+use crate::paths::ACTIVE_BUILD_IDENTITY;
+#[cfg(any(target_os = "macos", test))]
+use crate::paths::{PROD_ICLOUD_CONTAINER_ID, SYNC_TEST_ICLOUD_CONTAINER_ID};
+
+pub const ICLOUD_CONTAINER_ID: &str = ACTIVE_BUILD_IDENTITY.icloud_container_id;
+pub const EXPECTED_MAC_BUNDLE_ID: &str = ACTIVE_BUILD_IDENTITY.bundle_id;
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,26 +82,66 @@ pub(crate) fn is_expected_mac_bundle() -> bool {
     })
 }
 
+/// Verify that a system-returned macOS ubiquity container URL path actually
+/// names the requested container (e.g. `iCloud~com~wycstudios~quill~test` for
+/// `iCloud.com.wycstudios.quill.test`) and NEVER aliases the production
+/// container when probing the isolated sync-test container.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_expected_container_url_path(path: &Path, container_id: &str) -> bool {
+    let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let tilde_name = container_id.replace('.', "~");
+    if container_id == SYNC_TEST_ICLOUD_CONTAINER_ID
+        && (leaf == PROD_ICLOUD_CONTAINER_ID || leaf == "iCloud~com~wycstudios~quill")
+    {
+        return false;
+    }
+    leaf == tilde_name || leaf == container_id
+}
+
 #[cfg(target_os = "macos")]
 fn resolve_macos_ubiquity_container(container_id: &str) -> IcloudProbeStatus {
+    use std::path::PathBuf;
+
     use objc2::rc::autoreleasepool;
     use objc2_foundation::{NSFileManager, NSString};
 
-    if !is_expected_mac_bundle() {
+    if container_id != ICLOUD_CONTAINER_ID {
+        return IcloudProbeStatus::RefusedUnbundled;
+    }
+    if ACTIVE_BUILD_IDENTITY.is_sync_test_app && container_id == PROD_ICLOUD_CONTAINER_ID {
+        return IcloudProbeStatus::RefusedUnbundled;
+    }
+    if !is_expected_mac_bundle()
+        || !crate::sync::icloud::native_macos::is_signed_and_entitled_mac_app()
+    {
         return IcloudProbeStatus::RefusedUnbundled;
     }
 
     autoreleasepool(|_| {
         let fm = NSFileManager::defaultManager();
         let ns_container = NSString::from_str(container_id);
-        let resolved = fm
-            .URLForUbiquityContainerIdentifier(Some(&ns_container))
-            .is_some_and(|url| url.isFileURL() && url.path().is_some());
-
-        if resolved {
-            IcloudProbeStatus::Resolved
-        } else {
-            IcloudProbeStatus::Unavailable
+        let Some(url) = fm.URLForUbiquityContainerIdentifier(Some(&ns_container)) else {
+            return IcloudProbeStatus::Unavailable;
+        };
+        if !url.isFileURL() {
+            return IcloudProbeStatus::Unavailable;
+        }
+        let Some(ns_path) = url.path() else {
+            return IcloudProbeStatus::Unavailable;
+        };
+        let resolved_path = PathBuf::from(ns_path.to_string());
+        if !is_expected_container_url_path(&resolved_path, container_id) {
+            return IcloudProbeStatus::RefusedUnbundled;
+        }
+        match std::fs::symlink_metadata(&resolved_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                IcloudProbeStatus::Unavailable
+            }
+            Ok(_) => IcloudProbeStatus::Resolved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => IcloudProbeStatus::Resolved,
+            Err(_) => IcloudProbeStatus::Unavailable,
         }
     })
 }
@@ -330,5 +376,49 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert_eq!(non_dev.status, IcloudProbeStatus::UnsupportedPlatform);
         assert!(non_dev.off_main_thread);
+    }
+
+    #[test]
+    fn container_url_path_matches_exact_container_and_rejects_production_aliasing() {
+        assert!(is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud~com~wycstudios~quill~test"),
+            SYNC_TEST_ICLOUD_CONTAINER_ID
+        ));
+        assert!(is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud.com.wycstudios.quill.test"),
+            SYNC_TEST_ICLOUD_CONTAINER_ID
+        ));
+        assert!(!is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud~com~wycstudios~quill"),
+            SYNC_TEST_ICLOUD_CONTAINER_ID
+        ));
+        assert!(!is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud.com.wycstudios.quill"),
+            SYNC_TEST_ICLOUD_CONTAINER_ID
+        ));
+        assert!(is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud~com~wycstudios~quill"),
+            PROD_ICLOUD_CONTAINER_ID
+        ));
+        assert!(!is_expected_container_url_path(
+            Path::new("/Users/tester/Library/Mobile Documents/iCloud~com~wycstudios~quill~test"),
+            PROD_ICLOUD_CONTAINER_ID
+        ));
+    }
+
+    #[test]
+    fn probe_constants_follow_compile_time_build_variant() {
+        #[cfg(not(feature = "macos-sync-test-app"))]
+        {
+            assert_eq!(ICLOUD_CONTAINER_ID, PROD_ICLOUD_CONTAINER_ID);
+            assert_eq!(EXPECTED_MAC_BUNDLE_ID, crate::paths::PROD_IDENTIFIER);
+        }
+        #[cfg(feature = "macos-sync-test-app")]
+        {
+            assert_eq!(ICLOUD_CONTAINER_ID, SYNC_TEST_ICLOUD_CONTAINER_ID);
+            assert_eq!(EXPECTED_MAC_BUNDLE_ID, crate::paths::SYNC_TEST_IDENTIFIER);
+            assert_ne!(ICLOUD_CONTAINER_ID, PROD_ICLOUD_CONTAINER_ID);
+            assert_ne!(EXPECTED_MAC_BUNDLE_ID, crate::paths::PROD_IDENTIFIER);
+        }
     }
 }

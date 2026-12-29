@@ -41,23 +41,27 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, AnyThread};
 use objc2_core_foundation::CFRunLoop;
 use objc2_foundation::{
-    NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSFileCoordinator,
-    NSFileCoordinatorReadingOptions, NSFileCoordinatorWritingOptions, NSFileManager,
-    NSKeyedArchiveRootObjectKey, NSKeyedArchiver, NSKeyedUnarchiver, NSMetadataQuery,
-    NSMetadataQueryDidFinishGatheringNotification, NSMetadataQueryDidUpdateNotification,
-    NSMetadataQueryUbiquitousDocumentsScope, NSNotification, NSNotificationCenter, NSNumber,
-    NSOperationQueue, NSPredicate, NSRunLoop, NSString, NSURLFileSizeKey, NSURLIsDirectoryKey,
-    NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLResourceKey,
-    NSURLUbiquitousItemDownloadingErrorKey, NSURLUbiquitousItemDownloadingStatusCurrent,
-    NSURLUbiquitousItemDownloadingStatusDownloaded,
+    NSArray, NSBundle, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError,
+    NSFileCoordinator, NSFileCoordinatorReadingOptions, NSFileCoordinatorWritingOptions,
+    NSFileManager, NSKeyedArchiveRootObjectKey, NSKeyedArchiver, NSKeyedUnarchiver,
+    NSMetadataQuery, NSMetadataQueryDidFinishGatheringNotification,
+    NSMetadataQueryDidUpdateNotification, NSMetadataQueryUbiquitousDocumentsScope, NSNotification,
+    NSNotificationCenter, NSNumber, NSOperationQueue, NSPredicate, NSRunLoop, NSString,
+    NSURLFileSizeKey, NSURLIsDirectoryKey, NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey,
+    NSURLResourceKey, NSURLUbiquitousItemDownloadingErrorKey,
+    NSURLUbiquitousItemDownloadingStatusCurrent, NSURLUbiquitousItemDownloadingStatusDownloaded,
     NSURLUbiquitousItemDownloadingStatusKey, NSURLUbiquitousItemDownloadingStatusNotDownloaded,
     NSURLUbiquitousItemHasUnresolvedConflictsKey, NSURLUbiquitousItemIsDownloadingKey,
     NSURLUbiquitousItemIsUploadedKey, NSURLUbiquitousItemIsUploadingKey,
     NSURLUbiquitousItemUploadingErrorKey, NSUbiquityIdentityDidChangeNotification, NSURL,
 };
 
+use crate::paths::{ACTIVE_BUILD_IDENTITY, APPLE_TEAM_ID, PROD_ICLOUD_CONTAINER_ID, PROD_IDENTIFIER, SYNC_TEST_IDENTIFIER};
+#[cfg(test)]
+use crate::paths::SYNC_TEST_ICLOUD_CONTAINER_ID;
 use crate::sync::icloud_probe::{
-    is_expected_mac_bundle, is_off_main_thread, EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
+    is_expected_container_url_path, is_expected_mac_bundle, is_off_main_thread,
+    EXPECTED_MAC_BUNDLE_ID, ICLOUD_CONTAINER_ID,
 };
 
 use super::{
@@ -72,6 +76,10 @@ const K_SEC_CS_SIGNING_INFORMATION: u32 = 2;
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
+    static kSecCodeInfoIdentifier: *const std::ffi::c_void;
+    static kSecCodeInfoTeamIdentifier: *const std::ffi::c_void;
+    static kSecCodeInfoEntitlementsDict: *const std::ffi::c_void;
+
     fn SecCodeCopySelf(flags: u32, self_code: *mut *mut std::ffi::c_void) -> i32;
     fn SecCodeCheckValidity(
         code: *mut std::ffi::c_void,
@@ -83,21 +91,342 @@ unsafe extern "C" {
         flags: u32,
         information: *mut *mut std::ffi::c_void,
     ) -> i32;
+
+    fn CMSDecoderCreate(cms_decoder_out: *mut *mut std::ffi::c_void) -> i32;
+    fn CMSDecoderUpdateMessage(
+        cms_decoder: *mut std::ffi::c_void,
+        msg_bytes: *const std::ffi::c_void,
+        msg_bytes_len: usize,
+    ) -> i32;
+    fn CMSDecoderFinalizeMessage(cms_decoder: *mut std::ffi::c_void) -> i32;
+    fn CMSDecoderCopyContent(
+        cms_decoder: *mut std::ffi::c_void,
+        content_out: *mut *const std::ffi::c_void,
+    ) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
+    fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFPropertyListCreateWithData(
+        allocator: *const std::ffi::c_void,
+        data: *const std::ffi::c_void,
+        options: usize,
+        format: *mut usize,
+        error: *mut *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
 }
 
-/// Verify at runtime that the active macOS host is the signed
-/// `com.wycstudios.quill` app bundle carrying the
-/// `com.apple.developer.icloud-container-identifiers` entitlement containing
-/// `iCloud.com.wycstudios.quill`. Fails closed for dev/unbundled/unsigned
-/// binaries and binaries missing the container entitlement.
-pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
+struct CfGuard(*const std::ffi::c_void);
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer was retained by CoreFoundation/Security Copy/Create API.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn ns_dict_string(dict: &NSDictionary<AnyObject, AnyObject>, key: &str) -> Option<String> {
+    let k = NSString::from_str(key);
+    let k_obj: &AnyObject = &k;
+    dict.objectForKey(k_obj)
+        .and_then(|o| o.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+}
+
+fn ns_dict_string_array(
+    dict: &NSDictionary<AnyObject, AnyObject>,
+    key: &str,
+) -> Option<Vec<String>> {
+    let k = NSString::from_str(key);
+    let k_obj: &AnyObject = &k;
+    let arr = dict
+        .objectForKey(k_obj)
+        .and_then(|o| o.downcast::<NSArray>().ok())?;
+    let mut out = Vec::with_capacity(arr.count());
+    for idx in 0..arr.count() {
+        let item = arr.objectAtIndex(idx);
+        let Ok(s) = item.downcast::<NSString>() else {
+            return None;
+        };
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn is_restricted_icloud_entitlement_key(key: &str) -> bool {
+    key.starts_with("com.apple.developer.icloud")
+        || key.starts_with("com.apple.developer.ubiquity")
+        || key == "com.apple.application-identifier"
+        || key == "com.apple.developer.team-identifier"
+}
+
+fn validate_signed_entitlements_dict(
+    ent_dict: &NSDictionary<AnyObject, AnyObject>,
+    expected_bundle_id: &str,
+    expected_team_id: &str,
+    expected_container_id: &str,
+) -> Result<(), &'static str> {
+    if expected_bundle_id == SYNC_TEST_IDENTIFIER
+        && (expected_container_id == PROD_ICLOUD_CONTAINER_ID
+            || expected_bundle_id == PROD_IDENTIFIER)
+    {
+        return Err("sync_test_production_identity_forbidden");
+    }
+
+    let expected_app_id = format!("{expected_team_id}.{expected_bundle_id}");
+    if ns_dict_string(ent_dict, "com.apple.application-identifier").as_deref()
+        != Some(expected_app_id.as_str())
+    {
+        return Err("entitlement_app_id_mismatch");
+    }
+    if ns_dict_string(ent_dict, "com.apple.developer.team-identifier").as_deref()
+        != Some(expected_team_id)
+    {
+        return Err("entitlement_team_id_mismatch");
+    }
+    if ns_dict_string_array(ent_dict, "com.apple.developer.icloud-services").as_deref()
+        != Some(&["CloudDocuments".to_string()][..])
+    {
+        return Err("entitlement_icloud_services_mismatch");
+    }
+    let expected_containers = [expected_container_id.to_string()];
+    if ns_dict_string_array(ent_dict, "com.apple.developer.icloud-container-identifiers").as_deref()
+        != Some(&expected_containers[..])
+    {
+        return Err("entitlement_icloud_containers_mismatch");
+    }
+    if ns_dict_string_array(
+        ent_dict,
+        "com.apple.developer.ubiquity-container-identifiers",
+    )
+    .as_deref()
+        != Some(&expected_containers[..])
+    {
+        return Err("entitlement_ubiquity_containers_mismatch");
+    }
+    if ns_dict_string(ent_dict, "com.apple.developer.icloud-container-environment").as_deref()
+        != Some("Production")
+    {
+        return Err("entitlement_icloud_environment_mismatch");
+    }
+
+    let keys = ent_dict.allKeys();
+    let mut restricted_count = 0usize;
+    for idx in 0..keys.count() {
+        let key_obj = keys.objectAtIndex(idx);
+        let Ok(key_str) = key_obj.downcast::<NSString>() else {
+            return Err("entitlement_non_string_key");
+        };
+        let key_s = key_str.to_string();
+        if is_restricted_icloud_entitlement_key(&key_s) {
+            restricted_count += 1;
+        }
+    }
+    if restricted_count != 6 {
+        return Err("entitlement_unexpected_restricted_keys");
+    }
+
+    Ok(())
+}
+
+fn decode_cms_content(cms_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if cms_bytes.is_empty() {
+        return Err("profile_empty");
+    }
+    let mut decoder_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: Passing a valid out-pointer to `CMSDecoderCreate`.
+    let rc_create = unsafe { CMSDecoderCreate(&mut decoder_ptr) };
+    if rc_create != 0 || decoder_ptr.is_null() {
+        return Err("profile_cms_decoder_create_failed");
+    }
+    let _decoder_guard = CfGuard(decoder_ptr);
+
+    // SAFETY: `decoder_ptr` is valid and `cms_bytes` slice is valid for its length.
+    let rc_update = unsafe {
+        CMSDecoderUpdateMessage(
+            decoder_ptr,
+            cms_bytes.as_ptr().cast::<std::ffi::c_void>(),
+            cms_bytes.len(),
+        )
+    };
+    if rc_update != 0 {
+        return Err("profile_cms_decode_failed");
+    }
+
+    // SAFETY: `decoder_ptr` is valid and has received message bytes.
+    let rc_final = unsafe { CMSDecoderFinalizeMessage(decoder_ptr) };
+    if rc_final != 0 {
+        return Err("profile_cms_finalize_failed");
+    }
+
+    let mut content_ptr: *const std::ffi::c_void = std::ptr::null();
+    // SAFETY: `decoder_ptr` is finalized; `CMSDecoderCopyContent` retains a `CFDataRef`.
+    let rc_content = unsafe { CMSDecoderCopyContent(decoder_ptr, &mut content_ptr) };
+    if rc_content != 0 || content_ptr.is_null() {
+        return Err("profile_cms_content_missing");
+    }
+    let _content_guard = CfGuard(content_ptr);
+
+    autoreleasepool(|_| {
+        // SAFETY: `content_ptr` is a valid retained `CFDataRef` toll-free bridged to `NSData`.
+        let data: &NSData = unsafe { &*(content_ptr as *const NSData) };
+        let out = data.to_vec();
+        if out.is_empty() {
+            Err("profile_plist_empty")
+        } else {
+            Ok(out)
+        }
+    })
+}
+
+pub(crate) fn validate_provisioning_profile_plist_bytes(
+    plist_bytes: &[u8],
+    expected_bundle_id: &str,
+    expected_team_id: &str,
+    expected_container_id: &str,
+    now_epoch_secs: f64,
+) -> Result<(), &'static str> {
+    if plist_bytes.is_empty() {
+        return Err("profile_plist_empty");
+    }
+    autoreleasepool(|_| {
+        let ns_data = NSData::with_bytes(plist_bytes);
+        let data_ptr = (&*ns_data as *const NSData).cast::<std::ffi::c_void>();
+        let mut cf_err: *const std::ffi::c_void = std::ptr::null();
+        // SAFETY: `data_ptr` is a valid `NSData`/`CFDataRef` for this call.
+        let plist_ptr = unsafe {
+            CFPropertyListCreateWithData(
+                std::ptr::null(),
+                data_ptr,
+                0,
+                std::ptr::null_mut(),
+                &mut cf_err,
+            )
+        };
+        let _err_guard = CfGuard(cf_err);
+        if plist_ptr.is_null() {
+            return Err("profile_plist_parse_failed");
+        }
+        let _plist_guard = CfGuard(plist_ptr);
+
+        // SAFETY: `plist_ptr` is a non-null CoreFoundation object.
+        if unsafe { CFGetTypeID(plist_ptr) != CFDictionaryGetTypeID() } {
+            return Err("profile_plist_not_dict");
+        }
+        // SAFETY: Verified to be a `CFDictionaryRef`, toll-free bridged to `NSDictionary`.
+        let profile_dict: &NSDictionary<AnyObject, AnyObject> =
+            unsafe { &*(plist_ptr as *const NSDictionary<AnyObject, AnyObject>) };
+
+        // 1. ExpirationDate must exist and be strictly in the future.
+        let exp_key = NSString::from_str("ExpirationDate");
+        let exp_key_obj: &AnyObject = &exp_key;
+        let Some(exp_date) = profile_dict
+            .objectForKey(exp_key_obj)
+            .and_then(|o| o.downcast::<NSDate>().ok())
+        else {
+            return Err("profile_expiration_missing");
+        };
+        if exp_date.timeIntervalSince1970() <= now_epoch_secs {
+            return Err("profile_expired");
+        }
+
+        // 2. Platform must include OSX.
+        let Some(platforms) = ns_dict_string_array(profile_dict, "Platform") else {
+            return Err("profile_platform_missing");
+        };
+        if !platforms.iter().any(|p| p == "OSX") {
+            return Err("profile_platform_not_osx");
+        }
+
+        // 3. DeveloperCertificates must be a non-empty array.
+        let certs_key = NSString::from_str("DeveloperCertificates");
+        let certs_key_obj: &AnyObject = &certs_key;
+        let Some(certs_arr) = profile_dict
+            .objectForKey(certs_key_obj)
+            .and_then(|o| o.downcast::<NSArray>().ok())
+        else {
+            return Err("profile_certs_missing");
+        };
+        if certs_arr.count() == 0 {
+            return Err("profile_certs_empty");
+        }
+
+        // 4. Entitlements must pin exact application-id, team-id, and container lists.
+        let ent_key = NSString::from_str("Entitlements");
+        let ent_key_obj: &AnyObject = &ent_key;
+        let Some(ent_dict) = profile_dict
+            .objectForKey(ent_key_obj)
+            .and_then(|o| o.downcast::<NSDictionary>().ok())
+        else {
+            return Err("profile_entitlements_missing");
+        };
+
+        let expected_app_id = format!("{expected_team_id}.{expected_bundle_id}");
+        if ns_dict_string(&ent_dict, "com.apple.application-identifier").as_deref()
+            != Some(expected_app_id.as_str())
+        {
+            return Err("profile_app_id_mismatch");
+        }
+        if ns_dict_string(&ent_dict, "com.apple.developer.team-identifier").as_deref()
+            != Some(expected_team_id)
+        {
+            return Err("profile_team_id_mismatch");
+        }
+
+        let expected_containers = [expected_container_id.to_string()];
+        let icloud_containers =
+            ns_dict_string_array(&ent_dict, "com.apple.developer.icloud-container-identifiers");
+        if icloud_containers.as_deref() != Some(&expected_containers[..]) {
+            return Err("profile_icloud_containers_mismatch");
+        }
+        let ubiquity_containers =
+            ns_dict_string_array(&ent_dict, "com.apple.developer.ubiquity-container-identifiers");
+        if ubiquity_containers.as_deref() != Some(&expected_containers[..]) {
+            return Err("profile_ubiquity_containers_mismatch");
+        }
+
+        // Services may be "*" (Apple Developer ID profile wildcard) or an array containing CloudDocuments.
+        let services_ok =
+            ns_dict_string(&ent_dict, "com.apple.developer.icloud-services").as_deref()
+                == Some("*")
+                || ns_dict_string_array(&ent_dict, "com.apple.developer.icloud-services")
+                    .is_some_and(|vals| vals.iter().any(|v| v == "CloudDocuments"));
+        if !services_ok {
+            return Err("profile_icloud_services_mismatch");
+        }
+
+        // Container environment may be "Production" or an array containing "Production".
+        let env_ok =
+            ns_dict_string(&ent_dict, "com.apple.developer.icloud-container-environment").as_deref()
+                == Some("Production")
+                || ns_dict_string_array(&ent_dict, "com.apple.developer.icloud-container-environment")
+                    .is_some_and(|vals| vals.iter().any(|v| v == "Production"));
+        if !env_ok {
+            return Err("profile_icloud_environment_mismatch");
+        }
+
+        Ok(())
+    })
+}
+
+/// Verify at runtime that the active macOS host is the signed bundle matching
+/// the compile-time build identity (`EXPECTED_MAC_BUNDLE_ID`, `APPLE_TEAM_ID`),
+/// carrying the exact scoped restricted iCloud entitlements for
+/// `ICLOUD_CONTAINER_ID` AND a valid non-symlink embedded provisioning profile
+/// matching the exact same application ID, team, and container lists.
+pub fn verify_signed_mac_host_bundle() -> Result<(), &'static str> {
+    if ACTIVE_BUILD_IDENTITY.is_sync_test_app
+        && (EXPECTED_MAC_BUNDLE_ID == PROD_IDENTIFIER
+            || ICLOUD_CONTAINER_ID == PROD_ICLOUD_CONTAINER_ID)
+    {
+        return Err("sync_test_production_identity_forbidden");
+    }
     if !is_expected_mac_bundle() {
-        return false;
+        return Err("bundle_identifier_mismatch");
     }
 
     autoreleasepool(|_| {
@@ -105,18 +434,7 @@ pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
         // SAFETY: Passing zero flags and a valid out-pointer to `SecCodeCopySelf`.
         let status_self = unsafe { SecCodeCopySelf(0, &mut code_ptr) };
         if status_self != 0 || code_ptr.is_null() {
-            return false;
-        }
-
-        // Guard CFRelease of `code_ptr`.
-        struct CfGuard(*const std::ffi::c_void);
-        impl Drop for CfGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Pointer was retained by CoreFoundation/Security Copy API.
-                    unsafe { CFRelease(self.0) };
-                }
-            }
+            return Err("seccode_copy_self_failed");
         }
         let _code_guard = CfGuard(code_ptr);
 
@@ -124,7 +442,7 @@ pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
         // SAFETY: `code_ptr` is a valid `SecCodeRef` from `SecCodeCopySelf`.
         let status_valid = unsafe { SecCodeCheckValidity(code_ptr, 0, std::ptr::null_mut()) };
         if status_valid != 0 {
-            return false;
+            return Err("seccode_signature_invalid");
         }
 
         let mut info_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -134,7 +452,7 @@ pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
             SecCodeCopySigningInformation(code_ptr, K_SEC_CS_SIGNING_INFORMATION, &mut info_ptr)
         };
         if status_info != 0 || info_ptr.is_null() {
-            return false;
+            return Err("seccode_signing_info_failed");
         }
         let _info_guard = CfGuard(info_ptr);
 
@@ -143,44 +461,68 @@ pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
         let info_dict: &NSDictionary<NSString, AnyObject> =
             unsafe { &*(info_ptr as *const NSDictionary<NSString, AnyObject>) };
 
-        let id_key = NSString::from_str("identifier");
+        // SAFETY: `kSecCodeInfo*` are immutable Security.framework `CFStringRef` constants.
+        let id_key: &NSString = unsafe { &*(kSecCodeInfoIdentifier as *const NSString) };
         let Some(ident) = info_dict
-            .objectForKey(&id_key)
+            .objectForKey(id_key)
             .and_then(|o| o.downcast::<NSString>().ok())
         else {
-            return false;
+            return Err("signing_identifier_missing");
         };
         if ident.to_string() != EXPECTED_MAC_BUNDLE_ID {
-            return false;
+            return Err("signing_identifier_mismatch");
         }
 
-        let ent_key = NSString::from_str("entitlements-dict");
-        let Some(ent_obj) = info_dict.objectForKey(&ent_key) else {
-            return false;
+        let team_key: &NSString = unsafe { &*(kSecCodeInfoTeamIdentifier as *const NSString) };
+        let Some(team) = info_dict
+            .objectForKey(team_key)
+            .and_then(|o| o.downcast::<NSString>().ok())
+        else {
+            return Err("signing_team_missing");
+        };
+        if team.to_string() != APPLE_TEAM_ID {
+            return Err("signing_team_mismatch");
+        }
+
+        let ent_key: &NSString = unsafe { &*(kSecCodeInfoEntitlementsDict as *const NSString) };
+        let Some(ent_obj) = info_dict.objectForKey(ent_key) else {
+            return Err("entitlements_missing");
         };
         let Ok(ent_dict) = ent_obj.downcast::<NSDictionary>() else {
-            return false;
+            return Err("entitlements_not_dict");
         };
+        validate_signed_entitlements_dict(
+            &ent_dict,
+            EXPECTED_MAC_BUNDLE_ID,
+            APPLE_TEAM_ID,
+            ICLOUD_CONTAINER_ID,
+        )?;
 
-        let containers_key = NSString::from_str("com.apple.developer.icloud-container-identifiers");
-        let containers_key_obj: &AnyObject = &containers_key;
-        let Some(containers_obj) = ent_dict.objectForKey(containers_key_obj) else {
-            return false;
-        };
-        let Ok(containers_arr) = containers_obj.downcast::<NSArray>() else {
-            return false;
-        };
-
-        for idx in 0..containers_arr.count() {
-            let item = containers_arr.objectAtIndex(idx);
-            if let Ok(s) = item.downcast::<NSString>() {
-                if s.to_string() == ICLOUD_CONTAINER_ID {
-                    return true;
-                }
-            }
+        let bundle_path = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
+        let profile_path = bundle_path
+            .join("Contents")
+            .join("embedded.provisionprofile");
+        let meta = fs::symlink_metadata(&profile_path).map_err(|_| "embedded_profile_missing")?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            return Err("embedded_profile_invalid");
         }
-        false
+        let cms_bytes = fs::read(&profile_path).map_err(|_| "embedded_profile_read_failed")?;
+        let plist_bytes = decode_cms_content(&cms_bytes)?;
+        let now_epoch_secs = chrono::Utc::now().timestamp() as f64;
+        validate_provisioning_profile_plist_bytes(
+            &plist_bytes,
+            EXPECTED_MAC_BUNDLE_ID,
+            APPLE_TEAM_ID,
+            ICLOUD_CONTAINER_ID,
+            now_epoch_secs,
+        )?;
+
+        Ok(())
     })
+}
+
+pub(crate) fn is_signed_and_entitled_mac_app() -> bool {
+    verify_signed_mac_host_bundle().is_ok()
 }
 
 /// Thread-safe wrapper around a retained `CFRunLoop` reference.
@@ -827,6 +1169,10 @@ impl IcloudSystemBackend for MacOsIcloudBackend {
                 return Err(IcloudError::ContainerUnavailable)
             }
         };
+
+        if !is_expected_container_url_path(&resolved, ICLOUD_CONTAINER_ID) {
+            return Err(IcloudError::PathAliasingRejected);
+        }
 
         let meta = fs::symlink_metadata(&resolved).map_err(|_| IcloudError::ContainerUnavailable)?;
         if meta.file_type().is_symlink() {
@@ -1526,5 +1872,238 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    fn parse_xml_plist_dict(xml: &str) -> Retained<NSDictionary<AnyObject, AnyObject>> {
+        let ns_data = NSData::with_bytes(xml.as_bytes());
+        let data_ptr = (&*ns_data as *const NSData).cast::<std::ffi::c_void>();
+        let mut cf_err: *const std::ffi::c_void = std::ptr::null();
+        let plist_ptr = unsafe {
+            CFPropertyListCreateWithData(
+                std::ptr::null(),
+                data_ptr,
+                0,
+                std::ptr::null_mut(),
+                &mut cf_err,
+            )
+        };
+        let _err_guard = CfGuard(cf_err);
+        assert!(!plist_ptr.is_null(), "test plist should parse");
+        assert_eq!(unsafe { CFGetTypeID(plist_ptr) }, unsafe {
+            CFDictionaryGetTypeID()
+        });
+        unsafe { Retained::from_raw(plist_ptr as *mut NSDictionary<AnyObject, AnyObject>) }
+            .expect("retained dictionary")
+    }
+
+    #[test]
+    fn signed_entitlements_validator_enforces_exact_test_scope_and_rejects_production_leak() {
+        let valid_test = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.application-identifier</key><string>49B2V2W538.com.wycstudios.quill.test</string>
+  <key>com.apple.developer.team-identifier</key><string>49B2V2W538</string>
+  <key>com.apple.developer.icloud-services</key><array><string>CloudDocuments</string></array>
+  <key>com.apple.developer.icloud-container-identifiers</key><array><string>iCloud.com.wycstudios.quill.test</string></array>
+  <key>com.apple.developer.ubiquity-container-identifiers</key><array><string>iCloud.com.wycstudios.quill.test</string></array>
+  <key>com.apple.developer.icloud-container-environment</key><string>Production</string>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict></plist>"#;
+        let dict = parse_xml_plist_dict(valid_test);
+        assert!(validate_signed_entitlements_dict(
+            &dict,
+            SYNC_TEST_IDENTIFIER,
+            APPLE_TEAM_ID,
+            SYNC_TEST_ICLOUD_CONTAINER_ID
+        )
+        .is_ok());
+        // Production policy must reject test entitlements and test policy must reject prod entitlements.
+        assert_eq!(
+            validate_signed_entitlements_dict(
+                &dict,
+                PROD_IDENTIFIER,
+                APPLE_TEAM_ID,
+                PROD_ICLOUD_CONTAINER_ID
+            ),
+            Err("entitlement_app_id_mismatch")
+        );
+
+        let with_prod_container = valid_test.replace(
+            "<string>iCloud.com.wycstudios.quill.test</string></array>",
+            "<string>iCloud.com.wycstudios.quill.test</string><string>iCloud.com.wycstudios.quill</string></array>",
+        );
+        assert_eq!(
+            validate_signed_entitlements_dict(
+                &parse_xml_plist_dict(&with_prod_container),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID
+            ),
+            Err("entitlement_icloud_containers_mismatch")
+        );
+
+        let with_extra_restricted = valid_test.replace(
+            "<key>com.apple.security.cs.allow-jit</key><true/>",
+            "<key>com.apple.developer.ubiquity-kvstore-identifier</key><string>49B2V2W538.com.wycstudios.quill.test</string>",
+        );
+        assert_eq!(
+            validate_signed_entitlements_dict(
+                &parse_xml_plist_dict(&with_extra_restricted),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID
+            ),
+            Err("entitlement_unexpected_restricted_keys")
+        );
+
+        let wrong_env = valid_test.replace("<string>Production</string>", "<string>Development</string>");
+        assert_eq!(
+            validate_signed_entitlements_dict(
+                &parse_xml_plist_dict(&wrong_env),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID
+            ),
+            Err("entitlement_icloud_environment_mismatch")
+        );
+    }
+
+    #[test]
+    fn provisioning_profile_validator_accepts_exact_test_profile_and_rejects_mismatches() {
+        let now_2026 = 1_798_450_000.0;
+        let valid_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>ExpirationDate</key><date>2028-01-01T00:00:00Z</date>
+  <key>Platform</key><array><string>OSX</string></array>
+  <key>DeveloperCertificates</key><array><data>AQID</data></array>
+  <key>Entitlements</key><dict>
+    <key>com.apple.application-identifier</key><string>49B2V2W538.com.wycstudios.quill.test</string>
+    <key>com.apple.developer.team-identifier</key><string>49B2V2W538</string>
+    <key>com.apple.developer.icloud-services</key><string>*</string>
+    <key>com.apple.developer.icloud-container-identifiers</key><array><string>iCloud.com.wycstudios.quill.test</string></array>
+    <key>com.apple.developer.ubiquity-container-identifiers</key><array><string>iCloud.com.wycstudios.quill.test</string></array>
+    <key>com.apple.developer.icloud-container-environment</key><string>Production</string>
+  </dict>
+</dict></plist>"#;
+
+        assert!(validate_provisioning_profile_plist_bytes(
+            valid_profile.as_bytes(),
+            SYNC_TEST_IDENTIFIER,
+            APPLE_TEAM_ID,
+            SYNC_TEST_ICLOUD_CONTAINER_ID,
+            now_2026
+        )
+        .is_ok());
+
+        // Production profile must fail test validation.
+        let prod_profile = valid_profile
+            .replace("com.wycstudios.quill.test", "com.wycstudios.quill");
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                prod_profile.as_bytes(),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_app_id_mismatch")
+        );
+
+        // Expired profile must fail.
+        let expired = valid_profile.replace("2028-01-01T00:00:00Z", "2020-01-01T00:00:00Z");
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                expired.as_bytes(),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_expired")
+        );
+
+        // Wildcard container must fail.
+        let wildcard = valid_profile.replace(
+            "<string>iCloud.com.wycstudios.quill.test</string>",
+            "<string>*</string>",
+        );
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                wildcard.as_bytes(),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_icloud_containers_mismatch")
+        );
+
+        // Extra production container alongside test container must fail.
+        let dual_container = valid_profile.replace(
+            "<string>iCloud.com.wycstudios.quill.test</string></array>",
+            "<string>iCloud.com.wycstudios.quill.test</string><string>iCloud.com.wycstudios.quill</string></array>",
+        );
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                dual_container.as_bytes(),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_icloud_containers_mismatch")
+        );
+
+        // Non-OSX profile must fail.
+        let ios_only = valid_profile.replace("<string>OSX</string>", "<string>iOS</string>");
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                ios_only.as_bytes(),
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_platform_not_osx")
+        );
+
+        // Non-dictionary plist (e.g. plain string) and malformed XML plist must both fail.
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                b"not-a-plist",
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_plist_not_dict")
+        );
+        assert_eq!(
+            validate_provisioning_profile_plist_bytes(
+                b"<?xml version=\"1.0\"?><plist><broken",
+                SYNC_TEST_IDENTIFIER,
+                APPLE_TEAM_ID,
+                SYNC_TEST_ICLOUD_CONTAINER_ID,
+                now_2026
+            ),
+            Err("profile_plist_parse_failed")
+        );
+    }
+
+    #[test]
+    fn security_framework_code_info_keys_and_cms_decoder_fail_closed_on_bad_input() {
+        autoreleasepool(|_| {
+            let id_key: &NSString = unsafe { &*(kSecCodeInfoIdentifier as *const NSString) };
+            let team_key: &NSString = unsafe { &*(kSecCodeInfoTeamIdentifier as *const NSString) };
+            let ent_key: &NSString =
+                unsafe { &*(kSecCodeInfoEntitlementsDict as *const NSString) };
+            assert_eq!(id_key.to_string(), "identifier");
+            assert_eq!(team_key.to_string(), "teamid");
+            assert_eq!(ent_key.to_string(), "entitlements-dict");
+        });
+
+        assert_eq!(decode_cms_content(b""), Err("profile_empty"));
+        assert!(decode_cms_content(b"not-valid-cms-bytes").is_err());
     }
 }
