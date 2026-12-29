@@ -44,6 +44,8 @@ pub use downloads::{
 };
 pub use project::AffectedIds;
 pub use prune::{prune_local_writer_history, PruneOutcome, RETAINED_CONFIRMED_GENERATIONS};
+#[cfg(test)]
+pub(crate) use prune::prune_local_writer_history_with_hook;
 pub use receive::ReceiveOutcome;
 
 pub(crate) use downloads::{
@@ -675,15 +677,44 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
         pre_siblings.dedup();
     }
 
+    // 4c. Fail closed if a previously established bound library vanished from
+    //     remote storage (zero visible manifests — including when only a
+    //     leftover placeholder or incomplete discovery remains): never publish
+    //     into or prune a missing/uncertain destination and never advance
+    //     `last_verified_sync_at`.
+    if pre_siblings.is_empty() {
+        if let Some(missing_err) = check_confirmed_library_still_present(
+            db,
+            token,
+            provider,
+            &library_prefix,
+            receive.remote_manifests_seen,
+        )? {
+            let rec_err = ReconcileError::Provider(missing_err);
+            let _ = record_reconcile_attempt_error(
+                db,
+                token,
+                runtime_mode,
+                abort_flag,
+                trigger,
+                mcp_snapshot.as_ref(),
+                &rec_err.to_string(),
+                now,
+            );
+            return Err(rec_err);
+        }
+    }
+
     // 5. Publish any local edits (desktop, standalone MCP, Keep choices,
     //    conflict resolutions, or fork-rotated edits). Route remote checks and
     //    any mid-publish GenerationConflict recovery through the exact same
     //    atomic receive+projection+download-queue transaction so late racing
     //    forks or prior-writer advances never commit unprojected, while
     //    guarding unsafe publication if any peer manifest is transiently
-    //    unreadable, unexpected siblings appear, OR container discovery was
-    //    incomplete/conflicted. Idle passes publish 0 bytes!
+    //    unreadable, unexpected siblings appear, the previously confirmed
+    //    remote library vanished, OR container discovery was incomplete.
     let mut late_siblings: Vec<LibraryId> = Vec::new();
+    let mut late_missing_library: Option<ProviderError> = None;
     let publish = if !pre_siblings.is_empty() {
         PublishCycleOutcome::PausedAmbiguousSiblings {
             remote_check: receive.remote_check.clone(),
@@ -741,6 +772,21 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
                         Ok(_) => None,
                         Err(err) => Some(err),
                     };
+                let missing_guard_err = if sibling_guard_err.is_none() {
+                    let err_opt = check_confirmed_library_still_present(
+                        db,
+                        token,
+                        provider,
+                        &library_prefix,
+                        late_rec.remote_manifests_seen,
+                    )?;
+                    if let Some(ref err) = err_opt {
+                        late_missing_library = Some(err.clone());
+                    }
+                    err_opt
+                } else {
+                    None
+                };
                 let publish_guard_err = late_rec
                     .transient_peer_manifest_errors
                     .first()
@@ -751,6 +797,7 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
                         ),
                     })
                     .or(sibling_guard_err)
+                    .or(missing_guard_err)
                     .or_else(|| {
                         provider
                             .unresolved_discovery_reason(&library_prefix)
@@ -768,9 +815,17 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
             },
         ) {
             Ok(res) => res,
-            Err(ReconcileError::Publish(DurablePublishError::Provider(_)))
-                if !late_siblings.is_empty() =>
+            Err(ReconcileError::Publish(DurablePublishError::Provider(ref perr)))
+                if !late_siblings.is_empty()
+                    || perr.to_string().contains("ambiguous_sibling_libraries") =>
             {
+                if late_siblings.is_empty() {
+                    if let Ok(sibs) =
+                        discover_unexpected_siblings(provider, &token.destination.library_id)
+                    {
+                        late_siblings = sibs;
+                    }
+                }
                 PublishCycleOutcome::PausedAmbiguousSiblings {
                     remote_check: receive.remote_check.clone(),
                 }
@@ -798,6 +853,46 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
         }
     };
 
+    if pre_siblings.is_empty() && late_siblings.is_empty() {
+        if let Some(missing_err) = late_missing_library {
+            let rec_err = ReconcileError::Provider(missing_err);
+            let _ = record_reconcile_attempt_error(
+                db,
+                token,
+                runtime_mode,
+                abort_flag,
+                trigger,
+                mcp_snapshot.as_ref(),
+                &rec_err.to_string(),
+                now,
+            );
+            return Err(rec_err);
+        }
+        if provider
+            .unresolved_discovery_reason(&library_prefix)
+            .is_some_and(|r| r.contains("remote_library_missing"))
+        {
+            let rec_err = ReconcileError::Provider(ProviderError::Transient {
+                key: Box::new(ObjectKey::blob(
+                    token.destination.library_id.clone(),
+                    Sha256Digest::from_bytes(&[]),
+                )),
+                reason: "remote_library_missing".to_string(),
+            });
+            let _ = record_reconcile_attempt_error(
+                db,
+                token,
+                runtime_mode,
+                abort_flag,
+                trigger,
+                mcp_snapshot.as_ref(),
+                &rec_err.to_string(),
+                now,
+            );
+            return Err(rec_err);
+        }
+    }
+
     check_not_aborted(abort_flag)?;
 
     // 6. Discover sibling libraries across the container BEFORE any pruning so
@@ -805,12 +900,21 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
     //    simultaneous creations), and check for unresolved remote placeholders
     //    or incomplete discovery. Never auto-join or claim success across
     //    siblings or incomplete listings.
-    let sibling_libraries = if !pre_siblings.is_empty() {
+    let mut sibling_libraries = if !pre_siblings.is_empty() {
         pre_siblings
     } else if !late_siblings.is_empty() {
         late_siblings
     } else {
         discover_unexpected_siblings(provider, &token.destination.library_id)?
+    };
+    let publish = if !sibling_libraries.is_empty()
+        && matches!(publish, PublishCycleOutcome::NeedsRetry { .. })
+    {
+        PublishCycleOutcome::PausedAmbiguousSiblings {
+            remote_check: receive.remote_check.clone(),
+        }
+    } else {
+        publish
     };
 
     let pre_prune_unresolved_placeholders = provider.has_unresolved_placeholders(&library_prefix);
@@ -820,30 +924,88 @@ fn reconcile_with_hooks_and_siblings<P: SyncObjectProvider>(
     //     unreachable metadata chunks after a new confirmation (retaining
     //     latest 3 confirmed generations + staged work; skipping under any
     //     sibling ambiguity or discovery uncertainty).
-    let prune = if !sibling_libraries.is_empty() {
-        PruneOutcome::SkippedUnsafe {
-            reason: format!(
-                "ambiguous_sibling_libraries: {} unexpected sibling library(ies) detected",
-                sibling_libraries.len()
-            ),
-        }
+    let (prune, prune_detected_sibling, prune_detected_missing) = if !sibling_libraries.is_empty() {
+        (
+            PruneOutcome::SkippedUnsafe {
+                reason: format!(
+                    "ambiguous_sibling_libraries: {} unexpected sibling library(ies) detected",
+                    sibling_libraries.len()
+                ),
+            },
+            false,
+            false,
+        )
     } else if let Some(ref reason) = pre_prune_unresolved_discovery {
-        PruneOutcome::SkippedUnsafe {
-            reason: format!("incomplete_discovery: {reason}"),
-        }
+        (
+            PruneOutcome::SkippedUnsafe {
+                reason: format!("incomplete_discovery: {reason}"),
+            },
+            false,
+            false,
+        )
     } else {
-        prune_local_writer_history(db, token, runtime_mode, provider, now)?
+        let exec = prune::prune_local_writer_history_detailed(
+            db,
+            token,
+            runtime_mode,
+            provider,
+            now,
+            None,
+        )?;
+        (
+            exec.outcome,
+            exec.detected_sibling,
+            exec.detected_missing_library,
+        )
     };
 
     // Re-read provider discovery/placeholder flags AFTER pruning so any
-    // incomplete listing or newly encountered placeholder recorded during
-    // `prune_local_writer_history` still prevents `verified_complete` and
-    // `last_verified_sync_at` from advancing (while a non-authoritative skip
-    // alone still permits verification).
+    // incomplete listing, mid-prune sibling detection, vanished target, or
+    // newly encountered placeholder recorded during `prune_local_writer_history`
+    // propagates cleanly into `sibling_libraries`, prevents `verified_complete`
+    // and `last_verified_sync_at` from advancing, and surfaces `paused_siblings`
+    // or `remote_library_missing` on the worker!
+    let post_prune_discovery = provider.unresolved_discovery_reason(&library_prefix);
+    let mid_prune_sibling = prune_detected_sibling
+        || post_prune_discovery
+            .as_deref()
+            .is_some_and(|r| r.contains("ambiguous_sibling_libraries"));
+    if sibling_libraries.is_empty() && mid_prune_sibling {
+        sibling_libraries = discover_unexpected_siblings(provider, &token.destination.library_id)?;
+    }
+    let mid_prune_missing = prune_detected_missing
+        || post_prune_discovery
+            .as_deref()
+            .is_some_and(|r| r.contains("remote_library_missing"));
+    if sibling_libraries.is_empty() && mid_prune_missing {
+        let rec_err = ReconcileError::Provider(ProviderError::Transient {
+            key: Box::new(ObjectKey::blob(
+                token.destination.library_id.clone(),
+                Sha256Digest::from_bytes(&[]),
+            )),
+            reason: "remote_library_missing".to_string(),
+        });
+        let _ = record_reconcile_attempt_error(
+            db,
+            token,
+            runtime_mode,
+            abort_flag,
+            trigger,
+            mcp_snapshot.as_ref(),
+            &rec_err.to_string(),
+            now,
+        );
+        return Err(rec_err);
+    }
+
     let has_unresolved_placeholders =
         pre_prune_unresolved_placeholders || provider.has_unresolved_placeholders(&library_prefix);
     let unresolved_discovery_reason = pre_prune_unresolved_discovery
-        .or_else(|| provider.unresolved_discovery_reason(&library_prefix));
+        .or(post_prune_discovery)
+        .or_else(|| {
+            (mid_prune_sibling && sibling_libraries.is_empty())
+                .then(|| "ambiguous_sibling_libraries".to_string())
+        });
 
     // 7. Advance `last_verified_sync_at` ONLY when ALL known required work is
     //    verified complete (zero incomplete writers, zero remaining download
@@ -891,6 +1053,90 @@ fn discover_unexpected_siblings<P: SyncObjectProvider>(
     siblings.sort();
     siblings.dedup();
     Ok(siblings)
+}
+
+fn check_confirmed_library_still_present<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    provider: &P,
+    library_prefix: &str,
+    remote_manifests_seen: usize,
+) -> ReconcileResult<Option<ProviderError>> {
+    if remote_manifests_seen > 0 {
+        return Ok(None);
+    }
+    if !has_confirmed_remote_history_on(&db.reader(), &token.destination)? {
+        return Ok(None);
+    }
+    let reason = if let Some(disc_reason) = provider.unresolved_discovery_reason(library_prefix) {
+        format!("incomplete_discovery ({disc_reason}); zero visible manifests for confirmed library")
+    } else if provider.has_unresolved_placeholders(library_prefix) {
+        "remote_library_missing: zero visible manifests with leftover placeholder under confirmed library"
+            .to_string()
+    } else {
+        "remote_library_missing".to_string()
+    };
+    Ok(Some(ProviderError::Transient {
+        key: Box::new(ObjectKey::blob(
+            token.destination.library_id.clone(),
+            Sha256Digest::from_bytes(&[]),
+        )),
+        reason,
+    }))
+}
+
+fn has_confirmed_remote_history_on(
+    conn: &Connection,
+    dest: &DestinationKey,
+) -> ReconcileResult<bool> {
+    let confirmed: bool = conn.query_row(
+        "SELECT
+            EXISTS(
+                SELECT 1 FROM sync_destination_writers
+                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                  AND last_confirmed_generation > 0
+            )
+            OR EXISTS(
+                SELECT 1 FROM sync_writer_manifest_receipts
+                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                  AND receipt_kind IN ('self_confirmed', 'remote_merged')
+            )
+            OR EXISTS(
+                SELECT 1 FROM sync_known_remote_blobs
+                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+            )
+            OR EXISTS(
+                SELECT 1 FROM sync_writer_receive_state
+                WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                  AND (last_applied_generation > 0 OR highest_seen_generation > 0)
+            )",
+        params![dest.provider, dest.account_id, dest.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    if confirmed {
+        return Ok(true);
+    }
+    let has_recovery_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_recovery_runs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_recovery_table {
+        return Ok(false);
+    }
+    let confirmed_recovery: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sync_recovery_runs
+            WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+              AND (
+                  (scenario = 'join_existing_v2' AND phase IN ('db_committed', 'publishing', 'completed', 'cancelled'))
+                  OR (scenario = 'legacy_migrate_to_v2' AND phase = 'completed' AND baseline_id IS NOT NULL)
+              )
+        )",
+        params![dest.provider, dest.account_id, dest.library_id.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(confirmed_recovery)
 }
 
 /// Standard testable reconciliation entry point for launch, resume,

@@ -60,6 +60,10 @@ pub struct ReceiveOutcome {
     /// during compatibility preflight. Non-empty blocks unsafe local
     /// publication while allowing healthy peer writers to be received.
     pub transient_peer_manifest_errors: Vec<(ObjectKey, String)>,
+    /// Number of validated remote writer manifests listed under this bound
+    /// library during receive (used to detect a vanished previously confirmed
+    /// library without confusing a brand-new initial setup).
+    pub remote_manifests_seen: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1442,6 +1446,11 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
             }
         }
         let current_writer = planned.active_writer;
+        let remote_manifests_seen = planned
+            .dedup_listed
+            .keys()
+            .filter(|k| matches!(k, ObjectKey::Manifest { .. }))
+            .count();
         let prior_writer_ids: BTreeSet<WriterId> = planned
             .prior_writer_branches
             .iter()
@@ -1619,6 +1628,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                 queued_downloads: 0,
                 used_delta_chunk_fast_path: false,
                 transient_peer_manifest_errors,
+                remote_manifests_seen,
             });
         }
 
@@ -1902,6 +1912,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                 queued_downloads,
                 used_delta_chunk_fast_path,
                 transient_peer_manifest_errors,
+                remote_manifests_seen,
             });
         }
 
@@ -1984,6 +1995,7 @@ pub(crate) fn receive_remote_updates<P: SyncObjectProvider>(
                     queued_downloads,
                     used_delta_chunk_fast_path,
                     transient_peer_manifest_errors,
+                    remote_manifests_seen,
                 });
             }
             Err(ReconcileError::Publish(DurablePublishError::ConcurrentStateChange { .. }))

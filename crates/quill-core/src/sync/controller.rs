@@ -42,11 +42,11 @@ use crate::sync::format::{
     LibraryId, ProtectionMode, Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
 };
 use crate::sync::icloud::{
-    load_bound_account_token, resolve_icloud_container, resume_icloud_if_same_account,
-    save_bound_account_token, verify_or_pause_exact_binding, AccountSwitchConfirmation,
-    AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError, IcloudObserverHandle,
-    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, ListingResult, OpaqueAccountToken,
-    ReadOnlyIcloudInspector, ResolvedIcloudContainer, UbiquitousItemState,
+    default_icloud_library_id, load_bound_account_token, resolve_icloud_container,
+    resume_icloud_if_same_account, save_bound_account_token, verify_or_pause_exact_binding,
+    AccountSwitchConfirmation, AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError,
+    IcloudObserverHandle, IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, ListingResult,
+    OpaqueAccountToken, ReadOnlyIcloudInspector, ResolvedIcloudContainer, UbiquitousItemState,
     DEFAULT_MIN_FREE_SPACE_BYTES, ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::icloud_probe::DEFAULT_PROBE_TIMEOUT;
@@ -112,6 +112,8 @@ fn map_icloud_err_code(err: &IcloudError) -> &'static str {
         IcloudError::CoordinatorFailed { .. } => "verification_failed",
         IcloudError::PermissionDenied => "permission_denied",
         IcloudError::Cancelled => "cancelled",
+        IcloudError::AmbiguousSiblingLibraries => "ambiguous_sibling_libraries",
+        IcloudError::RemoteLibraryMissing => "remote_library_missing",
         IcloudError::TokenArchiveError { .. } => "account_mismatch",
         IcloudError::Io { code } if code == "other_destination_has_unresolved_stage" => {
             "other_destination_has_unresolved_stage"
@@ -140,7 +142,16 @@ fn map_recovery_err_code(err: &RecoveryError) -> &'static str {
         RecoveryError::AccountChanged { .. } => "account_mismatch",
         RecoveryError::LibraryMismatch { .. } => "library_mismatch",
         RecoveryError::InsufficientSpace { .. } => "low_disk_space",
-        RecoveryError::Blocked { .. } => "blocked",
+        RecoveryError::Blocked { reasons } => {
+            if reasons
+                .iter()
+                .any(|r| r.contains("SiblingLibrariesDetected") || r.contains("ambiguous_sibling"))
+            {
+                "ambiguous_sibling_libraries"
+            } else {
+                "blocked"
+            }
+        }
         RecoveryError::MissingDecision { .. } => "missing_decision",
         RecoveryError::InvalidDecision { .. } => "invalid_decision",
         RecoveryError::InvalidActivePath { .. } => "invalid_active_path",
@@ -160,12 +171,17 @@ fn map_recovery_err_code(err: &RecoveryError) -> &'static str {
         RecoveryError::DurablePublish(
             crate::sync::publish::DurablePublishError::AnotherDestinationActive { .. },
         ) => "another_destination_active",
-        RecoveryError::Provider(p) => {
+        RecoveryError::Provider(p)
+        | RecoveryError::Reconcile(crate::sync::reconcile::ReconcileError::Provider(p)) => {
             let s = p.to_string().to_ascii_lowercase();
             if s.contains("account_signed_out") {
                 "account_signed_out"
             } else if s.contains("account_mismatch") {
                 "account_mismatch"
+            } else if s.contains("ambiguous_sibling_libraries") {
+                "ambiguous_sibling_libraries"
+            } else if s.contains("remote_library_missing") {
+                "remote_library_missing"
             } else if s.contains("quota_exceeded") {
                 "quota_exceeded"
             } else if s.contains("offline") {
@@ -179,6 +195,15 @@ fn map_recovery_err_code(err: &RecoveryError) -> &'static str {
             } else {
                 "verification_failed"
             }
+        }
+        RecoveryError::CorruptState(s) if s.contains("remote_library_missing") => {
+            "remote_library_missing"
+        }
+        RecoveryError::CorruptState(s) if s.contains("is no longer empty before initial publication") => {
+            "destination_not_empty"
+        }
+        RecoveryError::CorruptState(s) if s.contains("incomplete_remote_state") => {
+            "incomplete_remote_migration"
         }
         RecoveryError::CorruptState(s) if s.contains("incomplete_discovery") => {
             "incomplete_discovery"
@@ -536,20 +561,8 @@ struct RedactedStatusChangedSignal {
 }
 
 // -----------------------------------------------------------------------------
-// Redacted IPC DTOs (zero paths, zero raw tokens/emails, zero private payloads)
+// Redacted IPC DTOs (zero paths, zero raw tokens/emails, zero library IDs/codes)
 // -----------------------------------------------------------------------------
-
-pub fn display_code_for_library_id(library_id: &str) -> String {
-    let alnum: String = library_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    if alnum.len() <= 6 {
-        alnum.to_ascii_uppercase()
-    } else {
-        alnum[alnum.len() - 6..].to_ascii_uppercase()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -568,8 +581,6 @@ pub struct LibrarySyncStatusSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedLibrarySummary {
-    pub library_id: String,
-    pub display_code: String,
     pub last_verified_sync_at: Option<i64>,
     pub pending_uploads: usize,
     pub pending_downloads: usize,
@@ -577,7 +588,6 @@ pub struct ConnectedLibrarySummary {
     pub failed_downloads: Vec<FailedBookDownloadItem>,
     pub total_books: usize,
     pub available_offline_books: usize,
-    pub sibling_libraries: Vec<SiblingLibrarySummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,18 +600,7 @@ pub struct FailedBookDownloadItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SiblingLibrarySummary {
-    pub library_id: String,
-    pub display_code: String,
-    pub is_connected: bool,
-    pub has_placeholders: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PausedAccountSummary {
-    pub library_id: String,
-    pub display_code: String,
     pub pending_upload_count: usize,
     pub has_unresolved_stage: bool,
     pub reason: String,
@@ -644,10 +643,10 @@ pub struct CompletedRecoverySummary {
 #[serde(rename_all = "camelCase")]
 pub struct CheckIcloudResult {
     /// `"preview_ready"` | `"choose_recovery_mode"` | `"multiple_libraries"` |
-    /// `"same_account_resumable"` | `"account_switch_confirmation_needed"`
+    /// `"same_account_resumable"` | `"reapproval_required"` |
+    /// `"account_switch_confirmation_needed"`
     pub outcome: String,
     pub inspection_handle: String,
-    pub libraries: Vec<SiblingLibrarySummary>,
     pub has_legacy_files: bool,
     pub legacy_book_count: usize,
     pub missing_local_book_count: usize,
@@ -659,13 +658,6 @@ pub struct CheckIcloudResult {
 pub struct SyncPreviewView {
     pub preview_handle: String,
     pub scenario: String,
-    pub library_id: Option<String>,
-    pub library_display_code: Option<String>,
-    /// True when `library_id` was freshly minted by core for a brand-new remote
-    /// destination (e.g. `empty_destination` or fresh `legacy_migrate_to_v2`
-    /// with no remote v2 library yet), so the UI should NOT send it back as an
-    /// explicit existing `targetLibraryId` on retry/refresh.
-    pub target_library_is_new: bool,
     pub requires_upload_consent: bool,
     pub disclosure_id: Option<String>,
     pub counts: PreviewCountsView,
@@ -676,7 +668,6 @@ pub struct SyncPreviewView {
     pub conflicts: Vec<PreviewConflictItem>,
     pub blockers: Vec<PreviewBlockerItem>,
     pub subsequent_legacy_writes_count: usize,
-    pub sibling_libraries: Vec<SiblingLibrarySummary>,
     pub account_switch_notice: bool,
     pub has_retryable_evicted_items: bool,
 }
@@ -751,8 +742,6 @@ pub struct ConfirmSyncResult {
     pub run_id: String,
     pub scenario: String,
     pub phase: String,
-    pub library_id: Option<String>,
-    pub library_display_code: Option<String>,
     pub books_copied_locally: usize,
     pub total_local_books: usize,
     pub awaiting_remote_confirmation: bool,
@@ -789,7 +778,6 @@ struct StoredInspection {
     opaque_account_id: String,
     v2_libraries: Vec<DiscoveredLibrary>,
     has_legacy_files: bool,
-    minted_create_library_id: Option<LibraryId>,
     account_switch_from: Option<DestinationKey>,
 }
 
@@ -801,9 +789,9 @@ struct StoredPreview {
     allowed_decisions: BTreeMap<String, Vec<ConflictDecisionChoice>>,
     uses_legacy_source: bool,
     audit_legacy_source: bool,
-    library_display_code: Option<String>,
     discovered_v2_library_ids: BTreeSet<String>,
     discovered_has_legacy_files: bool,
+    blocked_unverified_existing_v2: bool,
 }
 
 #[derive(Clone)]
@@ -1238,7 +1226,9 @@ impl LibrarySyncController {
             .clear();
         if let Some(ref err_str) = rec.unresolved_discovery_reason {
             let lower = err_str.to_ascii_lowercase();
-            let code = if lower.contains("quota") {
+            let code = if lower.contains("remote_library_missing") {
+                Some("remote_library_missing")
+            } else if lower.contains("quota") {
                 Some("quota_exceeded")
             } else if lower.contains("low_disk_space") || lower.contains("enospc") {
                 Some("low_disk_space")
@@ -1253,7 +1243,10 @@ impl LibrarySyncController {
                 .pending_pub_pause_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = code.map(str::to_string);
-            return matches!(code, Some("remote_format_unsupported"));
+            return matches!(
+                code,
+                Some("remote_format_unsupported") | Some("remote_library_missing")
+            );
         }
         *self
             .pending_pub_pause_error
@@ -1457,48 +1450,263 @@ impl LibrarySyncController {
         Ok(())
     }
 
-    /// When iCloud Drive has no v2 libraries yet, reuse the single local
-    /// disconnected library ID for THIS EXACT `(icloud, opaque_account_id)` if
-    /// destination isolation proves it owns local history safely (e.g., fresh
-    /// retry of a cancelled unfinished setup after confirmed Disconnect without
-    /// dropping any local edits or history). Otherwise mint a new `LibraryId`.
-    fn mint_or_reuse_same_account_library_id(
+    /// True if `(provider, account_id, library_id)` previously proved remote
+    /// existence (confirmed self or peer manifest, confirmed remote blob,
+    /// applied/seen remote writer generation, completed join of an existing v2
+    /// library, or completed legacy baseline migration). An empty local library
+    /// connected to an empty iCloud container that never wrote any remote
+    /// objects returns `false`; a missing previously established bound library
+    /// returns `true` and is NEVER treated as proof of a fresh account.
+    /// True ONLY when `run_id` has a validated on-disk journal proving it was a
+    /// fresh new-baseline legacy migration with explicitly zero prior remote
+    /// writers on `dest` (`will_publish_new_baseline == true` and
+    /// `expected_remote_writers_at_preview == Some(false)`). Older journals
+    /// missing that field (`None`) or runs that observed remote writers
+    /// (`Some(true)`) return `false` (fail closed).
+    fn is_proven_fresh_legacy_migration_run(&self, run_id: &str, dest: &DestinationKey) -> bool {
+        self.read_validated_disk_journal(run_id).is_ok_and(|j| {
+            j.run_id == run_id
+                && j.scenario == RecoveryScenario::LegacyMigrateToV2
+                && j.provider.as_deref() == Some(dest.provider.as_str())
+                && j.account_id.as_deref() == Some(dest.account_id.as_str())
+                && j.library_id.as_deref() == Some(dest.library_id.as_str())
+                && j.will_publish_new_baseline
+                && j.expected_remote_writers_at_preview == Some(false)
+        })
+    }
+
+    fn destination_was_previously_established(&self, dest: &DestinationKey) -> AppResult<bool> {
+        let conn = self.db.reader();
+        let established_in_db: bool = conn
+            .query_row(
+                "SELECT
+                EXISTS(
+                    SELECT 1 FROM sync_destination_writers
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                      AND last_confirmed_generation > 0
+                )
+                OR EXISTS(
+                    SELECT 1 FROM sync_writer_manifest_receipts
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                      AND receipt_kind IN ('self_confirmed', 'remote_merged')
+                )
+                OR EXISTS(
+                    SELECT 1 FROM sync_known_remote_blobs
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                )
+                OR EXISTS(
+                    SELECT 1 FROM sync_writer_receive_state
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                      AND (last_applied_generation > 0 OR highest_seen_generation > 0)
+                )
+                OR EXISTS(
+                    SELECT 1 FROM sync_recovery_runs
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                      AND (
+                          (scenario = 'join_existing_v2' AND phase IN ('db_committed', 'publishing', 'completed', 'cancelled'))
+                          OR (scenario = 'legacy_migrate_to_v2' AND phase = 'completed' AND baseline_id IS NOT NULL)
+                      )
+                )",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|_| sync_err("recovery_failed"))?;
+        if established_in_db {
+            return Ok(true);
+        }
+
+        // Any committed/publishing/cancelled `legacy_migrate_to_v2` run whose
+        // validated journal cannot prove a fresh new-baseline setup with zero
+        // prior writers (`Some(true)`, pre-upgrade `None`, or missing journal)
+        // MUST fail closed as previously established rather than being treated
+        // as an interrupted fresh setup.
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id FROM sync_recovery_runs
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND scenario = 'legacy_migrate_to_v2'
+                   AND phase IN ('db_committed', 'publishing', 'completed', 'cancelled')",
+            )
+            .map_err(|_| sync_err("recovery_failed"))?;
+        let legacy_run_ids: Vec<String> = stmt
+            .query_map(
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|_| sync_err("recovery_failed"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| sync_err("recovery_failed"))?;
+        drop(stmt);
+        drop(conn);
+
+        Ok(legacy_run_ids
+            .iter()
+            .any(|run_id| !self.is_proven_fresh_legacy_migration_run(run_id, dest)))
+    }
+
+    /// True ONLY when `(icloud, opaque_account_id, lib_id)` is a proven
+    /// same-account interrupted initial setup (`empty_destination` or a
+    /// journal-proven fresh `legacy_migrate_to_v2`, disconnected, never
+    /// confirmed remotely).
+    fn is_proven_interrupted_initial_setup(
         &self,
         opaque_account_id: &str,
-    ) -> AppResult<LibraryId> {
-        let candidates: Vec<String> = {
+        lib_id: &LibraryId,
+    ) -> AppResult<bool> {
+        let dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.clone())
+            .map_err(|_| sync_err("recovery_failed"))?;
+        if self.destination_was_previously_established(&dest)? {
+            return Ok(false);
+        }
+        let conn = self.db.reader();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT status, is_active FROM sync_destinations
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                params![ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| sync_err("recovery_failed"))?;
+        let Some((status, is_active)) = row else {
+            return Ok(false);
+        };
+        if status != "disconnected" || is_active != 0 {
+            return Ok(false);
+        }
+        let latest_run: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT run_id, scenario, phase FROM sync_recovery_runs
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND scenario != 'legacy_local_copy_back'
+                 ORDER BY rowid DESC
+                 LIMIT 1",
+                params![ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| sync_err("recovery_failed"))?;
+        drop(conn);
+        Ok(match latest_run {
+            Some((_, scenario, phase))
+                if scenario == "empty_destination"
+                    && matches!(
+                        phase.as_str(),
+                        "cancelled" | "failed" | "db_committed" | "publishing"
+                    ) =>
+            {
+                true
+            }
+            Some((run_id, scenario, phase))
+                if scenario == "legacy_migrate_to_v2"
+                    && matches!(
+                        phase.as_str(),
+                        "cancelled" | "failed" | "db_committed" | "publishing"
+                    ) =>
+            {
+                self.is_proven_fresh_legacy_migration_run(&run_id, &dest)
+            }
+            _ => false,
+        })
+    }
+
+    /// Resolve the destination `LibraryId` when complete iCloud container
+    /// discovery reports zero v2 libraries:
+    /// - Fresh account (no prior iCloud destination for `opaque_account_id`):
+    ///   ALWAYS uses the canonical `default` library ID (`Documents/v2/libraries/default/`).
+    /// - Proven same-account interrupted initial setup (`empty_destination` or
+    ///   journal-proven fresh `legacy_migrate_to_v2`, disconnected, never
+    ///   confirmed remotely, and isolated) OR a never-published empty setup
+    ///   (`empty_destination`, `completed`, zero remote objects ever
+    ///   confirmed): resumes its exact original destination ID.
+    /// - Previously confirmed/established bound library (or ambiguous prior
+    ///   destinations for this account) now missing from iCloud Drive: FAILS
+    ///   CLOSED with `remote_library_missing` — a missing bound library is
+    ///   never proof of a fresh account.
+    fn resolve_empty_discovery_library_id(&self, opaque_account_id: &str) -> AppResult<LibraryId> {
+        let rows: Vec<(String, String, i64)> = {
             let conn = self.db.reader();
             let mut stmt = conn
                 .prepare(
-                    "SELECT library_id FROM sync_destinations
+                    "SELECT library_id, status, is_active FROM sync_destinations
                      WHERE provider = ?1 AND account_id = ?2
-                       AND status = 'disconnected' AND is_active = 0
                      ORDER BY updated_at DESC, rowid DESC",
                 )
                 .map_err(|_| sync_err("recovery_failed"))?;
-            let rows = stmt
+            let mapped = stmt
                 .query_map(params![ICLOUD_PROVIDER_NAME, opaque_account_id], |r| {
-                    r.get(0)
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 })
                 .map_err(|_| sync_err("recovery_failed"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| sync_err("recovery_failed"))?;
-            rows
+            mapped
         };
-        if candidates.len() == 1 {
-            if let Ok(lib_id) = LibraryId::parse(&candidates[0]) {
-                if let Ok(dest) = DestinationKey::new(
-                    ICLOUD_PROVIDER_NAME,
-                    opaque_account_id.to_string(),
-                    lib_id.clone(),
-                ) {
-                    if self.verify_destination_isolation(&dest).is_ok() {
-                        return Ok(lib_id);
-                    }
-                }
-            }
+
+        if rows.is_empty() {
+            return Ok(default_icloud_library_id());
         }
-        Ok(generate_new_library_id())
+        if rows.len() > 1 {
+            return Err(sync_err("remote_library_missing"));
+        }
+
+        let (lib_raw, status, is_active) = &rows[0];
+        let lib_id = LibraryId::parse(lib_raw).map_err(|_| sync_err("recovery_failed"))?;
+        let dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.clone())
+            .map_err(|_| sync_err("recovery_failed"))?;
+
+        if self.destination_was_previously_established(&dest)? {
+            return Err(sync_err("remote_library_missing"));
+        }
+
+        let latest_run: Option<(String, String, String)> = {
+            let conn = self.db.reader();
+            conn.query_row(
+                "SELECT run_id, scenario, phase FROM sync_recovery_runs
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND scenario != 'legacy_local_copy_back'
+                 ORDER BY rowid DESC
+                 LIMIT 1",
+                params![ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| sync_err("recovery_failed"))?
+        };
+
+        let is_proven_never_published_same_account = status == "disconnected"
+            && *is_active == 0
+            && match latest_run {
+                Some((_, scenario, phase))
+                    if scenario == "empty_destination"
+                        && matches!(
+                            phase.as_str(),
+                            "cancelled" | "failed" | "db_committed" | "publishing" | "completed"
+                        ) =>
+                {
+                    true
+                }
+                Some((run_id, scenario, phase))
+                    if scenario == "legacy_migrate_to_v2"
+                        && matches!(
+                            phase.as_str(),
+                            "cancelled" | "failed" | "db_committed" | "publishing"
+                        ) =>
+                {
+                    self.is_proven_fresh_legacy_migration_run(&run_id, &dest)
+                }
+                _ => false,
+            };
+
+        if is_proven_never_published_same_account {
+            return Ok(lib_id);
+        }
+
+        Err(sync_err("remote_library_missing"))
     }
 
     fn has_rolling_back_run(&self) -> AppResult<bool> {
@@ -2455,29 +2663,6 @@ impl LibrarySyncController {
                 .or(startup_err)
                 .or_else(|| has_low_space_download.then(|| "low_disk_space".to_string()));
 
-            let lib_id_str = dest.library_id.as_str().to_string();
-            let display_code = display_code_for_library_id(&lib_id_str);
-
-            let mut sibling_libraries: Vec<SiblingLibrarySummary> = Vec::new();
-            if has_siblings {
-                sibling_libraries.push(SiblingLibrarySummary {
-                    library_id: lib_id_str.clone(),
-                    display_code: display_code.clone(),
-                    is_connected: true,
-                    has_placeholders: false,
-                });
-                for sib in &merged_sibling_ids {
-                    if sib != &lib_id_str {
-                        sibling_libraries.push(SiblingLibrarySummary {
-                            library_id: sib.clone(),
-                            display_code: display_code_for_library_id(sib),
-                            is_connected: false,
-                            has_placeholders: false,
-                        });
-                    }
-                }
-            }
-
             let state = if inventory_err.is_some() || isolation_err.is_some() {
                 "error"
             } else if has_siblings {
@@ -2503,8 +2688,6 @@ impl LibrarySyncController {
                 disabled_reason: None,
                 state: state.to_string(),
                 connected_library: Some(ConnectedLibrarySummary {
-                    library_id: lib_id_str,
-                    display_code,
                     last_verified_sync_at,
                     pending_uploads: effective_pending_uploads,
                     pending_downloads,
@@ -2512,7 +2695,6 @@ impl LibrarySyncController {
                     failed_downloads,
                     total_books: evidence.total_local_books,
                     available_offline_books: evidence.readable_local_books,
-                    sibling_libraries,
                 }),
                 paused_account_info: None,
                 recovery,
@@ -2522,8 +2704,6 @@ impl LibrarySyncController {
         }
 
         if let Some(paused) = paused_dest {
-            let lib_id_str = paused.destination.library_id.as_str().to_string();
-            let display_code = display_code_for_library_id(&lib_id_str);
             let (pending_uploads, pending_downloads, pending_cover_downloads, failed_downloads, db_last_verified_at, _) =
                 self.read_durable_destination_metrics(&paused.destination);
             let has_unresolved_stage = self.has_unresolved_stage_for(&paused.destination);
@@ -2550,8 +2730,6 @@ impl LibrarySyncController {
                             "paused_account_mismatch".to_string()
                         },
                         Some(PausedAccountSummary {
-                            library_id: lib_id_str.clone(),
-                            display_code: display_code.clone(),
                             pending_upload_count: pending_uploads,
                             has_unresolved_stage,
                             reason: reason.to_string(),
@@ -2594,8 +2772,6 @@ impl LibrarySyncController {
                 disabled_reason: None,
                 state,
                 connected_library: Some(ConnectedLibrarySummary {
-                    library_id: lib_id_str,
-                    display_code,
                     last_verified_sync_at: db_last_verified_at,
                     pending_uploads,
                     pending_downloads,
@@ -2603,7 +2779,6 @@ impl LibrarySyncController {
                     failed_downloads,
                     total_books: evidence.total_local_books,
                     available_offline_books: evidence.readable_local_books,
-                    sibling_libraries: Vec::new(),
                 }),
                 paused_account_info: paused_info,
                 recovery,
@@ -3049,57 +3224,84 @@ impl LibrarySyncController {
                 .is_some_and(|bound| live_token.token_equals(bound.as_ref()));
 
                 if same_account {
+                    let inspector = ReadOnlyIcloudInspector::new(
+                        Arc::clone(&backend),
+                        resolved,
+                        Arc::clone(&live_token),
+                        Arc::clone(&cancel),
+                        DEFAULT_MIN_FREE_SPACE_BYTES,
+                    )
+                    .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+                    let discovery = inspector
+                        .discover_container(DEFAULT_PROBE_TIMEOUT)
+                        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+                    if !discovery.listing_complete {
+                        return Err(sync_err("incomplete_discovery"));
+                    }
+                    if discovery.v2_libraries.len() > 1 {
+                        if target_library_id.is_some() {
+                            return Err(sync_err("ambiguous_sibling_libraries"));
+                        }
+                        let evidence = self.get_local_evidence_cached(true)?;
+                        return Ok(CheckIcloudResult {
+                            outcome: "multiple_libraries".to_string(),
+                            inspection_handle: String::new(),
+                            has_legacy_files: discovery.has_legacy_files,
+                            legacy_book_count: discovery.legacy_book_count,
+                            missing_local_book_count: evidence.missing_local_book_ids.len(),
+                            preview: None,
+                        });
+                    }
+                    if target_library_id.is_some() {
+                        return Err(sync_err("invalid_library_id"));
+                    }
                     // Never offer `same_account_resumable` if the latest setup
                     // for this paused destination was cancelled before
                     // completing initial baseline/publication — require explicit
                     // confirmed Disconnect + fresh preview & approval instead of
                     // returning an unusable same-account switch preview!
-                    if !self.destination_has_unfinished_cancelled_setup(&paused.destination)? {
-                        let handle = self.store_inspection(
-                            &op_guard,
-                            StoredInspection {
-                                observed_token: Arc::clone(&live_token),
-                                opaque_account_id: paused.destination.account_id.clone(),
-                                v2_libraries: Vec::new(),
-                                has_legacy_files: false,
-                                minted_create_library_id: None,
-                                account_switch_from: None,
-                            },
-                        )?;
+                    if self.destination_has_unfinished_cancelled_setup(&paused.destination)? {
                         return Ok(CheckIcloudResult {
-                            outcome: "same_account_resumable".to_string(),
-                            inspection_handle: handle,
-                            libraries: vec![SiblingLibrarySummary {
-                                library_id: paused.destination.library_id.as_str().to_string(),
-                                display_code: display_code_for_library_id(
-                                    paused.destination.library_id.as_str(),
-                                ),
-                                is_connected: true,
-                                has_placeholders: false,
-                            }],
-                            has_legacy_files: false,
-                            legacy_book_count: 0,
+                            outcome: "reapproval_required".to_string(),
+                            inspection_handle: String::new(),
+                            has_legacy_files: discovery.has_legacy_files,
+                            legacy_book_count: discovery.legacy_book_count,
                             missing_local_book_count: 0,
                             preview: None,
                         });
                     }
+                    if discovery.v2_libraries.len() == 1
+                        && discovery.v2_libraries[0].library_id != paused.destination.library_id
+                    {
+                        return Err(sync_err("remote_library_missing"));
+                    }
+                    if discovery.v2_libraries.is_empty()
+                        && self.destination_was_previously_established(&paused.destination)?
+                    {
+                        return Err(sync_err("remote_library_missing"));
+                    }
+                    let handle = self.store_inspection(
+                        &op_guard,
+                        StoredInspection {
+                            observed_token: Arc::clone(&live_token),
+                            opaque_account_id: paused.destination.account_id.clone(),
+                            v2_libraries: discovery.v2_libraries,
+                            has_legacy_files: discovery.has_legacy_files,
+                            account_switch_from: None,
+                        },
+                    )?;
                     return Ok(CheckIcloudResult {
-                        outcome: "reapproval_required".to_string(),
-                        inspection_handle: String::new(),
-                        libraries: vec![SiblingLibrarySummary {
-                            library_id: paused.destination.library_id.as_str().to_string(),
-                            display_code: display_code_for_library_id(
-                                paused.destination.library_id.as_str(),
-                            ),
-                            is_connected: true,
-                            has_placeholders: false,
-                        }],
+                        outcome: "same_account_resumable".to_string(),
+                        inspection_handle: handle,
                         has_legacy_files: false,
                         legacy_book_count: 0,
                         missing_local_book_count: 0,
                         preview: None,
                     });
                 } else if mode_str != "account_switch" {
+                    if target_library_id.is_some() {
+                        return Err(sync_err("invalid_library_id"));
+                    }
                     let handle = self.store_inspection(
                         &op_guard,
                         StoredInspection {
@@ -3110,14 +3312,12 @@ impl LibrarySyncController {
                             ),
                             v2_libraries: Vec::new(),
                             has_legacy_files: false,
-                            minted_create_library_id: None,
                             account_switch_from: Some(paused.destination.clone()),
                         },
                     )?;
                     return Ok(CheckIcloudResult {
                         outcome: "account_switch_confirmation_needed".to_string(),
                         inspection_handle: handle,
-                        libraries: Vec::new(),
                         has_legacy_files: false,
                         legacy_book_count: 0,
                         missing_local_book_count: 0,
@@ -3151,22 +3351,28 @@ impl LibrarySyncController {
         let opaque_account_id =
             self.resolve_opaque_account_id_read_only(backend.as_ref(), live_token.as_ref());
 
-        let lib_summaries: Vec<SiblingLibrarySummary> = discovery
-            .v2_libraries
-            .iter()
-            .map(|l| SiblingLibrarySummary {
-                library_id: l.library_id.as_str().to_string(),
-                display_code: display_code_for_library_id(l.library_id.as_str()),
-                is_connected: false,
-                has_placeholders: l.has_placeholders,
-            })
-            .collect();
+        // Enforce one iCloud library per Apple Account: discovering more than
+        // one v2 library ALWAYS blocks first connection, even if a caller tries
+        // to supply an explicit `targetLibraryId`. Never store a usable
+        // inspection handle or expose library IDs/codes.
+        if discovery.v2_libraries.len() > 1 {
+            if target_library_id.is_some() {
+                return Err(sync_err("ambiguous_sibling_libraries"));
+            }
+            return Ok(CheckIcloudResult {
+                outcome: "multiple_libraries".to_string(),
+                inspection_handle: String::new(),
+                has_legacy_files: discovery.has_legacy_files,
+                legacy_book_count: discovery.legacy_book_count,
+                missing_local_book_count: evidence.missing_local_book_ids.len(),
+                preview: None,
+            });
+        }
 
-        let minted_create_library_id = if discovery.v2_libraries.is_empty() {
-            Some(self.mint_or_reuse_same_account_library_id(&opaque_account_id)?)
-        } else {
-            None
-        };
+        // Untrusted caller-supplied target library IDs are NEVER accepted.
+        if target_library_id.is_some() {
+            return Err(sync_err("invalid_library_id"));
+        }
 
         let inspection_handle = self.store_inspection(
             &op_guard,
@@ -3175,7 +3381,6 @@ impl LibrarySyncController {
                 opaque_account_id: opaque_account_id.clone(),
                 v2_libraries: discovery.v2_libraries.clone(),
                 has_legacy_files: discovery.has_legacy_files,
-                minted_create_library_id: minted_create_library_id.clone(),
                 account_switch_from: account_switch_from.clone(),
             },
         )?;
@@ -3183,14 +3388,10 @@ impl LibrarySyncController {
         // Whenever legacy files exist with NO v2 library yet (even on a brand-new
         // clean Mac with zero local books!), offer recovery mode explicitly instead
         // of silently falling into EmptyDestination!
-        if discovery.has_legacy_files
-            && discovery.v2_libraries.is_empty()
-            && target_library_id.is_none()
-        {
+        if discovery.has_legacy_files && discovery.v2_libraries.is_empty() {
             return Ok(CheckIcloudResult {
                 outcome: "choose_recovery_mode".to_string(),
                 inspection_handle,
-                libraries: lib_summaries,
                 has_legacy_files: discovery.has_legacy_files,
                 legacy_book_count: discovery.legacy_book_count,
                 missing_local_book_count: evidence.missing_local_book_ids.len(),
@@ -3198,28 +3399,12 @@ impl LibrarySyncController {
             });
         }
 
-        if discovery.v2_libraries.len() > 1 && target_library_id.is_none() {
-            return Ok(CheckIcloudResult {
-                outcome: "multiple_libraries".to_string(),
-                inspection_handle,
-                libraries: lib_summaries,
-                has_legacy_files: discovery.has_legacy_files,
-                legacy_book_count: discovery.legacy_book_count,
-                missing_local_book_count: evidence.missing_local_book_ids.len(),
-                preview: None,
-            });
-        }
-
-        // If BOTH legacy files AND an existing v2 library exist and user asked
-        // for recovery_only, still offer the choice between copy-back and sync.
-        if discovery.has_legacy_files
-            && mode_str == "recovery_only"
-            && target_library_id.is_none()
-        {
+        // If BOTH legacy files AND a sole existing v2 library exist and user
+        // asked for recovery_only, still offer the choice between copy-back and sync.
+        if discovery.has_legacy_files && mode_str == "recovery_only" {
             return Ok(CheckIcloudResult {
                 outcome: "choose_recovery_mode".to_string(),
                 inspection_handle,
-                libraries: lib_summaries,
                 has_legacy_files: discovery.has_legacy_files,
                 legacy_book_count: discovery.legacy_book_count,
                 missing_local_book_count: evidence.missing_local_book_ids.len(),
@@ -3227,23 +3412,11 @@ impl LibrarySyncController {
             });
         }
 
-        let (scenario, chosen_lib_id) = if let Some(ref explicit_lib) = target_library_id {
-            let parsed = LibraryId::parse(explicit_lib)
-                .map_err(|_| sync_err("invalid_library_id"))?;
-            let exists_remotely = discovery
-                .v2_libraries
-                .iter()
-                .any(|l| l.library_id == parsed);
-            if !exists_remotely {
-                // Never accept an arbitrary unlisted caller ID as a create target!
-                return Err(sync_err("invalid_library_id"));
-            }
-            (RecoveryScenario::JoinExistingV2, Some(parsed))
-        } else if let Some(single) = discovery.v2_libraries.first() {
+        let (scenario, chosen_lib_id) = if let Some(single) = discovery.v2_libraries.first() {
             (RecoveryScenario::JoinExistingV2, Some(single.library_id.clone()))
         } else {
-            let fresh_lib = minted_create_library_id.unwrap_or_else(generate_new_library_id);
-            (RecoveryScenario::EmptyDestination, Some(fresh_lib))
+            let resolved_lib = self.resolve_empty_discovery_library_id(&opaque_account_id)?;
+            (RecoveryScenario::EmptyDestination, Some(resolved_lib))
         };
 
         let discovered_v2_ids: BTreeSet<String> = discovery
@@ -3268,7 +3441,6 @@ impl LibrarySyncController {
         Ok(CheckIcloudResult {
             outcome: "preview_ready".to_string(),
             inspection_handle,
-            libraries: lib_summaries,
             has_legacy_files: discovery.has_legacy_files,
             legacy_book_count: discovery.legacy_book_count,
             missing_local_book_count: evidence.missing_local_book_ids.len(),
@@ -3314,7 +3486,6 @@ impl LibrarySyncController {
                     s.opaque_account_id.clone(),
                     s.v2_libraries.clone(),
                     s.has_legacy_files,
-                    s.minted_create_library_id.clone(),
                     s.account_switch_from.clone(),
                 ))
             }
@@ -3333,25 +3504,20 @@ impl LibrarySyncController {
             .map_err(|e| sync_err(map_icloud_err_code(&e)))?
             .ok_or_else(|| sync_err("account_signed_out"))?;
 
-        let (
-            opaque_account_id,
-            pinned_libs,
-            pinned_has_legacy,
-            pinned_minted_create,
-            mut account_switch_from,
-        ) = match stored_insp {
-            Some((tok, acct_id, libs, has_legacy, minted, switch_from)) => {
-                if !live_token.token_equals(tok.as_ref()) {
-                    return Err(sync_err("account_mismatch"));
+        let (opaque_account_id, pinned_libs, pinned_has_legacy, mut account_switch_from) =
+            match stored_insp {
+                Some((tok, acct_id, libs, has_legacy, switch_from)) => {
+                    if !live_token.token_equals(tok.as_ref()) {
+                        return Err(sync_err("account_mismatch"));
+                    }
+                    (acct_id, Some(libs), Some(has_legacy), switch_from)
                 }
-                (acct_id, Some(libs), Some(has_legacy), minted, switch_from)
-            }
-            None => {
-                let acct_id =
-                    self.resolve_opaque_account_id_read_only(backend.as_ref(), live_token.as_ref());
-                (acct_id, None, None, None, None)
-            }
-        };
+                None => {
+                    let acct_id = self
+                        .resolve_opaque_account_id_read_only(backend.as_ref(), live_token.as_ref());
+                    (acct_id, None, None, None)
+                }
+            };
 
         if account_switch_from.is_none() && account_switch_approved {
             if let Some(paused) = self.load_latest_paused_icloud_destination()? {
@@ -3380,6 +3546,15 @@ impl LibrarySyncController {
             return Err(sync_err("incomplete_discovery"));
         }
 
+        // Enforce one iCloud library per Apple Account on EVERY non-local sync
+        // route, rejecting ambiguous discovery even if a caller specifies an ID.
+        if !scenario.is_local_only() && discovery.v2_libraries.len() > 1 {
+            return Err(sync_err("ambiguous_sibling_libraries"));
+        }
+        if target_library_id.is_some() {
+            return Err(sync_err("invalid_library_id"));
+        }
+
         let discovered_v2_ids: BTreeSet<String> = discovery
             .v2_libraries
             .iter()
@@ -3403,55 +3578,23 @@ impl LibrarySyncController {
         let chosen_lib_id = match scenario {
             RecoveryScenario::LegacyLocalCopyBack => None,
             RecoveryScenario::EmptyDestination => {
-                if target_library_id.is_some() {
-                    // Create IDs are ALWAYS minted by core, never chosen by renderer!
-                    return Err(sync_err("invalid_library_id"));
-                }
                 if !discovery.v2_libraries.is_empty() || discovery.has_legacy_files {
                     return Err(sync_err("destination_not_empty"));
                 }
-                Some(match pinned_minted_create {
-                    Some(id) => id,
-                    None => self.mint_or_reuse_same_account_library_id(&opaque_account_id)?,
-                })
+                Some(self.resolve_empty_discovery_library_id(&opaque_account_id)?)
             }
             RecoveryScenario::JoinExistingV2 => {
-                if let Some(ref explicit_lib) = target_library_id {
-                    let parsed = LibraryId::parse(explicit_lib)
-                        .map_err(|_| sync_err("invalid_library_id"))?;
-                    if !discovery.v2_libraries.iter().any(|l| l.library_id == parsed) {
-                        return Err(sync_err("invalid_library_id"));
-                    }
-                    Some(parsed)
-                } else if discovery.v2_libraries.len() > 1 {
-                    return Err(sync_err("ambiguous_sibling_libraries"));
-                } else if let Some(single) = discovery.v2_libraries.first() {
+                if let Some(single) = discovery.v2_libraries.first() {
                     Some(single.library_id.clone())
                 } else {
                     return Err(sync_err("remote_library_missing"));
                 }
             }
             RecoveryScenario::LegacyMigrateToV2 => {
-                if let Some(ref explicit_lib) = target_library_id {
-                    let parsed = LibraryId::parse(explicit_lib)
-                        .map_err(|_| sync_err("invalid_library_id"))?;
-                    let matches_discovered =
-                        discovery.v2_libraries.iter().any(|l| l.library_id == parsed);
-                    let matches_core_minted = discovery.v2_libraries.is_empty()
-                        && pinned_minted_create.as_ref() == Some(&parsed);
-                    if !matches_discovered && !matches_core_minted {
-                        return Err(sync_err("invalid_library_id"));
-                    }
-                    Some(parsed)
-                } else if discovery.v2_libraries.len() > 1 {
-                    return Err(sync_err("ambiguous_sibling_libraries"));
-                } else if let Some(single) = discovery.v2_libraries.first() {
+                if let Some(single) = discovery.v2_libraries.first() {
                     Some(single.library_id.clone())
                 } else {
-                    Some(match pinned_minted_create {
-                        Some(id) => id,
-                        None => self.mint_or_reuse_same_account_library_id(&opaque_account_id)?,
-                    })
+                    Some(self.resolve_empty_discovery_library_id(&opaque_account_id)?)
                 }
             }
         };
@@ -3545,9 +3688,6 @@ impl LibrarySyncController {
         )
         .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
 
-        let display_code = destination
-            .as_ref()
-            .map(|d| display_code_for_library_id(d.library_id.as_str()));
         let allowed_decisions: BTreeMap<String, Vec<ConflictDecisionChoice>> = preview
             .conflicts
             .iter()
@@ -3555,19 +3695,41 @@ impl LibrarySyncController {
             .map(|c| (c.conflict_id.clone(), c.allowed_choices.clone()))
             .collect();
 
-        let target_library_is_new = !scenario.is_local_only()
-            && destination
-                .as_ref()
-                .is_some_and(|d| !discovered_v2_library_ids.contains(d.library_id.as_str()));
+        let unverified_existing_v2 = scenario == RecoveryScenario::LegacyMigrateToV2
+            && !discovered_v2_library_ids.is_empty()
+            && preview.remote_writer_ids.is_empty()
+            && (preview.will_publish_new_baseline
+                || preview.established_or_joined_baseline_id.is_none())
+            && destination.as_ref().is_some_and(|d| {
+                !self
+                    .is_proven_interrupted_initial_setup(&d.account_id, &d.library_id)
+                    .unwrap_or(false)
+            });
 
         let preview_handle = format!("prev-{}", Uuid::new_v4());
-        let view = self.format_preview_view(
+        let mut view = self.format_preview_view(
             &preview_handle,
             &preview,
-            display_code.clone(),
-            target_library_is_new,
             account_switch_from.is_some(),
         );
+        if unverified_existing_v2 {
+            view.can_commit = false;
+            if !view.blockers.iter().any(|b| {
+                matches!(
+                    b.code.as_str(),
+                    "incomplete_remote_migration"
+                        | "incomplete_discovery"
+                        | "evicted_metadata_waiting"
+                )
+            }) {
+                view.blockers.push(PreviewBlockerItem {
+                    code: "incomplete_remote_migration".to_string(),
+                    affected_items: Vec::new(),
+                    candidate_ids: Vec::new(),
+                    retryable: true,
+                });
+            }
+        }
 
         self.store_preview(
             op_guard,
@@ -3580,9 +3742,9 @@ impl LibrarySyncController {
                 allowed_decisions,
                 uses_legacy_source,
                 audit_legacy_source,
-                library_display_code: display_code,
                 discovered_v2_library_ids,
                 discovered_has_legacy_files,
+                blocked_unverified_existing_v2: unverified_existing_v2,
             },
         )?;
 
@@ -3593,8 +3755,6 @@ impl LibrarySyncController {
         &self,
         preview_handle: &str,
         preview: &RecoveryPreview,
-        display_code: Option<String>,
-        target_library_is_new: bool,
         account_switch_notice: bool,
     ) -> SyncPreviewView {
         let evidence = self.get_local_evidence_cached(true).ok();
@@ -3777,28 +3937,11 @@ impl LibrarySyncController {
             });
         }
 
-        let sibling_libraries: Vec<SiblingLibrarySummary> = preview
-            .discovered_sibling_libraries
-            .iter()
-            .map(|id| SiblingLibrarySummary {
-                library_id: id.as_str().to_string(),
-                display_code: display_code_for_library_id(id.as_str()),
-                is_connected: false,
-                has_placeholders: false,
-            })
-            .collect();
-
         let requires_upload_consent = !preview.scenario.is_local_only();
 
         SyncPreviewView {
             preview_handle: preview_handle.to_string(),
             scenario: preview.scenario.as_str().to_string(),
-            library_id: preview
-                .destination
-                .as_ref()
-                .map(|d| d.library_id.as_str().to_string()),
-            library_display_code: display_code,
-            target_library_is_new,
             requires_upload_consent,
             disclosure_id: requires_upload_consent
                 .then(|| PROVIDER_MANAGED_DISCLOSURE_ID.to_string()),
@@ -3823,7 +3966,6 @@ impl LibrarySyncController {
             conflicts,
             blockers,
             subsequent_legacy_writes_count: preview.subsequent_legacy_writes.len(),
-            sibling_libraries,
             account_switch_notice,
             has_retryable_evicted_items,
         }
@@ -3963,8 +4105,6 @@ impl LibrarySyncController {
                 run_id: report.run_id,
                 scenario: report.scenario.as_str().to_string(),
                 phase: report.phase.as_str().to_string(),
-                library_id: None,
-                library_display_code: None,
                 books_copied_locally: report.books_staged_locally,
                 total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
                 awaiting_remote_confirmation: false,
@@ -4053,15 +4193,85 @@ impl LibrarySyncController {
             .iter()
             .map(|l| l.library_id.as_str().to_string())
             .collect();
+        if current_v2_ids.len() > 1 {
+            return Err(sync_err("ambiguous_sibling_libraries"));
+        }
         if current_v2_ids != stored.discovered_v2_library_ids
             || recheck_discovery.has_legacy_files != stored.discovered_has_legacy_files
         {
             return Err(sync_err("stale_preview"));
         }
-        if stored.request.scenario == RecoveryScenario::EmptyDestination
-            && (!current_v2_ids.is_empty() || recheck_discovery.has_legacy_files)
-        {
-            return Err(sync_err("stale_preview"));
+        match stored.request.scenario {
+            RecoveryScenario::EmptyDestination => {
+                if !current_v2_ids.is_empty()
+                    || recheck_discovery.has_legacy_files
+                    || self.resolve_empty_discovery_library_id(&dest.account_id)?
+                        != dest.library_id
+                {
+                    return Err(sync_err("stale_preview"));
+                }
+            }
+            RecoveryScenario::JoinExistingV2 => {
+                if current_v2_ids.len() != 1 || !current_v2_ids.contains(dest.library_id.as_str()) {
+                    return Err(sync_err("stale_preview"));
+                }
+            }
+            RecoveryScenario::LegacyMigrateToV2 => {
+                if stored.blocked_unverified_existing_v2 {
+                    return Err(sync_err("incomplete_remote_migration"));
+                }
+                if current_v2_ids.is_empty() {
+                    if self.resolve_empty_discovery_library_id(&dest.account_id)?
+                        != dest.library_id
+                    {
+                        return Err(sync_err("stale_preview"));
+                    }
+                } else {
+                    if current_v2_ids.len() != 1
+                        || !current_v2_ids.contains(dest.library_id.as_str())
+                    {
+                        return Err(sync_err("stale_preview"));
+                    }
+                    // An existing v2 folder on LegacyMigrateToV2 MUST already
+                    // have a verified writer or migration baseline unless this
+                    // exact account/destination is a proven interrupted initial
+                    // setup.
+                    if !self
+                        .is_proven_interrupted_initial_setup(&dest.account_id, &dest.library_id)?
+                    {
+                        let ro_recheck =
+                            recheck_inspector.read_only_provider(dest.library_id.clone(), false);
+                        let (rem_state, scans) =
+                            crate::sync::publish::reconstruct_library_view_with_mode(
+                                &ro_recheck,
+                                &dest.library_id,
+                                Some(ProtectionMode::ProviderManaged),
+                            )
+                            .map_err(|_| sync_err("incomplete_remote_migration"))?;
+                        let rem_writers: BTreeSet<_> = scans
+                            .iter()
+                            .filter_map(|(wid, s)| s.selected.is_some().then_some(*wid))
+                            .collect();
+                        let bl_disc = crate::sync::recovery::discover_and_verify_remote_baselines(
+                            &ro_recheck,
+                            &dest.library_id,
+                            PublicationRuntimeMode::Production,
+                            &rem_state,
+                            &rem_writers,
+                        )
+                        .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
+                        if rem_writers.is_empty()
+                            && matches!(
+                                bl_disc,
+                                crate::sync::recovery::RemoteBaselineDiscovery::None
+                            )
+                        {
+                            return Err(sync_err("incomplete_remote_migration"));
+                        }
+                    }
+                }
+            }
+            RecoveryScenario::LegacyLocalCopyBack => {}
         }
 
         if op_guard.is_cancelled() {
@@ -4263,8 +4473,6 @@ impl LibrarySyncController {
             run_id: report.run_id,
             scenario: report.scenario.as_str().to_string(),
             phase: report.phase.as_str().to_string(),
-            library_id: Some(dest.library_id.as_str().to_string()),
-            library_display_code: stored.library_display_code,
             books_copied_locally: report.books_staged_locally,
             total_local_books: evidence.map(|e| e.total_local_books).unwrap_or(0),
             awaiting_remote_confirmation: report.awaiting_remote_confirmation,
@@ -4471,6 +4679,38 @@ impl LibrarySyncController {
         if !live_token.token_equals(bound_token_check.as_ref()) {
             return Err(sync_err("account_mismatch"));
         }
+
+        // Revalidate remote container discovery BEFORE reactivating the paused
+        // binding so ambiguous siblings or a vanished previously established
+        // destination fail closed with zero writes and zero worker attach.
+        let resume_inspector = ReadOnlyIcloudInspector::new(
+            Arc::clone(&backend),
+            resolved.clone(),
+            Arc::clone(&live_token),
+            Arc::clone(&op_guard.cancel_flag),
+            DEFAULT_MIN_FREE_SPACE_BYTES,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        let resume_discovery = resume_inspector
+            .discover_container(DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if !resume_discovery.listing_complete {
+            return Err(sync_err("incomplete_discovery"));
+        }
+        if resume_discovery.v2_libraries.len() > 1 {
+            return Err(sync_err("ambiguous_sibling_libraries"));
+        }
+        if resume_discovery.v2_libraries.len() == 1
+            && resume_discovery.v2_libraries[0].library_id != paused.destination.library_id
+        {
+            return Err(sync_err("remote_library_missing"));
+        }
+        if resume_discovery.v2_libraries.is_empty()
+            && self.destination_was_previously_established(&paused.destination)?
+        {
+            return Err(sync_err("remote_library_missing"));
+        }
+        drop(resume_inspector);
 
         if self.sync_worker.is_active()
             && self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut
@@ -5373,11 +5613,6 @@ impl LibrarySyncController {
 // Pure Formatting / Classification Helpers
 // -----------------------------------------------------------------------------
 
-fn generate_new_library_id() -> LibraryId {
-    let raw = Uuid::new_v4().simple().to_string();
-    LibraryId::parse(format!("lib-{}", &raw[..12])).expect("valid generated library id")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn classify_connected_ui_state(
     worker_state: WorkerState,
@@ -5408,8 +5643,10 @@ fn classify_connected_ui_state(
         | Some("account_signed_out")
         | Some("permission_denied") => return "paused_unavailable",
         Some("account_mismatch") => return "paused_account_mismatch",
+        Some("ambiguous_sibling_libraries") => return "paused_siblings",
         Some("remote_format_unsupported") => return "paused_unsupported",
         Some("incomplete_discovery")
+        | Some("remote_library_missing")
         | Some("format_error")
         | Some("verification_failed")
         | Some("unresolved_conflict")
@@ -5955,15 +6192,10 @@ fn format_blocker_item(
                 retryable: false,
             }
         }
-        RecoveryBlocker::SiblingLibrariesDetected {
-            sibling_library_ids,
-        } => PreviewBlockerItem {
+        RecoveryBlocker::SiblingLibrariesDetected { .. } => PreviewBlockerItem {
             code: "ambiguous_sibling_libraries".to_string(),
-            affected_items: sibling_library_ids
-                .iter()
-                .map(|s| display_code_for_library_id(s))
-                .collect(),
-            candidate_ids: sibling_library_ids.clone(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
             retryable: true,
         },
         RecoveryBlocker::PausedDestinationBlocksBinding { reason, .. } => {
@@ -5979,15 +6211,9 @@ fn format_blocker_item(
                 retryable: false,
             }
         }
-        RecoveryBlocker::CrossDestinationHistoryConflict {
-            blocking_library_ids,
-            ..
-        } => PreviewBlockerItem {
+        RecoveryBlocker::CrossDestinationHistoryConflict { .. } => PreviewBlockerItem {
             code: "cross_destination_history_blocked".to_string(),
-            affected_items: blocking_library_ids
-                .iter()
-                .map(|id| display_code_for_library_id(id))
-                .collect(),
+            affected_items: Vec::new(),
             candidate_ids: Vec::new(),
             retryable: false,
         },

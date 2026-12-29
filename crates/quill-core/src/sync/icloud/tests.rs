@@ -4403,6 +4403,11 @@ fn coordinator_redirects_file_swap_and_atomic_exclusive_placement() {
     assert_eq!(fs::read(&sibling_file).unwrap(), b"sibling-bytes");
     backend.set_coord_write_hook(None);
 
+    // Clear the sibling directory before legitimate writes (mutation boundary
+    // blocks writes while a second v2 library directory is visible).
+    let sibling_lib_dir = docs.join("v2").join("libraries").join(lib_b.as_str());
+    fs::remove_dir_all(&sibling_lib_dir).unwrap();
+
     // Stage and confirm legitimately, then test read and delete redirects.
     assert!(matches!(
         prov.put_immutable(&key_a, br#"{"ok":1}"#).unwrap(),
@@ -4410,6 +4415,8 @@ fn coordinator_redirects_file_swap_and_atomic_exclusive_placement() {
     ));
     shared.confirm_upload(&key_a);
 
+    fs::create_dir_all(sibling_file.parent().unwrap()).unwrap();
+    fs::write(&sibling_file, b"sibling-bytes").unwrap();
     let sibling_clone2 = sibling_file.clone();
     backend.set_coord_read_hook(Some(Arc::new(move |_| Some(sibling_clone2.clone()))));
     assert!(matches!(
@@ -4421,6 +4428,7 @@ fn coordinator_redirects_file_swap_and_atomic_exclusive_placement() {
         Err(ProviderError::LocalSource { ref detail, .. }) if detail == "path_aliasing_rejected"
     ));
     backend.set_coord_read_hook(None);
+    fs::remove_dir_all(&sibling_lib_dir).unwrap();
 
     let legacy_clone2 = legacy_file.clone();
     backend.set_coord_write_hook(Some(Arc::new(move |_| Some(legacy_clone2.clone()))));

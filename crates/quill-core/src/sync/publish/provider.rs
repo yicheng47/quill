@@ -212,6 +212,13 @@ pub trait SyncObjectProvider {
         false
     }
 
+    /// Returns `true` when the provider observed unconfirmed/in-flight remote
+    /// objects under `library_prefix` that have not yet finished uploading.
+    /// Defaults to `false` for the offline simulator.
+    fn has_unconfirmed_objects(&self, _library_prefix: &str) -> bool {
+        false
+    }
+
     /// Returns `Some(reason)` when container enumeration or item status
     /// inspection under `library_prefix` (or sibling library discovery) was
     /// incomplete, omitted entries, or hit canonical `item_state`/conflict

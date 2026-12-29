@@ -48,7 +48,7 @@ use crate::sync::icloud::{
 };
 use crate::sync::identity::{load_local_state, CaptureState};
 use crate::sync::merge::{ReplicaProjection, ReplicaState, WriterId};
-use crate::sync::publish::PublicationRuntimeMode;
+use crate::sync::publish::{load_active_destination, PublicationRuntimeMode};
 use crate::sync::reader_state::{HighlightSyncStateView, OpenReadingSessionResult};
 use crate::sync::reconcile::{reconcile, ReconcileOptions, ReconcileTrigger};
 use crate::sync::recovery::{
@@ -2877,7 +2877,6 @@ async fn m6_syn08_synthetic_one_click_retry_and_still_open_reader() {
     )
     .unwrap();
     let prev_a = check_a.preview.unwrap();
-    let lib_id = prev_a.library_id.clone().unwrap();
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&core_a),
@@ -2892,6 +2891,14 @@ async fn m6_syn08_synthetic_one_click_retry_and_still_open_reader() {
         .unwrap(),
     )
     .unwrap();
+    let lib_id = load_active_destination(&core_a.db)
+        .unwrap()
+        .expect("active destination")
+        .destination
+        .library_id
+        .as_str()
+        .to_string();
+    assert_eq!(lib_id, "default");
     let _ = sync_now_settled(Arc::clone(&core_a)).await;
     let st_a0 = wait_settled_status(Arc::clone(&core_a), "up_to_date").await;
     assert_eq!(st_a0.state, "up_to_date");
@@ -3289,7 +3296,6 @@ async fn m6_syn08_worker_bounded_placeholder_recheck_without_callback_or_second_
     )
     .unwrap();
     let prev_a = chk_a.preview.unwrap();
-    let lib_id = prev_a.library_id.clone().unwrap();
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&core_a),
@@ -3304,6 +3310,14 @@ async fn m6_syn08_worker_bounded_placeholder_recheck_without_callback_or_second_
         .unwrap(),
     )
     .unwrap();
+    let lib_id = load_active_destination(&core_a.db)
+        .unwrap()
+        .expect("active destination")
+        .destination
+        .library_id
+        .as_str()
+        .to_string();
+    assert_eq!(lib_id, "default");
     container.confirm_all_staged_uploads();
     let _ = sync_now_settled(Arc::clone(&core_a)).await;
     publish_and_confirm_all(&core_a, &container);
@@ -4407,7 +4421,6 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
     )
     .unwrap();
     let prev_a = chk_a.preview.unwrap();
-    let lib_id = prev_a.library_id.clone().unwrap();
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&core_a),
@@ -4422,6 +4435,14 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
         .unwrap(),
     )
     .unwrap();
+    let lib_id = load_active_destination(&core_a.db)
+        .unwrap()
+        .expect("active destination")
+        .destination
+        .library_id
+        .as_str()
+        .to_string();
+    assert_eq!(lib_id, "default");
     container.confirm_all_staged_uploads();
     let _ = sync_now_settled(Arc::clone(&core_a)).await;
     publish_and_confirm_all(&core_a, &container);
@@ -4565,6 +4586,10 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
 
     let st_amb1 = sync_now_settled(Arc::clone(&core_b)).await;
     assert_eq!(st_amb1.state, "paused_siblings");
+    assert_eq!(
+        st_amb1.error_code.as_deref(),
+        Some("ambiguous_sibling_libraries")
+    );
     assert!(st_amb1.recovery.incomplete_run.is_none());
     let conn_amb1 = st_amb1.connected_library.as_ref().unwrap();
     assert!(
@@ -4572,15 +4597,15 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
         "local edits must stay pending while sibling pauses outbound writes"
     );
     assert_eq!(conn_amb1.last_verified_sync_at, Some(verified_before));
-    assert_eq!(conn_amb1.sibling_libraries.len(), 2);
-    assert!(conn_amb1
-        .sibling_libraries
-        .iter()
-        .any(|s| s.library_id == lib_id && s.is_connected));
-    assert!(conn_amb1
-        .sibling_libraries
-        .iter()
-        .any(|s| s.library_id == sibling_id && !s.is_connected));
+    assert_eq!(
+        core_b.sync_worker.status().sibling_library_ids,
+        vec![sibling_id.to_string()]
+    );
+    let st_amb1_json = serde_json::to_string(&st_amb1).unwrap();
+    assert!(
+        !st_amb1_json.contains(sibling_id) && !st_amb1_json.contains(&lib_id),
+        "redacted status snapshot must not expose library IDs: {st_amb1_json}"
+    );
 
     let st_amb2: LibrarySyncStatusSnapshot = serde_json::from_value(
         dispatch(Arc::clone(&core_b), "library_sync_retry", "{}")
@@ -4627,44 +4652,84 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
         .iter()
         .any(|h| h.id == hl.id));
 
-    // 5. Rejoin explicitly selecting the original library while the sibling is
-    //    STILL present: requires explicit choice + fresh consent, performs ZERO
-    //    provider writes/deletes, shows ONLY `paused_siblings` with NO
-    //    misleading `incomplete_run` (Publishing/Resume loop), and keeps
-    //    pending local edits intact!
+    // 5. Reconnect while the sibling is STILL present MUST fail closed before
+    //    binding, even if a caller explicitly passes `targetLibraryId`, with
+    //    ZERO provider writes/deletes and ZERO library IDs exposed!
     let chk_rejoin: CheckIcloudResult = serde_json::from_value(
         dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
     )
     .unwrap();
     assert_eq!(chk_rejoin.outcome, "multiple_libraries");
-    assert_eq!(chk_rejoin.libraries.len(), 2);
+    assert!(chk_rejoin.inspection_handle.is_empty());
+    assert!(chk_rejoin.preview.is_none());
+    let chk_rejoin_json = serde_json::to_string(&chk_rejoin).unwrap();
+    assert!(
+        !chk_rejoin_json.contains(sibling_id) && !chk_rejoin_json.contains(&lib_id),
+        "ambiguous check result must not expose library IDs: {chk_rejoin_json}"
+    );
     assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
 
-    let prev_rejoin: crate::sync::controller::SyncPreviewView = serde_json::from_value(
-        dispatch(
-            Arc::clone(&core_b),
-            "library_sync_preview",
-            &json!({
-                "scenario": "join_existing_v2",
-                "inspectionHandle": chk_rejoin.inspection_handle,
-                "targetLibraryId": lib_id,
-            })
-            .to_string(),
-        )
-        .await
-        .unwrap(),
+    let bypass_check_err = dispatch(
+        Arc::clone(&core_b),
+        "library_sync_check_icloud",
+        &json!({ "targetLibraryId": lib_id }).to_string(),
+    )
+    .await
+    .expect_err("explicit targetLibraryId must not bypass ambiguous check");
+    assert_eq!(
+        bypass_check_err.to_string(),
+        "sync_error:ambiguous_sibling_libraries"
+    );
+
+    let bypass_prev_err = dispatch(
+        Arc::clone(&core_b),
+        "library_sync_preview",
+        &json!({
+            "scenario": "join_existing_v2",
+            "targetLibraryId": lib_id,
+        })
+        .to_string(),
+    )
+    .await
+    .expect_err("explicit targetLibraryId must not bypass ambiguous preview");
+    assert_eq!(
+        bypass_prev_err.to_string(),
+        "sync_error:ambiguous_sibling_libraries"
+    );
+    assert_eq!(
+        b_coord_writes.load(Ordering::SeqCst),
+        0,
+        "blocked reconnect attempts must perform ZERO outbound writes or pruning"
+    );
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+    assert!(
+        load_active_destination(&core_b.db).unwrap().is_none(),
+        "blocked reconnect must not rebind destination"
+    );
+
+    // Temporarily clear the sibling to re-establish Mac B's active binding
+    // cleanly (with a staged pending local edit still unconfirmed), then
+    // re-inject the older-build sibling to verify active/restart/retry pause!
+    fs::remove_dir_all(
+        container
+            .container_root()
+            .join(format!("Documents/v2/libraries/{sibling_id}")),
     )
     .unwrap();
-    assert!(prev_rejoin.can_commit);
-    assert!(prev_rejoin.requires_upload_consent);
-    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
-
+    let chk_clean_rejoin: CheckIcloudResult = serde_json::from_value(
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_check_icloud", "{}").await,
+    )
+    .unwrap();
+    assert_eq!(chk_clean_rejoin.outcome, "preview_ready");
+    let prev_clean_rejoin = chk_clean_rejoin.preview.expect("clean rejoin preview");
+    assert!(prev_clean_rejoin.can_commit);
+    assert!(prev_clean_rejoin.requires_upload_consent);
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&core_b),
             "library_sync_confirm",
             &json!({
-                "previewHandle": prev_rejoin.preview_handle,
+                "previewHandle": prev_clean_rejoin.preview_handle,
                 "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
             })
             .to_string(),
@@ -4673,41 +4738,22 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        b_coord_writes.load(Ordering::SeqCst),
-        0,
-        "rejoin with sibling still present must perform ZERO outbound writes or pruning"
-    );
-    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+    // Re-inject the sibling while Mac B's rejoin publication is still pending
+    // confirmation -> ZERO additional writes or pruning across Retry & restart!
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("placeholder.json"), b"{}").unwrap();
+    let writes_after_rejoin_stage = b_coord_writes.load(Ordering::SeqCst);
+    let bound_tree_after_rejoin_stage = snapshot_tree(&bound_lib_dir);
 
-    let st_rejoined: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_b), "library_sync_get_status", "{}")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(st_rejoined.state, "paused_siblings");
-    assert!(
-        st_rejoined.recovery.incomplete_run.is_none(),
-        "sibling-blocked rejoin must NOT surface a misleading Publishing/Resume incomplete_run card: {:?}",
-        st_rejoined.recovery.incomplete_run
-    );
-    let conn_rejoined = st_rejoined.connected_library.as_ref().unwrap();
-    assert!(conn_rejoined.pending_uploads > 0);
-    assert_eq!(conn_rejoined.last_verified_sync_at, Some(verified_before));
-    assert_eq!(conn_rejoined.sibling_libraries.len(), 2);
-
-    // Retry while sibling is still present: still ZERO writes and no recovery loop.
+    // Retry while sibling is present: ZERO writes/pruning and no recovery loop.
     let st_retry_blocked: LibrarySyncStatusSnapshot = serde_json::from_value(
-        dispatch(Arc::clone(&core_b), "library_sync_retry", "{}")
-            .await
-            .unwrap(),
+        dispatch_sync_settled(Arc::clone(&core_b), "library_sync_retry", "{}").await,
     )
     .unwrap();
     assert_eq!(st_retry_blocked.state, "paused_siblings");
     assert!(st_retry_blocked.recovery.incomplete_run.is_none());
-    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
-    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), writes_after_rejoin_stage);
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_after_rejoin_stage);
 
     // Restart Mac B while sibling is STILL present: boot resume checks read-only,
     // writes ZERO bytes, and lands cleanly on `paused_siblings` with no recovery loop.
@@ -4739,8 +4785,8 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
     };
     assert_eq!(st_restart_blocked.state, "paused_siblings");
     assert!(st_restart_blocked.recovery.incomplete_run.is_none());
-    assert_eq!(b_coord_writes.load(Ordering::SeqCst), 0);
-    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_before);
+    assert_eq!(b_coord_writes.load(Ordering::SeqCst), writes_after_rejoin_stage);
+    assert_eq!(snapshot_tree(&bound_lib_dir), bound_tree_after_rejoin_stage);
 
     // 6. Remove ONLY the sibling folder and recover via Retry (in manual
     //    upload confirmation mode on SharedSimulatedIcloudContainer, Retry
@@ -4774,7 +4820,7 @@ async fn m6_syn09_sibling_ambiguity_stops_writes_and_pruning_across_disconnect_r
     assert!(st_recovered.recovery.incomplete_run.is_none());
     let conn_rec = st_recovered.connected_library.as_ref().unwrap();
     assert_eq!(conn_rec.pending_uploads, 0);
-    assert!(conn_rec.sibling_libraries.is_empty());
+    assert!(core_b2.sync_worker.status().sibling_library_ids.is_empty());
     assert!(
         conn_rec.last_verified_sync_at.unwrap_or(0) > verified_before,
         "Last Verified must strictly advance once ambiguity clears ({:?} vs {verified_before})",

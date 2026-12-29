@@ -207,6 +207,13 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
                 continue;
             };
             let first_seg = rest.split('/').next().unwrap_or("");
+            if first_seg.starts_with('.') && first_seg.ends_with(".icloud") {
+                let logical = normalize_placeholder_relative_path(first_seg);
+                if LibraryId::parse(&logical).is_ok() {
+                    listing_complete = false;
+                }
+                continue;
+            }
             let Ok(lib_id) = LibraryId::parse(first_seg) else {
                 continue;
             };
@@ -323,6 +330,7 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
             min_free_space_bytes: self.min_free_space_bytes,
             requested_downloads: Mutex::new(BTreeSet::new()),
             unresolved_placeholders: Mutex::new(BTreeSet::new()),
+            unconfirmed_objects: Mutex::new(BTreeSet::new()),
             discovery_issues: Mutex::new(BTreeMap::new()),
         }
     }
@@ -364,6 +372,7 @@ pub struct ReadOnlyIcloudProvider<B: IcloudSystemBackend> {
     min_free_space_bytes: u64,
     requested_downloads: Mutex<BTreeSet<String>>,
     unresolved_placeholders: Mutex<BTreeSet<ObjectKey>>,
+    unconfirmed_objects: Mutex<BTreeSet<ObjectKey>>,
     discovery_issues: Mutex<BTreeMap<String, String>>,
 }
 
@@ -984,6 +993,9 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for ReadOnlyIcloudProvider<B> {
         if let Ok(mut ph) = self.unresolved_placeholders.lock() {
             ph.retain(|k| !k.as_str().starts_with(prefix));
         }
+        if let Ok(mut unconf) = self.unconfirmed_objects.lock() {
+            unconf.retain(|k| !k.as_str().starts_with(prefix));
+        }
 
         let mut results: BTreeMap<ObjectKey, ObjectMeta> = BTreeMap::new();
         for entry in listing.entries {
@@ -1068,6 +1080,9 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for ReadOnlyIcloudProvider<B> {
                 continue;
             }
             if !is_confirmed_current(&state) {
+                if let Ok(mut unconf) = self.unconfirmed_objects.lock() {
+                    unconf.insert(key);
+                }
                 continue;
             }
 
@@ -1110,6 +1125,14 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for ReadOnlyIcloudProvider<B> {
 
     fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
         self.unresolved_placeholders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|k| k.as_str().starts_with(library_prefix))
+    }
+
+    fn has_unconfirmed_objects(&self, library_prefix: &str) -> bool {
+        self.unconfirmed_objects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -1189,6 +1212,20 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for ReadOnlyIcloudProvider<B> {
                 continue;
             };
             let first_seg = rest.split('/').next().unwrap_or("");
+            if first_seg.starts_with('.') && first_seg.ends_with(".icloud") {
+                let logical = normalize_placeholder_relative_path(first_seg);
+                if let Ok(lib_id) = LibraryId::parse(&logical) {
+                    if lib_id != self.library_id {
+                        siblings.insert(lib_id);
+                    } else {
+                        self.record_discovery_issue(
+                            ObjectKey::library_prefix(&self.library_id),
+                            "remote_library_missing",
+                        );
+                    }
+                }
+                continue;
+            }
             let Ok(lib_id) = LibraryId::parse(first_seg) else {
                 continue;
             };

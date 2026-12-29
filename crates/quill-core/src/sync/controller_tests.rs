@@ -1639,9 +1639,20 @@ async fn pending_restart_last_verified_time_low_disk_quota_retry_and_siblings() 
     fs::write(sibling_dir.join("placeholder.txt"), b"x").unwrap();
     let st_sib: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     assert_eq!(st_sib.state, "paused_siblings");
-    let sibs = &st_sib.connected_library.as_ref().unwrap().sibling_libraries;
-    assert!(sibs.len() >= 2);
-    assert!(sibs.iter().any(|s| s.library_id == "lib-sibling-bc2190"));
+    assert_eq!(
+        st_sib.error_code.as_deref(),
+        Some("ambiguous_sibling_libraries")
+    );
+    assert!(core2
+        .sync_worker
+        .status()
+        .sibling_library_ids
+        .contains(&"lib-sibling-bc2190".to_string()));
+    let st_sib_json = serde_json::to_string(&st_sib).unwrap();
+    assert!(
+        !st_sib_json.contains("lib-sibling-bc2190") && !st_sib_json.contains("BC2190"),
+        "status snapshot must not expose library IDs or display codes: {st_sib_json}"
+    );
     fs::remove_dir_all(
         container
             .container_root()
@@ -3176,8 +3187,7 @@ async fn discovery_pinning_blocks_concurrent_sibling_and_clean_mac_with_legacy_o
     assert!(
         !container
             .container_root()
-            .join("Documents/v2/libraries")
-            .join(empty_prev.library_id.unwrap())
+            .join("Documents/v2/libraries/default")
             .exists(),
         "stale create must write zero remote objects"
     );
@@ -4159,11 +4169,12 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
     backend_d.set_coord_write_hook(None);
     core_d.shutdown();
 
-    // 3. Explicit selection & confirmation with TWO valid libraries still present:
-    //    must surface `paused_siblings`, list BOTH libraries, and NOT invent a
-    //    fictitious pending upload!
+    // 3. Ambiguous discovery with TWO libraries blocks first connection even
+    //    when a caller supplies `targetLibraryId`, and when a sibling appears
+    //    after connection surfaces `paused_siblings` without inventing a
+    //    fictitious pending upload or exposing library IDs/codes!
     let container_s = SharedSimulatedIcloudContainer::new(tmp.path().join("c19-sib")).unwrap();
-    // Seed Library 1
+    // Seed Library 1 (`default`)
     let lib1_id = {
         let ba = container_s.device_backend(Some(SimulatedAccountToken::new("acct-19s", 1)));
         let (_ha, ca) = boot_disposable_core(&tmp.path().join("dev19-sib-a"));
@@ -4171,10 +4182,17 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
         ca.sync_controller.set_test_worker_config(Some(fast_worker_config()));
         insert_local_book(&ca, "b-s1", "Sib Book 1", "A", "books/s1.epub", "epub", "reading", 10, None, Some(&epub), "migration");
         let c: CheckIcloudResult = serde_json::from_value(dispatch(Arc::clone(&ca), "library_sync_check_icloud", "{}").await.unwrap()).unwrap();
-        let lid = c.preview.as_ref().unwrap().library_id.clone().unwrap();
         let _: ConfirmSyncResult = serde_json::from_value(dispatch(Arc::clone(&ca), "library_sync_confirm", &json!({"previewHandle": c.preview.unwrap().preview_handle, "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID}).to_string()).await.unwrap()).unwrap();
         container_s.confirm_all_staged_uploads();
         let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&ca)).await;
+        let lid = load_active_destination(&ca.db)
+            .unwrap()
+            .expect("active destination")
+            .destination
+            .library_id
+            .as_str()
+            .to_string();
+        assert_eq!(lid, "default");
         ca.shutdown();
         lid
     };
@@ -4185,7 +4203,8 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
     fs::create_dir_all(&lib2_dir).unwrap();
     fs::write(lib2_dir.join("placeholder.json"), b"{}").unwrap();
 
-    // Device B checks iCloud -> sees `multiple_libraries` -> explicitly selects `lib1_id` and confirms!
+    // Device B checks iCloud -> sees `multiple_libraries` with NO handle, and
+    // explicit `targetLibraryId` selection fails closed!
     let bb = container_s.device_backend(Some(SimulatedAccountToken::new("acct-19s", 1)));
     let (_hb, cb) = boot_disposable_core(&tmp.path().join("dev19-sib-b"));
     cb.sync_controller.inject_test_backend(Arc::clone(&bb), Some(false));
@@ -4197,30 +4216,47 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
     )
     .unwrap();
     assert_eq!(chk_s.outcome, "multiple_libraries");
-    assert_eq!(chk_s.libraries.len(), 2);
+    assert!(chk_s.inspection_handle.is_empty());
+    assert!(chk_s.preview.is_none());
 
-    let prev_s: SyncPreviewView = serde_json::from_value(
-        dispatch(
-            Arc::clone(&cb),
-            "library_sync_preview",
-            &json!({
-                "scenario": "join_existing_v2",
-                "inspectionHandle": chk_s.inspection_handle,
-                "targetLibraryId": lib1_id,
-            })
-            .to_string(),
-        )
-        .await
-        .unwrap(),
+    let err_bypass = dispatch(
+        Arc::clone(&cb),
+        "library_sync_preview",
+        &json!({
+            "scenario": "join_existing_v2",
+            "targetLibraryId": lib1_id,
+        })
+        .to_string(),
+    )
+    .await
+    .expect_err("explicit targetLibraryId must not bypass ambiguous sibling discovery");
+    assert_eq!(
+        err_bypass.to_string(),
+        "sync_error:ambiguous_sibling_libraries"
+    );
+
+    // Clear the sibling so Device B connects cleanly to `default`, confirm,
+    // then introduce `lib-sibling0002` afterward -> surfaces `paused_siblings`
+    // with ZERO fictitious pending upload and ZERO leaked library IDs!
+    fs::remove_dir_all(
+        container_s
+            .container_root()
+            .join("Documents/v2/libraries/lib-sibling0002"),
     )
     .unwrap();
-    assert!(prev_s.can_commit);
+    let chk_join: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&cb), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chk_join.outcome, "preview_ready");
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&cb),
             "library_sync_confirm",
             &json!({
-                "previewHandle": prev_s.preview_handle,
+                "previewHandle": chk_join.preview.unwrap().preview_handle,
                 "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
             })
             .to_string(),
@@ -4230,13 +4266,19 @@ async fn pending_publication_auto_finalizes_while_app_stays_open_and_two_library
     )
     .unwrap();
     container_s.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&cb)).await;
+
+    fs::create_dir_all(&lib2_dir).unwrap();
+    fs::write(lib2_dir.join("placeholder.json"), b"{}").unwrap();
     let st_sib: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&cb)).await;
     assert_eq!(st_sib.state, "paused_siblings");
-    let conn_lib = st_sib.connected_library.expect("connected lib");
-    assert_eq!(conn_lib.pending_uploads, 0, "must not invent fictitious pending upload when paused on siblings");
-    assert_eq!(conn_lib.sibling_libraries.len(), 2);
-    assert!(conn_lib.sibling_libraries.iter().any(|s| s.library_id == lib1_id && s.is_connected));
-    assert!(conn_lib.sibling_libraries.iter().any(|s| s.library_id == "lib-sibling0002" && !s.is_connected));
+    let conn_lib = st_sib.connected_library.as_ref().expect("connected lib");
+    assert_eq!(
+        conn_lib.pending_uploads, 0,
+        "must not invent fictitious pending upload when paused on siblings"
+    );
+    let st_sib_val = serde_json::to_value(&st_sib).unwrap();
+    assert_json_redacts_library_ids(&st_sib_val, &["lib-sibling0002", "0002"]);
     cb.shutdown();
 }
 
@@ -5005,9 +5047,8 @@ async fn legacy_migration_evicted_retry_book_from_remote_count_and_stale_join_le
     )
     .unwrap();
     assert!(!prev1_wait.can_commit);
-    assert!(prev1_wait.target_library_is_new);
 
-    // Retry with `materializeEvicted: true` omitting targetLibraryId succeeds and keeps minted ID!
+    // Retry with `materializeEvicted: true` succeeds and deterministically targets `default`!
     let prev1_ready: SyncPreviewView = serde_json::from_value(
         dispatch(
             Arc::clone(&core1),
@@ -5024,8 +5065,28 @@ async fn legacy_migration_evicted_retry_book_from_remote_count_and_stale_join_le
     )
     .unwrap();
     assert!(prev1_ready.can_commit);
-    assert!(prev1_ready.target_library_is_new);
-    assert_eq!(prev1_ready.library_id, prev1_wait.library_id);
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core1),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev1_ready.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let mig_dest = load_active_destination(&core1.db)
+        .unwrap()
+        .expect("migrated destination");
+    assert_eq!(mig_dest.destination.library_id.as_str(), "default");
+    assert!(container1
+        .container_root()
+        .join("Documents/v2/libraries/default")
+        .is_dir());
     core1.shutdown();
 
     // 2. `JoinExistingV2`: BookFromRemote download count when local row exists
@@ -6137,7 +6198,6 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
             .unwrap(),
     )
     .unwrap();
-    let shared_lib_id = chk_a3.preview.as_ref().unwrap().library_id.clone().unwrap();
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
             Arc::clone(&core3),
@@ -6152,6 +6212,14 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         .unwrap(),
     )
     .unwrap();
+    let shared_lib_id = load_active_destination(&core3.db)
+        .unwrap()
+        .expect("active destination A3")
+        .destination
+        .library_id
+        .as_str()
+        .to_string();
+    assert_eq!(shared_lib_id, "default");
     cont_a3.confirm_all_staged_uploads();
     let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core3)).await;
     let hl3 = commands::bookmarks::add_highlight(
@@ -6199,10 +6267,9 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     let prev_b3 = chk_b3.preview.expect("same library_id different account preview");
-    assert_eq!(prev_b3.library_id.as_deref(), Some(shared_lib_id.as_str()));
     assert!(
         !prev_b3.can_commit,
-        "different account sharing the exact same library_id MUST STILL BE BLOCKED"
+        "different account sharing the exact same library_id (`default`) MUST STILL BE BLOCKED"
     );
     assert!(prev_b3
         .blockers
@@ -6353,7 +6420,6 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
     )
     .unwrap();
     let prev_b4 = chk_b4.preview.expect("clean B4 preview");
-    let lib_b4_id = LibraryId::parse(prev_b4.library_id.as_deref().unwrap()).unwrap();
     assert!(prev_b4.can_commit);
     let _: ConfirmSyncResult = serde_json::from_value(
         dispatch(
@@ -6369,6 +6435,12 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         .unwrap(),
     )
     .unwrap();
+    let lib_b4_id = load_active_destination(&core4.db)
+        .unwrap()
+        .expect("active destination B4")
+        .destination
+        .library_id;
+    assert_eq!(lib_b4_id.as_str(), "default");
     cont_b4.confirm_all_staged_uploads();
     let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core4)).await;
 
@@ -6798,7 +6870,7 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
             })
             .unwrap();
         let committed_lib_id = LibraryId::parse(
-            &core6
+            core6
                 .db
                 .reader()
                 .query_row("SELECT library_id FROM sync_destinations LIMIT 1", [], |r| {
@@ -7656,8 +7728,17 @@ async fn nightly_shared_library_upgrade_rollback_to_stable_and_return_preserves_
         container.confirm_all_staged_uploads();
         let st = sync_now_settled(Arc::clone(&core_b)).await;
         assert_eq!(st.state, "up_to_date");
+        let peer_lib_id = load_active_destination(&core_b.db)
+            .unwrap()
+            .expect("peer B active destination")
+            .destination
+            .library_id
+            .as_str()
+            .to_string();
+        assert_eq!(peer_lib_id, "default");
         core_b.shutdown();
-        conf.library_id.expect("peer B created library id")
+        let _ = conf;
+        peer_lib_id
     };
 
     // Mac A joins in Nightly, receives Book 1 locally, and stages a local edit
@@ -8473,5 +8554,3835 @@ async fn disconnect_succeeds_from_live_paused_account_mismatch_with_pending_edit
             docs_files_before
         );
         core2.shutdown();
+    }
+}
+
+fn assert_json_redacts_library_ids(val: &serde_json::Value, forbidden_values: &[&str]) {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "libraryId",
+        "displayCode",
+        "libraryDisplayCode",
+        "targetLibraryIsNew",
+        "siblingLibraries",
+        "siblingLibraryIds",
+        "libraries",
+    ];
+    const OPAQUE_ID_KEYS: &[&str] = &[
+        "previewHandle",
+        "inspectionHandle",
+        "runId",
+        "bookId",
+        "conflictId",
+        "entityId",
+        "lastVerifiedSyncAt",
+    ];
+    fn walk(
+        node: &serde_json::Value,
+        parent_key: Option<&str>,
+        forbidden_values: &[&str],
+    ) {
+        match node {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(
+                        !FORBIDDEN_KEYS.contains(&k.as_str()),
+                        "forbidden library identifier key `{k}` leaked in payload: {node}"
+                    );
+                    walk(v, Some(k.as_str()), forbidden_values);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, parent_key, forbidden_values);
+                }
+            }
+            serde_json::Value::String(s) => {
+                let is_opaque = parent_key.is_some_and(|k| OPAQUE_ID_KEYS.contains(&k));
+                if !is_opaque {
+                    for forbidden in forbidden_values {
+                        assert!(
+                            !s.contains(forbidden),
+                            "forbidden library identifier value `{forbidden}` leaked under key `{parent_key:?}`: `{s}`"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(val, None, forbidden_values);
+}
+
+fn walk_tree_files(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_tree_files(base, &path, out);
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel, fs::read(&path).unwrap());
+        }
+    }
+}
+
+fn snapshot_tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    if root.exists() {
+        walk_tree_files(root, root, &mut out);
+    }
+    out
+}
+
+fn copy_tree_additive_inner(base: &Path, dir: &Path, dst: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let rel = path.strip_prefix(base).unwrap();
+        let target = dst.join(rel);
+        if path.is_dir() {
+            fs::create_dir_all(&target).unwrap();
+            copy_tree_additive_inner(base, &path, dst);
+        } else if path.is_file() && !target.exists() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn copy_tree_additive(src: &Path, dst: &Path) {
+    if src.exists() {
+        copy_tree_additive_inner(src, src, dst);
+    }
+}
+
+#[tokio::test]
+async fn single_library_simultaneous_empty_previews_stale_caught_and_delayed_bidirectional_visibility()
+{
+    let tmp = TempDir::new().unwrap();
+    let acct = SimulatedAccountToken::new("acct-single-sim", 1);
+
+    // Part A: Two independent empty previews -> stale preview caught before
+    // publication (both when a placeholder appears AND when Mac A confirms).
+    {
+        let container =
+            SharedSimulatedIcloudContainer::new(tmp.path().join("c-stale")).unwrap();
+        let (_ha, core_a) = boot_disposable_core(&tmp.path().join("mac-a-stale"));
+        let (_hb, core_b) = boot_disposable_core(&tmp.path().join("mac-b-stale"));
+        let back_a = container.device_backend(Some(acct.clone()));
+        let back_b = container.device_backend(Some(acct.clone()));
+        core_a
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_a), Some(false));
+        core_b
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_b), Some(false));
+        core_a
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_b
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub_a = tmp.path().join("stale-a.epub");
+        let epub_b = tmp.path().join("stale-b.epub");
+        fs::write(&epub_a, make_valid_epub_bytes("Mac A First")).unwrap();
+        fs::write(&epub_b, make_valid_epub_bytes("Mac B Local")).unwrap();
+        let book_a =
+            commands::books::import_book(&core_a, epub_a.to_string_lossy().into_owned()).unwrap();
+        let book_b =
+            commands::books::import_book(&core_b, epub_b.to_string_lossy().into_owned()).unwrap();
+
+        let chk_a: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_a), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let chk_b1: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev_a = chk_a.preview.expect("Mac A empty preview");
+        let prev_b1 = chk_b1.preview.expect("Mac B empty preview");
+        assert_eq!(prev_a.scenario, "empty_destination");
+        assert_eq!(prev_b1.scenario, "empty_destination");
+
+        // Subcase A1: Unconfirmed placeholder under `default` catches Mac B's stale preview!
+        let ph_dir = container
+            .container_root()
+            .join("Documents/v2/libraries/default/writers/pending-writer/manifests");
+        fs::create_dir_all(&ph_dir).unwrap();
+        let ph_file = ph_dir.join(".00000000000000000001.json.icloud");
+        fs::write(&ph_file, b"placeholder").unwrap();
+
+        let err_ph = dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_b1.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .expect_err("stale preview against placeholder default library must fail closed");
+        assert_eq!(err_ph.to_string(), "sync_error:stale_preview");
+        assert!(load_active_destination(&core_b.db).unwrap().is_none());
+        assert_eq!(
+            commands::books::get_book(&core_b, book_b.id.clone())
+                .unwrap()
+                .title,
+            "Mac B Local"
+        );
+
+        // Remove synthetic placeholder, obtain fresh empty preview on Mac B, then
+        // let Mac A confirm & publish to `default`.
+        fs::remove_dir_all(container.container_root().join("Documents/v2")).unwrap();
+        let chk_b2: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev_b2 = chk_b2.preview.expect("Mac B fresh empty preview");
+        assert_eq!(prev_b2.scenario, "empty_destination");
+
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_a),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev_a.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let st_a = sync_now_settled(Arc::clone(&core_a)).await;
+        assert_eq!(st_a.state, "up_to_date");
+        assert_eq!(
+            load_active_destination(&core_a.db)
+                .unwrap()
+                .unwrap()
+                .destination
+                .library_id
+                .as_str(),
+            "default"
+        );
+
+        // Subcase A2: Mac B's stale empty preview fails closed with zero writes!
+        let docs_before_b_stale =
+            snapshot_tree_bytes(&container.container_root().join("Documents/v2/libraries"));
+        let err_b2 = dispatch(
+            Arc::clone(&core_b),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_b2.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .expect_err("Mac B stale empty preview after Mac A creation must fail closed");
+        assert_eq!(err_b2.to_string(), "sync_error:stale_preview");
+        assert_eq!(
+            snapshot_tree_bytes(&container.container_root().join("Documents/v2/libraries")),
+            docs_before_b_stale,
+            "rejected stale preview must write zero cloud bytes"
+        );
+        assert!(load_active_destination(&core_b.db).unwrap().is_none());
+
+        // Fresh check on Mac B now sees `default` and joins it cleanly!
+        let chk_b3: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev_b3 = chk_b3.preview.expect("Mac B join preview");
+        assert_eq!(prev_b3.scenario, "join_existing_v2");
+        assert_eq!(prev_b3.counts.local_books, 1);
+        assert_eq!(prev_b3.counts.remote_or_source_books, 1);
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_b),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev_b3.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let st_b = sync_now_settled(Arc::clone(&core_b)).await;
+        assert_eq!(st_b.state, "up_to_date");
+        let st_a2 = sync_now_settled(Arc::clone(&core_a)).await;
+        assert_eq!(st_a2.state, "up_to_date");
+        assert_eq!(
+            load_active_destination(&core_b.db)
+                .unwrap()
+                .unwrap()
+                .destination
+                .library_id
+                .as_str(),
+            "default"
+        );
+        assert!(commands::books::get_book(&core_b, book_a.id.clone()).is_ok());
+        assert!(commands::books::get_book(&core_a, book_b.id.clone()).is_ok());
+        core_a.shutdown();
+        core_b.shutdown();
+    }
+
+    // Part B: Delayed visibility in BOTH directions — Mac A and Mac B both
+    // confirm empty previews and publish independently to `default/` before
+    // seeing each other; propagation A->B then B->A retains both per-device
+    // writers, zero extra library folders, zero silently discarded edits.
+    {
+        let replica_a =
+            SharedSimulatedIcloudContainer::new(tmp.path().join("replica-a")).unwrap();
+        let replica_b =
+            SharedSimulatedIcloudContainer::new(tmp.path().join("replica-b")).unwrap();
+        let dir_a = tmp.path().join("mac-a-delay");
+        let dir_b = tmp.path().join("mac-b-delay");
+        let (_ha, core_a) = boot_disposable_core(&dir_a);
+        let (_hb, core_b) = boot_disposable_core(&dir_b);
+        let back_a = replica_a.device_backend(Some(acct.clone()));
+        let back_b = replica_b.device_backend(Some(acct.clone()));
+        core_a
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_a), Some(false));
+        core_b
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_b), Some(false));
+        core_a
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_b
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub_only_a = tmp.path().join("delay-a.epub");
+        let epub_only_b = tmp.path().join("delay-b.epub");
+        fs::write(&epub_only_a, make_valid_epub_bytes("Only On Mac A")).unwrap();
+        fs::write(&epub_only_b, make_valid_epub_bytes("Only On Mac B")).unwrap();
+        let book_only_a =
+            commands::books::import_book(&core_a, epub_only_a.to_string_lossy().into_owned())
+                .unwrap();
+        let book_only_b =
+            commands::books::import_book(&core_b, epub_only_b.to_string_lossy().into_owned())
+                .unwrap();
+
+        // Shared book ID with identical EPUB bytes on both Macs at different reading positions!
+        let shared_bytes = make_valid_epub_bytes("Shared Book Simultaneous");
+        insert_local_book_at_ts(
+            &core_a,
+            "book-shared-delay",
+            "Shared Book Simultaneous",
+            "Shared Author",
+            "books/book-shared-delay.epub",
+            "epub",
+            "reading",
+            30,
+            Some("epubcfi(/6/4!/2/1:30)"),
+            Some(&shared_bytes),
+            1_700_000_000_000,
+            1_700_000_001_000,
+            "dev-a",
+        );
+        insert_local_book_at_ts(
+            &core_b,
+            "book-shared-delay",
+            "Shared Book Simultaneous",
+            "Shared Author",
+            "books/book-shared-delay.epub",
+            "epub",
+            "reading",
+            60,
+            Some("epubcfi(/6/4!/2/1:60)"),
+            Some(&shared_bytes),
+            1_700_000_000_000,
+            1_700_000_002_000,
+            "dev-b",
+        );
+
+        let chk_a: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_a), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let chk_b: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chk_a.preview.as_ref().unwrap().scenario, "empty_destination");
+        assert_eq!(chk_b.preview.as_ref().unwrap().scenario, "empty_destination");
+
+        // Both confirm independently while neither sees the other's writes yet!
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_a),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": chk_a.preview.unwrap().preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_b),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": chk_b.preview.unwrap().preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        replica_a.confirm_all_staged_uploads();
+        replica_b.confirm_all_staged_uploads();
+        assert_eq!(sync_now_settled(Arc::clone(&core_a)).await.state, "up_to_date");
+        assert_eq!(sync_now_settled(Arc::clone(&core_b)).await.state, "up_to_date");
+
+        // Both targeted exact `default/` with distinct per-device writers!
+        let lib_a_root = replica_a
+            .container_root()
+            .join("Documents/v2/libraries/default");
+        let lib_b_root = replica_b
+            .container_root()
+            .join("Documents/v2/libraries/default");
+        assert!(lib_a_root.is_dir());
+        assert!(lib_b_root.is_dir());
+
+        // Direction 1 (delayed A -> B): propagate A's objects into replica B first.
+        copy_tree_additive(&lib_a_root, &lib_b_root);
+        replica_b.confirm_all_staged_uploads();
+        let st_b_dir1 = sync_now_settled(Arc::clone(&core_b)).await;
+        assert_eq!(st_b_dir1.state, "up_to_date");
+        assert!(commands::books::get_book(&core_b, book_only_a.id.clone()).is_ok());
+        assert!(commands::books::get_book(&core_b, book_only_b.id.clone()).is_ok());
+        let open_b = crate::sync::reader_state::open_reading_session(
+            &core_b,
+            "book-shared-delay",
+        )
+        .unwrap();
+        assert!(
+            open_b
+                .positions
+                .as_ref()
+                .is_some_and(|p| p.has_conflict && p.options.len() >= 2),
+            "delayed A->B merge must retain competing reading positions without silent overwrite: {open_b:?}"
+        );
+
+        // Direction 2 (delayed B -> A): propagate B's objects into replica A next.
+        copy_tree_additive(&lib_b_root, &lib_a_root);
+        replica_a.confirm_all_staged_uploads();
+        let st_a_dir2 = sync_now_settled(Arc::clone(&core_a)).await;
+        assert_eq!(st_a_dir2.state, "up_to_date");
+        assert!(commands::books::get_book(&core_a, book_only_a.id.clone()).is_ok());
+        assert!(commands::books::get_book(&core_a, book_only_b.id.clone()).is_ok());
+        let open_a = crate::sync::reader_state::open_reading_session(
+            &core_a,
+            "book-shared-delay",
+        )
+        .unwrap();
+        assert!(
+            open_a
+                .positions
+                .as_ref()
+                .is_some_and(|p| p.has_conflict && p.options.len() >= 2),
+            "delayed B->A merge must retain competing reading positions without silent overwrite: {open_a:?}"
+        );
+
+        // Verify ONLY `default` exists under `Documents/v2/libraries/` and BOTH
+        // writers remain distinct under `default/writers/`.
+        for libs_root in [
+            replica_a.container_root().join("Documents/v2/libraries"),
+            replica_b.container_root().join("Documents/v2/libraries"),
+        ] {
+            let dirs: Vec<String> = fs::read_dir(&libs_root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(dirs, vec!["default".to_string()]);
+            let writers: Vec<String> = fs::read_dir(libs_root.join("default/writers"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(writers.len(), 2, "both per-device writers must be preserved");
+        }
+
+        core_a.shutdown();
+        core_b.shutdown();
+
+        // Both survive restart with all 3 books and both reading positions intact.
+        let (_ha2, core_a2) = boot_disposable_core(&dir_a);
+        let (_hb2, core_b2) = boot_disposable_core(&dir_b);
+        assert_eq!(
+            commands::books::list_books(&core_a2, None, None, None, None, None)
+                .unwrap()
+                .books
+                .len(),
+            3
+        );
+        assert_eq!(
+            commands::books::list_books(&core_b2, None, None, None, None, None)
+                .unwrap()
+                .books
+                .len(),
+            3
+        );
+        core_a2.shutdown();
+        core_b2.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn single_library_sole_legacy_id_compatibility_stable_retry_and_redacted_ipc() {
+    let tmp = TempDir::new().unwrap();
+    let container =
+        SharedSimulatedIcloudContainer::new(tmp.path().join("c-sole-legacy")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-sole-legacy", 1);
+
+    // Transport parsing keeps older random library IDs valid.
+    let legacy_id = LibraryId::parse("lib-abcdef012345").expect("old ID must parse");
+    let sample_key = ObjectKey::parse(
+        "v2/libraries/lib-abcdef012345/writers/10000000-0000-4000-8000-000000000001/manifests/00000000000000000001.json",
+    )
+    .expect("old ID object key must parse");
+    assert_eq!(sample_key.library_id(), &legacy_id);
+
+    // Seed remote container with sole existing `lib-abcdef012345` as an older build.
+    let (_hs, core_seed) = boot_disposable_core(&tmp.path().join("seed-old-build"));
+    let seed_epub = tmp.path().join("seed-legacy.epub");
+    fs::write(&seed_epub, make_valid_epub_bytes("Seed Older Build")).unwrap();
+    let seed_book =
+        commands::books::import_book(&core_seed, seed_epub.to_string_lossy().into_owned()).unwrap();
+    let seed_back = container.device_backend(Some(acct.clone()));
+    let seed_consent =
+        IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let seed_resolved = resolve_icloud_container(
+        seed_back.as_ref(),
+        false,
+        &seed_consent,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let seed_dest = crate::sync::publish::DestinationKey::new(
+        "icloud",
+        "acct-seed-old",
+        legacy_id.clone(),
+    )
+    .unwrap();
+    let mut seed_prov = IcloudProvider::new(
+        Arc::clone(&seed_back),
+        seed_resolved,
+        legacy_id.clone(),
+        Arc::new(acct.clone()),
+        core_seed.db.data_dir.join("staging"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    let seed_req = PreviewRequest {
+        scenario: RecoveryScenario::EmptyDestination,
+        destination: Some(seed_dest.clone()),
+        observed_account_id: Some("acct-seed-old".to_string()),
+        protection_mode: ProtectionMode::ProviderManaged,
+        runtime_mode: PublicationRuntimeMode::Production,
+        explicit_baseline_selection: None,
+    };
+    let seed_prev = preview_recovery(&core_seed.db, &seed_req, None, Some(&seed_prov)).unwrap();
+    let seed_obs = crate::sync::recovery::StaticAccountObserver(Some("acct-seed-old".to_string()));
+    commit_recovery(
+        &core_seed.db,
+        &RecoveryConfirmation {
+            request: seed_req,
+            expected_preview_fingerprint: seed_prev.preview_fingerprint.clone(),
+            decisions: Default::default(),
+            publish_approved: true,
+            now_ms: None,
+        },
+        None,
+        Some(&mut seed_prov),
+        Some(&seed_obs),
+        &CancellationToken::new(),
+        &DefaultSpaceProvider,
+        None,
+        None,
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    core_seed.shutdown();
+
+    // Updated Mac joins sole `lib-abcdef012345` in place with zero `default/`
+    // created and zero library IDs/codes leaked over IPC or events.
+    let dir_mac = tmp.path().join("updated-mac");
+    let (host, core) = boot_disposable_core(&dir_mac);
+    let back = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&back), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+
+    let check_json = dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+        .await
+        .unwrap();
+    assert_json_redacts_library_ids(&check_json, &["lib-abcdef012345", "012345"]);
+    let check: CheckIcloudResult = serde_json::from_value(check_json).unwrap();
+    assert_eq!(check.outcome, "preview_ready");
+    let prev = check.preview.expect("join preview");
+    assert_eq!(prev.scenario, "join_existing_v2");
+
+    let confirm_json = dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": prev.preview_handle,
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    assert_json_redacts_library_ids(&confirm_json, &["lib-abcdef012345", "012345"]);
+
+    container.confirm_all_staged_uploads();
+    let status_json = dispatch(Arc::clone(&core), "library_sync_sync_now", "{}")
+        .await
+        .unwrap();
+    assert_json_redacts_library_ids(&status_json, &["lib-abcdef012345", "012345"]);
+    let st: LibrarySyncStatusSnapshot = serde_json::from_value(status_json).unwrap();
+    assert_eq!(st.state, "up_to_date");
+
+    // Verify ZERO emitted `sync:status-changed` events leak library IDs or codes!
+    for (ev_name, payload) in host.events() {
+        if ev_name == "sync:status-changed" {
+            assert_json_redacts_library_ids(&payload, &["lib-abcdef012345", "012345"]);
+        }
+    }
+
+    assert_eq!(
+        load_active_destination(&core.db)
+            .unwrap()
+            .unwrap()
+            .destination
+            .library_id
+            .as_str(),
+        "lib-abcdef012345"
+    );
+    assert!(
+        !container
+            .container_root()
+            .join("Documents/v2/libraries/default")
+            .exists(),
+        "joining sole legacy ID must NEVER create default/"
+    );
+    assert!(commands::books::get_book(&core, seed_book.id.clone()).is_ok());
+
+    // Pending retry across restart preserves exact stable path under `lib-abcdef012345`.
+    back.fail_next_coordinator_write(IcloudError::Offline);
+    commands::books::update_book_metadata(
+        &core,
+        seed_book.id.clone(),
+        "Seed Older Build (Edited Before Retry)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let _ = core.sync_worker.flush_now(Duration::from_secs(2), false);
+    core.shutdown();
+
+    let (_h2, core2) = boot_disposable_core(&dir_mac);
+    let back2 = container.device_backend(Some(acct.clone()));
+    core2
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back2), Some(false));
+    core2
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let _ = dispatch(Arc::clone(&core2), "library_sync_retry", "{}")
+        .await
+        .unwrap();
+    container.confirm_all_staged_uploads();
+    let st2 = sync_now_settled(Arc::clone(&core2)).await;
+    assert_eq!(st2.state, "up_to_date");
+    assert_eq!(
+        load_active_destination(&core2.db)
+            .unwrap()
+            .unwrap()
+            .destination
+            .library_id
+            .as_str(),
+        "lib-abcdef012345"
+    );
+    assert!(
+        !container
+            .container_root()
+            .join("Documents/v2/libraries/default")
+            .exists(),
+        "retry across restart must keep exact lib-abcdef012345 path"
+    );
+
+    // Disconnect -> offline edit -> reconnect reuses `lib-abcdef012345` in place.
+    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core2), "library_sync_disconnect", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    commands::books::update_book_metadata(
+        &core2,
+        seed_book.id.clone(),
+        "Seed Older Build (Offline Reconnect)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let chk_re: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core2), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_re = chk_re.preview.expect("reconnect join preview");
+    assert_eq!(prev_re.scenario, "join_existing_v2");
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core2),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_re.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let st_re = sync_now_settled(Arc::clone(&core2)).await;
+    assert_eq!(st_re.state, "up_to_date");
+    assert_eq!(
+        load_active_destination(&core2.db)
+            .unwrap()
+            .unwrap()
+            .destination
+            .library_id
+            .as_str(),
+        "lib-abcdef012345"
+    );
+    assert!(
+        !container
+            .container_root()
+            .join("Documents/v2/libraries/default")
+            .exists()
+    );
+    core2.shutdown();
+
+    // Legacy conversion (`LegacyMigrateToV2`) with no v2 library uses `default`,
+    // while `LegacyLocalCopyBack` writes zero cloud bytes and leaves sync off.
+    let c_leg = SharedSimulatedIcloudContainer::new(tmp.path().join("c-leg-default")).unwrap();
+    let leg_books_dir = c_leg.container_root().join("Documents/books");
+    fs::create_dir_all(&leg_books_dir).unwrap();
+    let leg_bytes = make_valid_epub_bytes("Legacy Book");
+    fs::write(leg_books_dir.join("legacy-1.epub"), &leg_bytes).unwrap();
+    let mut snap_books = std::collections::BTreeMap::new();
+    snap_books.insert(
+        "legacy-1".to_string(),
+        LegacyBookRow {
+            title: "Legacy Book".to_string(),
+            author: "Legacy Author".to_string(),
+            description: None,
+            cover_path: None,
+            file_path: "books/legacy-1.epub".to_string(),
+            format: "epub".to_string(),
+            genre: None,
+            pages: None,
+            status: "reading".to_string(),
+            progress: 40,
+            current_cfi: None,
+            created_at: 1_700_000_000_000,
+            updated_at: 1_700_000_000_000,
+            updated_by_device: "legacy-dev".to_string(),
+            cover_data: None,
+        },
+    );
+    let snap = LegacySnapshot {
+        v: 1,
+        device: "legacy-dev".to_string(),
+        id: "01HYZX00000000000000000099".to_string(),
+        generated_at: 1_700_000_000_000,
+        truncated_before: None,
+        state: LegacySnapshotState {
+            books: snap_books,
+            ..Default::default()
+        },
+    };
+    write_legacy_snapshot_to_container(c_leg.container_root(), "legacy-dev", &snap);
+
+    // Subcase: local copy-back writes 0 cloud bytes and leaves sync off.
+    let (_hlc, core_copy) = boot_disposable_core(&tmp.path().join("mac-legacy-copy"));
+    let back_copy = c_leg.device_backend(Some(acct.clone()));
+    core_copy
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_copy), Some(false));
+    let docs_before_copy = snapshot_tree_bytes(&c_leg.container_root().join("Documents"));
+    let chk_copy: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_copy), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chk_copy.outcome, "choose_recovery_mode");
+    let prev_copy: SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_copy),
+            "library_sync_preview",
+            &json!({
+                "scenario": "legacy_local_copy_back",
+                "inspectionHandle": chk_copy.inspection_handle,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_copy),
+            "library_sync_confirm",
+            &json!({ "previewHandle": prev_copy.preview_handle }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot_tree_bytes(&c_leg.container_root().join("Documents")),
+        docs_before_copy,
+        "local copy-back must write zero cloud bytes"
+    );
+    assert!(load_active_destination(&core_copy.db).unwrap().is_none());
+    core_copy.shutdown();
+
+    // Subcase: legacy migration with no v2 library creates `default`.
+    let (_hlm, core_mig) = boot_disposable_core(&tmp.path().join("mac-legacy-mig"));
+    let back_mig = c_leg.device_backend(Some(acct.clone()));
+    core_mig
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_mig), Some(false));
+    core_mig
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let chk_mig: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_mig), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_mig: SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_mig),
+            "library_sync_preview",
+            &json!({
+                "scenario": "legacy_migrate_to_v2",
+                "inspectionHandle": chk_mig.inspection_handle,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_mig),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_mig.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    c_leg.confirm_all_staged_uploads();
+    assert_eq!(
+        sync_now_settled(Arc::clone(&core_mig)).await.state,
+        "up_to_date"
+    );
+    assert_eq!(
+        load_active_destination(&core_mig.db)
+            .unwrap()
+            .unwrap()
+            .destination
+            .library_id
+            .as_str(),
+        "default"
+    );
+    assert!(c_leg
+        .container_root()
+        .join("Documents/v2/libraries/default")
+        .is_dir());
+    core_mig.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_ambiguous_default_and_legacy_id_blocks_every_route_and_preserves_both_trees()
+{
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-ambig")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-ambig", 1);
+
+    // 1. Create active Mac A bound to `default` with >3 confirmed manifests
+    //    (so pruning would be eligible if not blocked!).
+    let dir_a = tmp.path().join("mac-a-ambig");
+    let (_ha, core_a) = boot_disposable_core(&dir_a);
+    let back_a = container.device_backend(Some(acct.clone()));
+    core_a
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_a), Some(false));
+    core_a
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub_a = tmp.path().join("ambig-a.epub");
+    fs::write(&epub_a, make_valid_epub_bytes("Ambig Default Book")).unwrap();
+    let book_a =
+        commands::books::import_book(&core_a, epub_a.to_string_lossy().into_owned()).unwrap();
+    let chk_a: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_a), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_a),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk_a.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core_a)).await.state, "up_to_date");
+
+    // Generate 5 confirmed generations with pruning disabled so >= 5 manifests
+    // exist in `default/`, then re-enable `authoritative_for_pruning = true`
+    // BEFORE adding the sibling so pruning WOULD fire if not blocked!
+    back_a.set_authoritative_for_pruning(false);
+    for i in 1..=4 {
+        commands::books::update_book_metadata(
+            &core_a,
+            book_a.id.clone(),
+            format!("Ambig Default Book v{i}"),
+            "Author".to_string(),
+        )
+        .unwrap();
+        let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
+        container.confirm_all_staged_uploads();
+        assert_eq!(sync_now_settled(Arc::clone(&core_a)).await.state, "up_to_date");
+    }
+    back_a.set_authoritative_for_pruning(true);
+
+    // 2. Also create a fresh Mac C holding a valid Join preview of sole `default`
+    //    BEFORE the older duplicate `lib-abcdef012345` appears.
+    let (_hc, core_c) = boot_disposable_core(&tmp.path().join("mac-c-preconfirm"));
+    let back_c = container.device_backend(Some(acct.clone()));
+    core_c
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_c), Some(false));
+    let chk_c: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_c), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_c = chk_c.preview.expect("Mac C preview before duplicate");
+
+    // 3. Simulate an older client creating sibling `lib-abcdef012345` alongside `default`!
+    let legacy_id = LibraryId::parse("lib-abcdef012345").unwrap();
+    let legacy_dir = container
+        .container_root()
+        .join("Documents/v2/libraries/lib-abcdef012345/writers/20000000-0000-4000-8000-000000000002/manifests");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("00000000000000000001.json"),
+        br#"{"legacy_sibling":true}"#,
+    )
+    .unwrap();
+
+    let default_root = container
+        .container_root()
+        .join("Documents/v2/libraries/default");
+    let legacy_root = container
+        .container_root()
+        .join("Documents/v2/libraries/lib-abcdef012345");
+    let default_snap_before = snapshot_tree_bytes(&default_root);
+    let legacy_snap_before = snapshot_tree_bytes(&legacy_root);
+    assert!(
+        default_snap_before
+            .keys()
+            .filter(|k| k.contains("/manifests/"))
+            .count()
+            >= 4,
+        "test must start with >= 4 confirmed manifests to verify pruning is blocked"
+    );
+
+    // 4. Mac C's confirm after duplicate appeared fails closed with zero writes/consent!
+    let err_c = dispatch(
+        Arc::clone(&core_c),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": prev_c.preview_handle,
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await
+    .expect_err("confirm when duplicate sibling appeared must fail closed");
+    assert_eq!(err_c.to_string(), "sync_error:ambiguous_sibling_libraries");
+    assert!(load_active_destination(&core_c.db).unwrap().is_none());
+    core_c.shutdown();
+
+    // 5. Fresh Mac B cannot connect AND cannot bypass via targetLibraryId OR direct Rust APIs!
+    let (_hb, core_b) = boot_disposable_core(&tmp.path().join("mac-b-ambig"));
+    let back_b = container.device_backend(Some(acct.clone()));
+    core_b
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_b), Some(false));
+
+    let chk_b_json = dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+        .await
+        .unwrap();
+    assert!(!chk_b_json.to_string().contains("lib-abcdef012345"));
+    assert!(!chk_b_json.to_string().contains("default"));
+    let chk_b: CheckIcloudResult = serde_json::from_value(chk_b_json).unwrap();
+    assert_eq!(chk_b.outcome, "multiple_libraries");
+    assert!(chk_b.inspection_handle.is_empty());
+    assert!(chk_b.preview.is_none());
+
+    for explicit_id in ["default", "lib-abcdef012345"] {
+        let err_chk = dispatch(
+            Arc::clone(&core_b),
+            "library_sync_check_icloud",
+            &json!({ "targetLibraryId": explicit_id }).to_string(),
+        )
+        .await
+        .expect_err("explicit targetLibraryId on check_icloud must fail closed");
+        assert_eq!(
+            err_chk.to_string(),
+            "sync_error:ambiguous_sibling_libraries"
+        );
+
+        let err_prev = dispatch(
+            Arc::clone(&core_b),
+            "library_sync_preview",
+            &json!({
+                "scenario": "join_existing_v2",
+                "targetLibraryId": explicit_id,
+            })
+            .to_string(),
+        )
+        .await
+        .expect_err("explicit targetLibraryId on preview_sync must fail closed");
+        assert_eq!(
+            err_prev.to_string(),
+            "sync_error:ambiguous_sibling_libraries"
+        );
+    }
+
+    // Direct Rust `preview_recovery` / `commit_recovery` specifying `default` MUST block!
+    let consent = IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let resolved_b = resolve_icloud_container(
+        back_b.as_ref(),
+        false,
+        &consent,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let dest_default = crate::sync::publish::DestinationKey::new(
+        "icloud",
+        "acct-direct",
+        LibraryId::parse("default").unwrap(),
+    )
+    .unwrap();
+    let mut prov_b = IcloudProvider::new(
+        Arc::clone(&back_b),
+        resolved_b,
+        LibraryId::parse("default").unwrap(),
+        Arc::new(acct.clone()),
+        core_b.db.data_dir.join("staging"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+    let direct_req = PreviewRequest {
+        scenario: RecoveryScenario::JoinExistingV2,
+        destination: Some(dest_default),
+        observed_account_id: Some("acct-direct".to_string()),
+        protection_mode: ProtectionMode::ProviderManaged,
+        runtime_mode: PublicationRuntimeMode::Production,
+        explicit_baseline_selection: None,
+    };
+    let direct_prev = preview_recovery(&core_b.db, &direct_req, None, Some(&prov_b)).unwrap();
+    assert!(!direct_prev.can_commit);
+    assert!(direct_prev.blockers.iter().any(|b| matches!(
+        b,
+        crate::sync::recovery::RecoveryBlocker::SiblingLibrariesDetected { .. }
+    )));
+    let direct_obs = crate::sync::recovery::StaticAccountObserver(Some("acct-direct".to_string()));
+    let direct_commit_err = commit_recovery(
+        &core_b.db,
+        &RecoveryConfirmation {
+            request: direct_req,
+            expected_preview_fingerprint: direct_prev.preview_fingerprint.clone(),
+            decisions: Default::default(),
+            publish_approved: true,
+            now_ms: None,
+        },
+        None,
+        Some(&mut prov_b),
+        Some(&direct_obs),
+        &CancellationToken::new(),
+        &DefaultSpaceProvider,
+        None,
+        None,
+    )
+    .expect_err("direct commit_recovery with sibling libraries must fail closed");
+    assert!(
+        matches!(direct_commit_err, RecoveryError::Blocked { .. }),
+        "expected Blocked, got: {direct_commit_err:?}"
+    );
+    core_b.shutdown();
+
+    // 6. Active Mac A makes a local edit (creating a pending retry) and triggers
+    //    sync_now, retry_sync, AND restart + retry_sync -> paused_siblings, ZERO
+    //    writes/deletes/pruning on EITHER tree, local edits survive restart!
+    commands::books::update_book_metadata(
+        &core_a,
+        book_a.id.clone(),
+        "Ambig Default Book (Local Edit Under Pause)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let st_a_sync = sync_now_settled(Arc::clone(&core_a)).await;
+    assert_eq!(st_a_sync.state, "paused_siblings");
+    let st_a_retry: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_a), "library_sync_retry", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_a_retry.state, "paused_siblings");
+    assert_eq!(snapshot_tree_bytes(&default_root), default_snap_before);
+    assert_eq!(snapshot_tree_bytes(&legacy_root), legacy_snap_before);
+    core_a.shutdown();
+
+    // Restart Mac A while ambiguous duplicate still exists -> boot resume + retry
+    // still pause with zero mutations and preserve local edits!
+    let (_ha2, core_a2) = boot_disposable_core(&dir_a);
+    let back_a2 = container.device_backend(Some(acct.clone()));
+    core_a2
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_a2), Some(false));
+    core_a2
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    core_a2
+        .sync_controller
+        .maybe_resume_confirmed_destination_async();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let st_a2_retry: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_a2), "library_sync_retry", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_a2_retry.state, "paused_siblings");
+    assert_eq!(
+        commands::books::get_book(&core_a2, book_a.id.clone())
+            .unwrap()
+            .title,
+        "Ambig Default Book (Local Edit Under Pause)"
+    );
+    assert_eq!(snapshot_tree_bytes(&default_root), default_snap_before);
+    assert_eq!(snapshot_tree_bytes(&legacy_root), legacy_snap_before);
+
+    // 7. Also verify a pending `Publishing` recovery run retry cannot bypass
+    //    `{default, lib-abcdef012345}` ambiguity!
+    {
+        let c_pend =
+            SharedSimulatedIcloudContainer::new(tmp.path().join("c-ambig-pend")).unwrap();
+        let dir_d = tmp.path().join("mac-d-pend");
+        let (_hd, core_d) = boot_disposable_core(&dir_d);
+        let back_d = c_pend.device_backend(Some(acct.clone()));
+        core_d
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_d), Some(false));
+        core_d
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        let epub_d = tmp.path().join("pend-d.epub");
+        fs::write(&epub_d, make_valid_epub_bytes("Pending Run Book")).unwrap();
+        let _ =
+            commands::books::import_book(&core_d, epub_d.to_string_lossy().into_owned()).unwrap();
+        let chk_d: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_d), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // Do NOT confirm staged uploads so the initial recovery run remains `publishing`!
+        let conf_d: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_d),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": chk_d.preview.unwrap().preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conf_d.phase, "publishing");
+        core_d.shutdown();
+
+        // Now an older sibling `lib-abcdef012345` appears alongside `default`!
+        let pend_leg_dir = c_pend
+            .container_root()
+            .join("Documents/v2/libraries/lib-abcdef012345/writers/30000000-0000-4000-8000-000000000003/manifests");
+        fs::create_dir_all(&pend_leg_dir).unwrap();
+        fs::write(
+            pend_leg_dir.join("00000000000000000001.json"),
+            br#"{"older_sibling":true}"#,
+        )
+        .unwrap();
+        let pend_def_snap =
+            snapshot_tree_bytes(&c_pend.container_root().join("Documents/v2/libraries/default"));
+        let pend_leg_snap = snapshot_tree_bytes(
+            &c_pend
+                .container_root()
+                .join("Documents/v2/libraries/lib-abcdef012345"),
+        );
+
+        let (_hd2, core_d2) = boot_disposable_core(&dir_d);
+        let back_d2 = c_pend.device_backend(Some(acct.clone()));
+        core_d2
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_d2), Some(false));
+        core_d2
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        let st_d2: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_d2), "library_sync_retry", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_d2.state, "paused_siblings");
+        assert_eq!(
+            snapshot_tree_bytes(&c_pend.container_root().join("Documents/v2/libraries/default")),
+            pend_def_snap
+        );
+        assert_eq!(
+            snapshot_tree_bytes(
+                &c_pend
+                    .container_root()
+                    .join("Documents/v2/libraries/lib-abcdef012345")
+            ),
+            pend_leg_snap
+        );
+        core_d2.shutdown();
+    }
+
+    // 8. Once duplicate `lib-abcdef012345` is removed, Retry recovers cleanly!
+    let _ = legacy_id;
+    fs::remove_dir_all(&legacy_root).unwrap();
+    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_a2), "library_sync_retry", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let st_recovered = sync_now_settled(Arc::clone(&core_a2)).await;
+    assert_eq!(st_recovered.state, "up_to_date");
+    core_a2.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_missing_previously_bound_destination_fails_closed_vs_interrupted_setup() {
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-missing")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-missing", 1);
+
+    // Establish & confirm `default` with one real book.
+    let dir_mac = tmp.path().join("mac-missing");
+    let (_h1, core) = boot_disposable_core(&dir_mac);
+    let back = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&back), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub = tmp.path().join("missing-book.epub");
+    fs::write(&epub, make_valid_epub_bytes("Bound Book")).unwrap();
+    let book = commands::books::import_book(&core, epub.to_string_lossy().into_owned()).unwrap();
+
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+
+    // Externally remove the previously established remote `default/` directory.
+    fs::remove_dir_all(container.container_root().join("Documents/v2/libraries/default")).unwrap();
+
+    // (a) Active connected Mac fails closed with `paused_verification` / `remote_library_missing`
+    //     and writes ZERO files back into iCloud Drive!
+    commands::books::update_book_metadata(
+        &core,
+        book.id.clone(),
+        "Bound Book (Local Edit After Remote Vanished)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let st_missing = sync_now_settled(Arc::clone(&core)).await;
+    assert_eq!(st_missing.state, "paused_verification");
+    assert_eq!(
+        st_missing.error_code.as_deref(),
+        Some("remote_library_missing")
+    );
+    assert_eq!(
+        count_files_under(&container.container_root().join("Documents/v2/libraries")),
+        0,
+        "missing previously bound library must never be recreated automatically"
+    );
+
+    // (b) Sign out -> sign back into SAME account -> check_icloud & resume_same_account
+    //     both fail closed with `sync_error:remote_library_missing`!
+    back.set_account(None);
+    back.fire_account_change();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    back.set_account(Some(SimulatedAccountToken::new("acct-missing", 77)));
+    let err_chk_paused = dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+        .await
+        .expect_err("same-account check when established library vanished must fail closed");
+    assert_eq!(err_chk_paused.to_string(), "sync_error:remote_library_missing");
+    let err_resume_paused = dispatch(Arc::clone(&core), "library_sync_resume_same_account", "{}")
+        .await
+        .expect_err("resume_same_account when established library vanished must fail closed");
+    assert_eq!(
+        err_resume_paused.to_string(),
+        "sync_error:remote_library_missing"
+    );
+
+    // (c) Disconnect -> check_icloud -> MUST fail closed with `remote_library_missing`
+    //     (missing bound library is NEVER proof of a fresh account!).
+    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_disconnect", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let err_recheck = dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+        .await
+        .expect_err("disconnected reconnect when established library vanished must fail closed");
+    assert_eq!(err_recheck.to_string(), "sync_error:remote_library_missing");
+    assert_eq!(
+        count_files_under(&container.container_root().join("Documents/v2/libraries")),
+        0
+    );
+    assert_eq!(
+        commands::books::get_book(&core, book.id.clone())
+            .unwrap()
+            .title,
+        "Bound Book (Local Edit After Remote Vanished)"
+    );
+    core.shutdown();
+
+    // (d1) Incomplete/partial upload (chunk landed with 0 manifests) MUST be
+    //      treated as uncertain and blocked, NEVER as proof of an empty account!
+    let c_partial =
+        SharedSimulatedIcloudContainer::new(tmp.path().join("c-partial-upload")).unwrap();
+    let (_hp, core_p) = boot_disposable_core(&tmp.path().join("mac-partial"));
+    let back_p = c_partial.device_backend(Some(acct.clone()));
+    core_p
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_p), Some(false));
+    core_p
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub_p = tmp.path().join("partial.epub");
+    fs::write(&epub_p, make_valid_epub_bytes("Partial Upload Book")).unwrap();
+    let _ = commands::books::import_book(&core_p, epub_p.to_string_lossy().into_owned()).unwrap();
+    let chk_p1: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_p), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    back_p.fail_next_coordinator_write(IcloudError::Offline);
+    let _ = dispatch(
+        Arc::clone(&core_p),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": chk_p1.preview.unwrap().preview_handle,
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await;
+    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_p), "library_sync_disconnect", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let chk_p2: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_p), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_p2 = chk_p2.preview.expect("incomplete upload preview");
+    assert!(
+        !prev_p2.can_commit,
+        "incomplete remote upload must stay blocked rather than treated as empty: {prev_p2:?}"
+    );
+    core_p.shutdown();
+
+    // (d2) Contrast: proven same-account interrupted initial setup where ZERO
+    //      remote files/dirs landed (every initial write failed offline) STILL
+    //      resumes its original `default` destination cleanly on empty discovery!
+    let c_interrupted =
+        SharedSimulatedIcloudContainer::new(tmp.path().join("c-interrupted")).unwrap();
+    let (_hi, core_i) = boot_disposable_core(&tmp.path().join("mac-interrupted"));
+    let back_i = c_interrupted.device_backend(Some(acct.clone()));
+    core_i
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_i), Some(false));
+    core_i
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub_i = tmp.path().join("interrupted.epub");
+    fs::write(&epub_i, make_valid_epub_bytes("Interrupted Initial")).unwrap();
+    let _ = commands::books::import_book(&core_i, epub_i.to_string_lossy().into_owned()).unwrap();
+
+    let chk_i1: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_i), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    // Fail every initial write so initial setup is interrupted before anything touches iCloud Drive!
+    for _ in 0..8 {
+        back_i.fail_next_coordinator_write(IcloudError::Offline);
+    }
+    let _ = dispatch(
+        Arc::clone(&core_i),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": chk_i1.preview.unwrap().preview_handle,
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await;
+    let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_i), "library_sync_disconnect", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !c_interrupted
+            .container_root()
+            .join("Documents/v2/libraries/default")
+            .exists(),
+        "offline-aborted initial setup wrote nothing to iCloud Drive"
+    );
+
+    // Clear queued offline errors and run fresh check on empty container -> resumes `default`!
+    let back_i_clear = c_interrupted.device_backend(Some(acct.clone()));
+    core_i
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_i_clear), Some(false));
+    let chk_i2: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_i), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_i2 = chk_i2.preview.expect("interrupted initial setup can resume");
+    assert!(
+        prev_i2.can_commit,
+        "expected interrupted initial setup preview to be committable, got: {prev_i2:?}"
+    );
+    assert_eq!(prev_i2.scenario, "empty_destination");
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_i),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_i2.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    c_interrupted.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core_i)).await.state, "up_to_date");
+    assert_eq!(
+        load_active_destination(&core_i.db)
+            .unwrap()
+            .unwrap()
+            .destination
+            .library_id
+            .as_str(),
+        "default"
+    );
+    core_i.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_two_accounts_using_default_never_share_history_or_consent() {
+    let tmp = TempDir::new().unwrap();
+    let cont_a = SharedSimulatedIcloudContainer::new(tmp.path().join("c-acct-a")).unwrap();
+    let cont_b = SharedSimulatedIcloudContainer::new(tmp.path().join("c-acct-b")).unwrap();
+    let acct_a = SimulatedAccountToken::new("acct-two-default-a", 1);
+    let acct_b = SimulatedAccountToken::new("acct-two-default-b", 1);
+
+    // Pre-populate Account B's container with its own `default/` library too!
+    let (_hb_seed, core_b_seed) = boot_disposable_core(&tmp.path().join("mac-b-seed"));
+    let back_b_seed = cont_b.device_backend(Some(acct_b.clone()));
+    core_b_seed
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_b_seed), Some(false));
+    core_b_seed
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub_b = tmp.path().join("acct-b-book.epub");
+    fs::write(&epub_b, make_valid_epub_bytes("Account B Book")).unwrap();
+    let _ =
+        commands::books::import_book(&core_b_seed, epub_b.to_string_lossy().into_owned()).unwrap();
+    let chk_bs: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_b_seed), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_b_seed),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk_bs.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    cont_b.confirm_all_staged_uploads();
+    assert_eq!(
+        sync_now_settled(Arc::clone(&core_b_seed)).await.state,
+        "up_to_date"
+    );
+    core_b_seed.shutdown();
+
+    let cont_b_snap_before = snapshot_tree_bytes(&cont_b.container_root().join("Documents"));
+
+    // Account A connects to `default`, syncs Book A + deleted-note sentinel, adds
+    // offline edit, and disconnects.
+    let dir_mac = tmp.path().join("mac-shared-default");
+    let sentinel = "PRIVATE_ACCOUNT_A_SENTINEL_NEVER_LEAK_TO_B";
+    let (book_a_id, dest_a) = {
+        let (_ha, core) = boot_disposable_core(&dir_mac);
+        let back_a = cont_a.device_backend(Some(acct_a.clone()));
+        core.sync_controller
+            .inject_test_backend(Arc::clone(&back_a), Some(false));
+        core.sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub_a = tmp.path().join("acct-a-book.epub");
+        fs::write(&epub_a, make_valid_epub_bytes("Account A Book")).unwrap();
+        let book_a =
+            commands::books::import_book(&core, epub_a.to_string_lossy().into_owned()).unwrap();
+        let hl = commands::bookmarks::add_highlight(
+            &core,
+            book_a.id.clone(),
+            "epubcfi(/6/4!/2/1:0,/2/1:10)".to_string(),
+            Some("yellow".to_string()),
+            Some(sentinel.to_string()),
+            Some("Secret quote".to_string()),
+        )
+        .unwrap();
+        let chk_a: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": chk_a.preview.unwrap().preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        cont_a.confirm_all_staged_uploads();
+        assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+        let dest_a = load_active_destination(&core.db)
+            .unwrap()
+            .unwrap()
+            .destination;
+        assert_eq!(dest_a.library_id.as_str(), "default");
+
+        // Verify Account A's consent is bound to Account A's opaque account_id
+        // and does NOT validate for Account B even with identical library_id `default`!
+        let fake_dest_b = crate::sync::publish::DestinationKey::new(
+            "icloud",
+            "acct-different-opaque-id",
+            LibraryId::parse("default").unwrap(),
+        )
+        .unwrap();
+        assert!(verify_persisted_sync_consent(
+            &core.secrets,
+            &core.device.device_uuid,
+            &dest_a,
+        )
+        .is_ok());
+        assert!(verify_persisted_sync_consent(
+            &core.secrets,
+            &core.device.device_uuid,
+            &fake_dest_b,
+        )
+        .is_err());
+
+        // Delete highlight (retaining causal tombstone sentinel), disconnect,
+        // and make an offline edit.
+        commands::bookmarks::remove_highlight(&core, hl.id).unwrap();
+        let _ = core.sync_worker.flush_now(Duration::from_secs(3), false);
+        cont_a.confirm_all_staged_uploads();
+        assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+
+        let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_disconnect", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        commands::books::update_book_metadata(
+            &core,
+            book_a.id.clone(),
+            "Account A Book (Offline Edit)".to_string(),
+            "Author A".to_string(),
+        )
+        .unwrap();
+
+        // Switch backend to Account B (which ALSO resolves to `default`!).
+        let back_b = cont_b.device_backend(Some(acct_b.clone()));
+        core.sync_controller
+            .inject_test_backend(Arc::clone(&back_b), Some(false));
+        let chk_b: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev_b = chk_b.preview.expect("blocked Account B default preview");
+        assert!(!prev_b.can_commit);
+        assert!(prev_b
+            .blockers
+            .iter()
+            .any(|b| b.code == "cross_destination_history_blocked"));
+        let err_b = dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_b.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .expect_err("Account B confirm with Account A history must fail closed");
+        assert_eq!(
+            err_b.to_string(),
+            "sync_error:cross_destination_history_blocked"
+        );
+        assert_eq!(
+            snapshot_tree_bytes(&cont_b.container_root().join("Documents")),
+            cont_b_snap_before,
+            "ZERO bytes or sentinels may be written to Account B's default/"
+        );
+        for bytes in snapshot_tree_bytes(&cont_b.container_root().join("Documents")).values() {
+            assert!(!String::from_utf8_lossy(bytes).contains(sentinel));
+        }
+
+        core.shutdown();
+        (book_a.id, dest_a)
+    };
+
+    // After restart, Account A's history and offline edit survive intact and
+    // reconnect cleanly to Account A's `default` with fresh unchecked consent.
+    let (_ha2, core2) = boot_disposable_core(&dir_mac);
+    let back_a2 = cont_a.device_backend(Some(acct_a.clone()));
+    core2
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_a2), Some(false));
+    core2
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    assert_eq!(
+        commands::books::get_book(&core2, book_a_id.clone())
+            .unwrap()
+            .title,
+        "Account A Book (Offline Edit)"
+    );
+    let chk_a2: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core2), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev_a2 = chk_a2.preview.expect("Account A reconnect preview");
+    assert!(prev_a2.can_commit);
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core2),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_a2.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    cont_a.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core2)).await.state, "up_to_date");
+    assert_eq!(
+        load_active_destination(&core2.db)
+            .unwrap()
+            .unwrap()
+            .destination,
+        dest_a
+    );
+    core2.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_late_vanished_and_leftover_placeholder_block_reconcile_publish_and_prune() {
+    use crate::sync::publish::BindingToken;
+    use crate::sync::reconcile::{
+        load_reconcile_state, reconcile, reconcile_with_hooks, InstallBoundary, ReconcileOptions,
+        ReconcileTrigger,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-late-vanish")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-late-vanish", 1);
+
+    let (_h, core) = boot_disposable_core(&tmp.path().join("mac-late-vanish"));
+    let back = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&back), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+
+    let epub = tmp.path().join("late-vanish.epub");
+    fs::write(&epub, make_valid_epub_bytes("Late Vanish Book")).unwrap();
+    let book = commands::books::import_book(&core, epub.to_string_lossy().into_owned()).unwrap();
+
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+
+    // Stop background worker so we drive deterministic `reconcile_with_hooks` directly!
+    let _ = core.sync_worker.shutdown(Duration::from_secs(3));
+    let active = load_active_destination(&core.db).unwrap().unwrap();
+    let token = BindingToken {
+        destination: active.destination.clone(),
+        binding_epoch: active.binding_epoch,
+    };
+    let last_verified_before = load_reconcile_state(&core.db, &active.destination)
+        .unwrap()
+        .unwrap()
+        .last_verified_sync_at
+        .expect("initial verified sync timestamp");
+
+    let consent = IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let resolved =
+        resolve_icloud_container(back.as_ref(), false, &consent, Duration::from_secs(5)).unwrap();
+    let mut prov = IcloudProvider::new(
+        Arc::clone(&back),
+        resolved,
+        active.destination.library_id.clone(),
+        Arc::new(acct.clone()),
+        core.db.data_dir.join("staging"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+
+    // 1. Add a dirty local edit, then delete `Documents/v2/libraries/default/`
+    //    INSIDE `InstallBoundary::AfterMetadataMergeBeforeDownloads` (after the
+    //    first receive saw manifests, before late_rec & publish!).
+    commands::books::update_book_metadata(
+        &core,
+        book.id.clone(),
+        "Late Vanish Book (Dirty Edit)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let lib_root = container
+        .container_root()
+        .join("Documents/v2/libraries/default");
+    let lib_root_for_hook = lib_root.clone();
+    let mut vanished_in_hook = false;
+    let mut boundary_hook =
+        |boundary: InstallBoundary, _ctx: Option<(&str, AssetKind)>| -> Result<(), String> {
+        if boundary == InstallBoundary::AfterMetadataMergeBeforeDownloads && !vanished_in_hook {
+            vanished_in_hook = true;
+            fs::remove_dir_all(&lib_root_for_hook).unwrap();
+        }
+        Ok(())
+    };
+
+    let err_late = reconcile_with_hooks(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            now_ms: Some(last_verified_before + 10_000),
+            ..Default::default()
+        },
+        Some(&mut boundary_hook),
+    )
+    .expect_err("vanished library during AfterMetadataMergeBeforeDownloads must block late publish");
+    assert!(vanished_in_hook);
+    assert!(
+        err_late.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing, got: {err_late}"
+    );
+    assert!(
+        !lib_root.exists(),
+        "late vanished library must NOT be recreated by publish"
+    );
+    assert_eq!(
+        load_reconcile_state(&core.db, &active.destination)
+            .unwrap()
+            .unwrap()
+            .last_verified_sync_at,
+        Some(last_verified_before),
+        "last_verified_sync_at must stay unchanged after late vanished-library rejection"
+    );
+
+    // 2. Leftover chunk placeholder with ZERO visible manifests must ALSO fail
+    //    closed with zero writes, zero pruning, and unchanged last_verified_sync_at!
+    let placeholder_dir = lib_root.join("writers/10000000-0000-4000-8000-000000000001/chunks/catalog");
+    fs::create_dir_all(&placeholder_dir).unwrap();
+    let placeholder_file = placeholder_dir.join(
+        ".sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json.icloud",
+    );
+    fs::write(&placeholder_file, b"leftover-chunk-placeholder").unwrap();
+    let snap_with_placeholder = snapshot_tree_bytes(&lib_root);
+
+    let err_ph = reconcile(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            now_ms: Some(last_verified_before + 20_000),
+            ..Default::default()
+        },
+    )
+    .expect_err("leftover chunk placeholder with zero visible manifests must block publish");
+    assert!(
+        err_ph.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing on leftover chunk placeholder, got: {err_ph}"
+    );
+    assert_eq!(
+        snapshot_tree_bytes(&lib_root),
+        snap_with_placeholder,
+        "leftover chunk placeholder path must write and prune zero bytes"
+    );
+    assert_eq!(
+        load_reconcile_state(&core.db, &active.destination)
+            .unwrap()
+            .unwrap()
+            .last_verified_sync_at,
+        Some(last_verified_before),
+        "last_verified_sync_at must stay unchanged"
+    );
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_interrupted_join_blocks_publish_if_remote_disappears_before_resume() {
+    use crate::sync::publish::BindingToken;
+    use crate::sync::reconcile::{reconcile, ReconcileOptions, ReconcileTrigger};
+    use crate::sync::recovery::{
+        precheck_rollback_eligibility, resume_recovery, StaticAccountObserver,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-int-join")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-int-join", 1);
+
+    // 1. Seed a valid non-migrated remote v2 library (`default`, no baseline).
+    let (_ha, core_a) = boot_disposable_core(&tmp.path().join("mac-a-seed-join"));
+    let back_a = container.device_backend(Some(acct.clone()));
+    core_a
+        .sync_controller
+        .inject_test_backend(Arc::clone(&back_a), Some(false));
+    core_a
+        .sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    let epub_a = tmp.path().join("remote-join-a.epub");
+    fs::write(&epub_a, make_valid_epub_bytes("Remote Join Book")).unwrap();
+    let _ = commands::books::import_book(&core_a, epub_a.to_string_lossy().into_owned()).unwrap();
+    let chk_a: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core_a), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core_a),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk_a.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core_a)).await.state, "up_to_date");
+    core_a.shutdown();
+
+    // 2. Populated Mac B previews JoinExistingV2 and commits with a deterministic
+    //    interruption at `RecoveryBoundary::AfterDbCommitBeforePublish` (zero
+    //    peer receipts written yet, verified backup retained!).
+    let (_hb, core_b) = boot_disposable_core(&tmp.path().join("mac-b-int-join"));
+    let epub_b = tmp.path().join("local-join-b.epub");
+    fs::write(&epub_b, make_valid_epub_bytes("Mac B Local Work")).unwrap();
+    let book_b =
+        commands::books::import_book(&core_b, epub_b.to_string_lossy().into_owned()).unwrap();
+
+    let back_b = container.device_backend(Some(acct.clone()));
+    let consent = IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let resolved_b =
+        resolve_icloud_container(back_b.as_ref(), false, &consent, Duration::from_secs(5)).unwrap();
+    let dest_b = crate::sync::publish::DestinationKey::new(
+        "icloud",
+        "acct-int-join",
+        LibraryId::parse("default").unwrap(),
+    )
+    .unwrap();
+    let mut prov_b = IcloudProvider::new(
+        Arc::clone(&back_b),
+        resolved_b,
+        LibraryId::parse("default").unwrap(),
+        Arc::new(acct.clone()),
+        core_b.db.data_dir.join("staging"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+
+    let req_b = PreviewRequest {
+        scenario: RecoveryScenario::JoinExistingV2,
+        destination: Some(dest_b.clone()),
+        observed_account_id: Some("acct-int-join".to_string()),
+        protection_mode: ProtectionMode::ProviderManaged,
+        runtime_mode: PublicationRuntimeMode::Production,
+        explicit_baseline_selection: None,
+    };
+    let prev_b = preview_recovery(&core_b.db, &req_b, None, Some(&prov_b)).unwrap();
+    assert!(prev_b.can_commit);
+
+    let obs_b = StaticAccountObserver(Some("acct-int-join".to_string()));
+    let mut interrupt_hook =
+        |boundary: RecoveryBoundary, _run_id: &str| -> Result<(), String> {
+            if boundary == RecoveryBoundary::AfterDbCommitBeforePublish {
+                return Err("simulated crash right after DbCommitted".to_string());
+            }
+            Ok(())
+        };
+    let commit_err = commit_recovery(
+        &core_b.db,
+        &RecoveryConfirmation {
+            request: req_b,
+            expected_preview_fingerprint: prev_b.preview_fingerprint.clone(),
+            decisions: Default::default(),
+            publish_approved: true,
+            now_ms: None,
+        },
+        None,
+        Some(&mut prov_b),
+        Some(&obs_b),
+        &CancellationToken::new(),
+        &DefaultSpaceProvider,
+        Some(&mut interrupt_hook),
+        None,
+    )
+    .expect_err("expected deterministic interruption at AfterDbCommitBeforePublish");
+    let run_id = match commit_err {
+        RecoveryError::InterruptedAtBoundary {
+            boundary: RecoveryBoundary::AfterDbCommitBeforePublish,
+            run_id,
+            ..
+        } => run_id,
+        other => panic!("expected InterruptedAtBoundary, got: {other:?}"),
+    };
+
+    // 3. Remove the remote library BEFORE resume!
+    let lib_root = container
+        .container_root()
+        .join("Documents/v2/libraries/default");
+    fs::remove_dir_all(&lib_root).unwrap();
+
+    // 4. Resuming the interrupted join MUST fail closed with `remote_library_missing`,
+    //    write ZERO bytes, and keep both local work and verified rollback backup!
+    let resume_err = resume_recovery(
+        &core_b.db,
+        &run_id,
+        Some(&mut prov_b),
+        PublicationRuntimeMode::Production,
+        Some("acct-int-join"),
+        None,
+    )
+    .expect_err("resuming JoinExistingV2 after remote disappeared must fail closed");
+    assert!(
+        resume_err.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing, got: {resume_err}"
+    );
+    assert!(
+        !lib_root.exists(),
+        "failed join resume must write ZERO remote bytes"
+    );
+    assert_eq!(
+        commands::books::get_book(&core_b, book_b.id.clone())
+            .unwrap()
+            .title,
+        "Mac B Local Work"
+    );
+    assert!(
+        precheck_rollback_eligibility(&core_b.db, &run_id).is_ok(),
+        "verified rollback backup must remain eligible after blocked join resume"
+    );
+
+    // Direct `reconcile` against that `DbCommitted` join binding must ALSO fail closed!
+    let active_b = load_active_destination(&core_b.db).unwrap().unwrap();
+    let tok_b = BindingToken {
+        destination: active_b.destination.clone(),
+        binding_epoch: active_b.binding_epoch,
+    };
+    let rec_err = reconcile(
+        &core_b.db,
+        &tok_b,
+        PublicationRuntimeMode::Production,
+        &mut prov_b,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some("acct-int-join".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect_err("direct reconcile on DbCommitted JoinExistingV2 with vanished remote must fail closed");
+    assert!(
+        rec_err.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing from direct reconcile, got: {rec_err}"
+    );
+    assert!(!lib_root.exists());
+    core_b.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_legacy_migrate_blocks_partial_folder_allows_established_id_and_keeps_copy_back_free()
+{
+    use crate::sync::recovery::StaticAccountObserver;
+
+    let tmp = TempDir::new().unwrap();
+    let acct = SimulatedAccountToken::new("acct-leg-partial", 1);
+
+    // Part A: Valid legacy files + partial/unverified sole `lib-abcdef012345`
+    // (contains only a stray chunk/blob, zero verified writers or baselines).
+    {
+        let c_part =
+            SharedSimulatedIcloudContainer::new(tmp.path().join("c-leg-partial")).unwrap();
+        let leg_books_dir = c_part.container_root().join("Documents/books");
+        fs::create_dir_all(&leg_books_dir).unwrap();
+        fs::write(
+            leg_books_dir.join("leg-p1.epub"),
+            make_valid_epub_bytes("Legacy Partial Book"),
+        )
+        .unwrap();
+        let mut snap_books = std::collections::BTreeMap::new();
+        snap_books.insert(
+            "leg-p1".to_string(),
+            LegacyBookRow {
+                title: "Legacy Partial Book".to_string(),
+                author: "Author".to_string(),
+                description: None,
+                cover_path: None,
+                file_path: "books/leg-p1.epub".to_string(),
+                format: "epub".to_string(),
+                genre: None,
+                pages: None,
+                status: "reading".to_string(),
+                progress: 25,
+                current_cfi: None,
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+                updated_by_device: "legacy-dev".to_string(),
+                cover_data: None,
+            },
+        );
+        write_legacy_snapshot_to_container(
+            c_part.container_root(),
+            "legacy-dev",
+            &LegacySnapshot {
+                v: 1,
+                device: "legacy-dev".to_string(),
+                id: "01HYZX00000000000000000101".to_string(),
+                generated_at: 1_700_000_000_000,
+                truncated_before: None,
+                state: LegacySnapshotState {
+                    books: snap_books,
+                    ..Default::default()
+                },
+            },
+        );
+
+        // Place ONLY a partial blob under `lib-abcdef012345/` (zero writers, zero baselines)!
+        let partial_blob_dir = c_part
+            .container_root()
+            .join("Documents/v2/libraries/lib-abcdef012345/blobs");
+        fs::create_dir_all(&partial_blob_dir).unwrap();
+        let partial_bytes = b"partial-unverified-blob";
+        let partial_digest = Sha256Digest::from_bytes(partial_bytes);
+        fs::write(
+            partial_blob_dir.join(format!("sha256-{}", partial_digest.hex())),
+            partial_bytes,
+        )
+        .unwrap();
+        let docs_snap_before = snapshot_tree_bytes(&c_part.container_root().join("Documents"));
+
+        // 1. `recovery_only` -> `legacy_local_copy_back` MUST stay write-free & succeed!
+        let (_hc, core_copy) = boot_disposable_core(&tmp.path().join("mac-leg-partial-copy"));
+        let back_copy = c_part.device_backend(Some(acct.clone()));
+        core_copy
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_copy), Some(false));
+        let chk_copy: CheckIcloudResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_copy),
+                "library_sync_check_icloud",
+                &json!({ "mode": "recovery_only" }).to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chk_copy.outcome, "choose_recovery_mode");
+        let prev_copy: SyncPreviewView = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_copy),
+                "library_sync_preview",
+                &json!({
+                    "scenario": "legacy_local_copy_back",
+                    "inspectionHandle": chk_copy.inspection_handle,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(prev_copy.can_commit);
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_copy),
+                "library_sync_confirm",
+                &json!({ "previewHandle": prev_copy.preview_handle }).to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_tree_bytes(&c_part.container_root().join("Documents")),
+            docs_snap_before,
+            "local copy-back must remain write-free"
+        );
+        assert!(load_active_destination(&core_copy.db).unwrap().is_none());
+        core_copy.shutdown();
+
+        // 2. `recovery_only` -> `legacy_migrate_to_v2` MUST block both preview and confirm!
+        let (_hm, core_mig) = boot_disposable_core(&tmp.path().join("mac-leg-partial-mig"));
+        let back_mig = c_part.device_backend(Some(acct.clone()));
+        core_mig
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_mig), Some(false));
+        let chk_mig: CheckIcloudResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_mig),
+                "library_sync_check_icloud",
+                &json!({ "mode": "recovery_only" }).to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let prev_mig: SyncPreviewView = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_mig),
+                "library_sync_preview",
+                &json!({
+                    "scenario": "legacy_migrate_to_v2",
+                    "inspectionHandle": chk_mig.inspection_handle,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !prev_mig.can_commit,
+            "legacy_migrate_to_v2 must NOT allow committing into partial/unverified folder: {prev_mig:?}"
+        );
+        let conf_err = dispatch(
+            Arc::clone(&core_mig),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": prev_mig.preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .expect_err("confirming legacy_migrate_to_v2 into partial folder must fail closed");
+        assert_eq!(
+            conf_err.to_string(),
+            "sync_error:incomplete_remote_migration"
+        );
+        assert!(load_active_destination(&core_mig.db).unwrap().is_none());
+        assert_eq!(
+            snapshot_tree_bytes(&c_part.container_root().join("Documents")),
+            docs_snap_before
+        );
+
+        // 3. Direct Rust `preview_recovery` / `commit_recovery` must ALSO block!
+        let leg_src = DirectoryLegacySource::new(
+            c_part.container_root().join("Documents"),
+            "direct-partial",
+        );
+        let consent =
+            IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+        let resolved = resolve_icloud_container(
+            back_mig.as_ref(),
+            false,
+            &consent,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let partial_id = LibraryId::parse("lib-abcdef012345").unwrap();
+        let partial_dest = crate::sync::publish::DestinationKey::new(
+            "icloud",
+            "acct-direct-partial",
+            partial_id.clone(),
+        )
+        .unwrap();
+        let mut prov = IcloudProvider::new(
+            Arc::clone(&back_mig),
+            resolved,
+            partial_id,
+            Arc::new(acct.clone()),
+            core_mig.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let direct_req = PreviewRequest {
+            scenario: RecoveryScenario::LegacyMigrateToV2,
+            destination: Some(partial_dest),
+            observed_account_id: Some("acct-direct-partial".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let direct_prev =
+            preview_recovery(&core_mig.db, &direct_req, Some(&leg_src), Some(&prov)).unwrap();
+        assert!(!direct_prev.can_commit);
+        assert!(direct_prev.blockers.iter().any(|b| matches!(
+            b,
+            crate::sync::recovery::RecoveryBlocker::IncompleteRemoteState { .. }
+        )));
+        let obs = StaticAccountObserver(Some("acct-direct-partial".to_string()));
+        let direct_err = commit_recovery(
+            &core_mig.db,
+            &RecoveryConfirmation {
+                request: direct_req,
+                expected_preview_fingerprint: direct_prev.preview_fingerprint.clone(),
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            Some(&leg_src),
+            Some(&mut prov),
+            Some(&obs),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            None,
+            None,
+        )
+        .expect_err("direct commit_recovery into partial folder must block");
+        assert!(matches!(direct_err, RecoveryError::Blocked { .. }));
+        assert_eq!(
+            snapshot_tree_bytes(&c_part.container_root().join("Documents")),
+            docs_snap_before
+        );
+        core_mig.shutdown();
+    }
+
+    // Part B: Contrast — an ESTABLISHED sole `lib-abcdef012345` (migrated by an
+    // older build with verified writer + baseline) alongside legacy files MUST
+    // allow `recovery_only` -> `legacy_migrate_to_v2` and reuse `lib-abcdef012345`
+    // in place without creating `default/`!
+    {
+        let c_est = SharedSimulatedIcloudContainer::new(tmp.path().join("c-leg-est")).unwrap();
+        let leg_books_dir = c_est.container_root().join("Documents/books");
+        fs::create_dir_all(&leg_books_dir).unwrap();
+        fs::write(
+            leg_books_dir.join("leg-e1.epub"),
+            make_valid_epub_bytes("Legacy Established Book"),
+        )
+        .unwrap();
+        let mut snap_books = std::collections::BTreeMap::new();
+        snap_books.insert(
+            "leg-e1".to_string(),
+            LegacyBookRow {
+                title: "Legacy Established Book".to_string(),
+                author: "Author".to_string(),
+                description: None,
+                cover_path: None,
+                file_path: "books/leg-e1.epub".to_string(),
+                format: "epub".to_string(),
+                genre: None,
+                pages: None,
+                status: "reading".to_string(),
+                progress: 80,
+                current_cfi: None,
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+                updated_by_device: "legacy-dev".to_string(),
+                cover_data: None,
+            },
+        );
+        write_legacy_snapshot_to_container(
+            c_est.container_root(),
+            "legacy-dev",
+            &LegacySnapshot {
+                v: 1,
+                device: "legacy-dev".to_string(),
+                id: "01HYZX00000000000000000102".to_string(),
+                generated_at: 1_700_000_000_000,
+                truncated_before: None,
+                state: LegacySnapshotState {
+                    books: snap_books,
+                    ..Default::default()
+                },
+            },
+        );
+
+        // Seed established `lib-abcdef012345` via older-build direct legacy migration.
+        let (_hs, core_seed) = boot_disposable_core(&tmp.path().join("mac-leg-est-seed"));
+        let back_seed = c_est.device_backend(Some(acct.clone()));
+        let consent =
+            IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+        let res_seed = resolve_icloud_container(
+            back_seed.as_ref(),
+            false,
+            &consent,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let legacy_id = LibraryId::parse("lib-abcdef012345").unwrap();
+        let seed_dest = crate::sync::publish::DestinationKey::new(
+            "icloud",
+            "acct-est-seed",
+            legacy_id.clone(),
+        )
+        .unwrap();
+        let mut prov_seed = IcloudProvider::new(
+            Arc::clone(&back_seed),
+            res_seed,
+            legacy_id.clone(),
+            Arc::new(acct.clone()),
+            core_seed.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let leg_src_seed =
+            DirectoryLegacySource::new(c_est.container_root().join("Documents"), "est-seed");
+        let seed_req = PreviewRequest {
+            scenario: RecoveryScenario::LegacyMigrateToV2,
+            destination: Some(seed_dest),
+            observed_account_id: Some("acct-est-seed".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let seed_prev = preview_recovery(
+            &core_seed.db,
+            &seed_req,
+            Some(&leg_src_seed),
+            Some(&prov_seed),
+        )
+        .unwrap();
+        let obs_seed = StaticAccountObserver(Some("acct-est-seed".to_string()));
+        commit_recovery(
+            &core_seed.db,
+            &RecoveryConfirmation {
+                request: seed_req,
+                expected_preview_fingerprint: seed_prev.preview_fingerprint.clone(),
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            Some(&leg_src_seed),
+            Some(&mut prov_seed),
+            Some(&obs_seed),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            None,
+            None,
+        )
+        .unwrap();
+        c_est.confirm_all_staged_uploads();
+        core_seed.shutdown();
+
+        // Updated Mac runs `recovery_only` -> `legacy_migrate_to_v2` and reuses
+        // established `lib-abcdef012345` in place without creating `default/`!
+        let (_h2, core_join) = boot_disposable_core(&tmp.path().join("mac-leg-est-join"));
+        let back_join = c_est.device_backend(Some(acct.clone()));
+        core_join
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_join), Some(false));
+        core_join
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        let chk_j: CheckIcloudResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_join),
+                "library_sync_check_icloud",
+                &json!({ "mode": "recovery_only" }).to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chk_j.outcome, "choose_recovery_mode");
+        let prev_j: SyncPreviewView = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_join),
+                "library_sync_preview",
+                &json!({
+                    "scenario": "legacy_migrate_to_v2",
+                    "inspectionHandle": chk_j.inspection_handle,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(prev_j.can_commit);
+        assert!(
+            !prev_j.will_publish_new_baseline,
+            "joining established legacy-ID migration must reuse its existing baseline"
+        );
+        let _: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_join),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev_j.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        c_est.confirm_all_staged_uploads();
+        assert_eq!(
+            sync_now_settled(Arc::clone(&core_join)).await.state,
+            "up_to_date"
+        );
+        assert_eq!(
+            load_active_destination(&core_join.db)
+                .unwrap()
+                .unwrap()
+                .destination
+                .library_id
+                .as_str(),
+            "lib-abcdef012345"
+        );
+        assert!(!c_est
+            .container_root()
+            .join("Documents/v2/libraries/default")
+            .exists());
+        core_join.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn single_library_mutation_boundary_blocks_mid_upload_and_mid_prune_sibling() {
+    use crate::sync::publish::{BindingToken, PublishCycleOutcome};
+    use crate::sync::reconcile::{
+        load_reconcile_state, prune_local_writer_history_with_hook, reconcile, PruneOutcome,
+        ReconcileOptions, ReconcileTrigger,
+    };
+
+    fn copy_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &dst_path);
+            } else {
+                fs::copy(entry.path(), dst_path).unwrap();
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c-mut-bound")).unwrap();
+    let acct = SimulatedAccountToken::new("acct-mut-bound", 1);
+
+    let (_h, core) = boot_disposable_core(&tmp.path().join("mac-mut-bound"));
+    let back = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&back), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+
+    let epub = tmp.path().join("mut-bound.epub");
+    fs::write(&epub, make_valid_epub_bytes("Mutation Boundary Book")).unwrap();
+    let book = commands::books::import_book(&core, epub.to_string_lossy().into_owned()).unwrap();
+
+    // Disable pruning while building 5 confirmed generations so pruning will be
+    // eligible once re-enabled!
+    back.set_authoritative_for_pruning(false);
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ConfirmSyncResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm",
+            &json!({
+                "previewHandle": chk.preview.unwrap().preview_handle,
+                "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+
+    for i in 1..=4 {
+        commands::books::update_book_metadata(
+            &core,
+            book.id.clone(),
+            format!("Mutation Boundary Book v{i}"),
+            "Author".to_string(),
+        )
+        .unwrap();
+        let _ = core.sync_worker.flush_now(Duration::from_secs(3), false);
+        container.confirm_all_staged_uploads();
+        assert_eq!(sync_now_settled(Arc::clone(&core)).await.state, "up_to_date");
+    }
+
+    let _ = core.sync_worker.shutdown(Duration::from_secs(3));
+    let active = load_active_destination(&core.db).unwrap().unwrap();
+    let token = BindingToken {
+        destination: active.destination.clone(),
+        binding_epoch: active.binding_epoch,
+    };
+
+    let consent = IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+    let resolved =
+        resolve_icloud_container(back.as_ref(), false, &consent, Duration::from_secs(5)).unwrap();
+    let mut prov = IcloudProvider::new(
+        Arc::clone(&back),
+        resolved,
+        active.destination.library_id.clone(),
+        Arc::new(acct.clone()),
+        core.db.data_dir.join("staging"),
+        IcloudProviderConfig::default(),
+    )
+    .unwrap();
+
+    let default_root = container
+        .container_root()
+        .join("Documents/v2/libraries/default");
+    let sibling_root = container
+        .container_root()
+        .join("Documents/v2/libraries/lib-abcdef012345");
+
+    // 1. Mid-prune sibling via `before_delete_hook` with authoritative coverage
+    //    (run FIRST while there is no staged generation so scan proceeds all
+    //    the way to `before_delete_hook` right before pre-delete revalidation!):
+    back.set_authoritative_for_pruning(true);
+    let default_snap_before_prune = snapshot_tree_bytes(&default_root);
+    assert!(
+        default_snap_before_prune
+            .keys()
+            .filter(|k| k.contains("/manifests/"))
+            .count()
+            >= 5
+    );
+    let sibling_root_prune = sibling_root.clone();
+    let mut before_delete_ran = false;
+    let mut before_delete = || {
+        before_delete_ran = true;
+        let man_dir = sibling_root_prune
+            .join("writers/50000000-0000-4000-8000-000000000005/manifests");
+        fs::create_dir_all(&man_dir).unwrap();
+        fs::write(
+            man_dir.join("00000000000000000001.json"),
+            br#"{"prune_race_sibling":true}"#,
+        )
+        .unwrap();
+    };
+    let prune_res = prune_local_writer_history_with_hook(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        chrono::Utc::now().timestamp_millis(),
+        Some(&mut before_delete),
+    )
+    .unwrap();
+    assert!(before_delete_ran, "before_delete_hook must actually execute");
+    assert!(
+        matches!(prune_res, PruneOutcome::SkippedUnsafe { ref reason } if reason.contains("ambiguous_sibling_libraries")),
+        "mid-prune sibling must skip pruning safely for ambiguous siblings, got: {prune_res:?}"
+    );
+    assert_eq!(
+        snapshot_tree_bytes(&default_root),
+        default_snap_before_prune,
+        "mid-prune sibling must leave every manifest and chunk in default/ untouched"
+    );
+
+    // 2. Direct coordinated `delete` mutation-boundary race via `set_coord_write_hook`:
+    //    even if a caller calls `prov.delete(manifest_key)` directly when a
+    //    sibling appears right inside `coordinate_write`, the target file stays intact!
+    fs::remove_dir_all(&sibling_root).unwrap();
+    let target_manifest_rel = default_snap_before_prune
+        .keys()
+        .find(|k| k.contains("/manifests/00000000000000000001.json"))
+        .expect("gen 1 manifest")
+        .clone();
+    let target_key =
+        ObjectKey::parse(&format!("v2/libraries/default/{target_manifest_rel}")).unwrap();
+    let sibling_root_del = sibling_root.clone();
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        let man_dir = sibling_root_del
+            .join("writers/60000000-0000-4000-8000-000000000006/manifests");
+        fs::create_dir_all(&man_dir).unwrap();
+        fs::write(
+            man_dir.join("00000000000000000001.json"),
+            br#"{"delete_race_sibling":true}"#,
+        )
+        .unwrap();
+        None
+    })));
+    let del_err = prov
+        .delete(&target_key)
+        .expect_err("coordinated delete when sibling appears at boundary must fail closed");
+    back.set_coord_write_hook(None);
+    assert!(
+        del_err.to_string().contains("ambiguous_sibling_libraries"),
+        "expected ambiguous_sibling_libraries, got: {del_err}"
+    );
+    assert_eq!(
+        snapshot_tree_bytes(&default_root),
+        default_snap_before_prune,
+        "blocked coordinated delete must leave target manifest intact"
+    );
+
+    // 2b. (Finding 3) Mid-prune sibling on the FIRST delete through FULL
+    //     `reconcile` with 0 dirty edits: must stop deletes, propagate
+    //     `sibling_libraries`, keep `verified_complete == false`, leave
+    //     `last_verified_sync_at` unchanged, and show `paused_siblings` on worker!
+    fs::remove_dir_all(&sibling_root).unwrap();
+    let last_verified_before_mid_prune = load_reconcile_state(&core.db, &token.destination)
+        .unwrap()
+        .and_then(|s| s.last_verified_sync_at)
+        .expect("prior verified sync timestamp");
+    let sibling_root_rec_prune = sibling_root.clone();
+    let mid_prune_hook_fired = Arc::new(AtomicBool::new(false));
+    let mid_prune_hook_fired_c = Arc::clone(&mid_prune_hook_fired);
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        if !mid_prune_hook_fired_c.swap(true, Ordering::AcqRel) {
+            let man_dir = sibling_root_rec_prune
+                .join("writers/61000000-0000-4000-8000-000000000006/manifests");
+            fs::create_dir_all(&man_dir).unwrap();
+            fs::write(
+                man_dir.join("00000000000000000001.json"),
+                br#"{"reconcile_prune_race_sibling":true}"#,
+            )
+            .unwrap();
+        }
+        None
+    })));
+    let rec_mid_prune = reconcile(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            now_ms: Some(last_verified_before_mid_prune + 50_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    back.set_coord_write_hook(None);
+    assert!(
+        mid_prune_hook_fired.load(Ordering::Acquire),
+        "first coordinated delete hook during reconcile pruning must execute"
+    );
+    assert!(
+        matches!(
+            rec_mid_prune.prune,
+            PruneOutcome::SkippedUnsafe { ref reason } if reason.contains("ambiguous_sibling_libraries")
+        ),
+        "mid-prune sibling on first delete must report SkippedUnsafe, got: {:?}",
+        rec_mid_prune.prune
+    );
+    assert!(
+        rec_mid_prune
+            .sibling_libraries
+            .iter()
+            .any(|id| id.as_str() == "lib-abcdef012345"),
+        "mid-prune sibling detection must propagate into ReconcileReport.sibling_libraries"
+    );
+    assert!(
+        !rec_mid_prune.verified_complete,
+        "mid-prune sibling must keep verified_complete = false"
+    );
+    assert_eq!(
+        load_reconcile_state(&core.db, &token.destination)
+            .unwrap()
+            .and_then(|s| s.last_verified_sync_at),
+        Some(last_verified_before_mid_prune),
+        "mid-prune sibling must NOT advance last_verified_sync_at"
+    );
+    assert_eq!(
+        snapshot_tree_bytes(&default_root),
+        default_snap_before_prune,
+        "mid-prune sibling on first delete must delete ZERO manifests or chunks"
+    );
+
+    // Also verify the worker itself transitions to `paused_siblings` when the
+    // sibling appears on the first delete during `library_sync_sync_now`!
+    fs::remove_dir_all(&sibling_root).unwrap();
+    let sibling_root_worker_prune = sibling_root.clone();
+    let worker_prune_hook_fired = Arc::new(AtomicBool::new(false));
+    let worker_prune_hook_fired_c = Arc::clone(&worker_prune_hook_fired);
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        if !worker_prune_hook_fired_c.swap(true, Ordering::AcqRel) {
+            let man_dir = sibling_root_worker_prune
+                .join("writers/62000000-0000-4000-8000-000000000006/manifests");
+            fs::create_dir_all(&man_dir).unwrap();
+            fs::write(
+                man_dir.join("00000000000000000001.json"),
+                br#"{"worker_prune_race_sibling":true}"#,
+            )
+            .unwrap();
+        }
+        None
+    })));
+    let st_worker_prune = sync_now_settled(Arc::clone(&core)).await;
+    back.set_coord_write_hook(None);
+    assert!(worker_prune_hook_fired.load(Ordering::Acquire));
+    assert_eq!(
+        st_worker_prune.state, "paused_siblings",
+        "worker must report paused_siblings after mid-prune sibling detection"
+    );
+    assert_eq!(
+        load_reconcile_state(&core.db, &token.destination)
+            .unwrap()
+            .and_then(|s| s.last_verified_sync_at),
+        Some(last_verified_before_mid_prune),
+        "worker mid-prune sibling must keep last_verified_sync_at unchanged"
+    );
+    assert_eq!(
+        snapshot_tree_bytes(&default_root),
+        default_snap_before_prune,
+        "worker mid-prune sibling must leave default/ completely untouched"
+    );
+    let _ = core.sync_worker.shutdown(Duration::from_secs(3));
+
+    // 3. Mid-upload sibling via `set_coord_write_hook`: sibling appears AFTER
+    //    preflight right before the first coordinated placement!
+    fs::remove_dir_all(&sibling_root).unwrap();
+    commands::books::update_book_metadata(
+        &core,
+        book.id.clone(),
+        "Mutation Boundary Book (Mid-Upload Race)".to_string(),
+        "Author".to_string(),
+    )
+    .unwrap();
+    let default_snap_before_upload = snapshot_tree_bytes(&default_root);
+    let sibling_root_upload = sibling_root.clone();
+    let injected_upload = Arc::new(AtomicBool::new(false));
+    let injected_upload_clone = Arc::clone(&injected_upload);
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        if !injected_upload_clone.swap(true, Ordering::AcqRel) {
+            let man_dir = sibling_root_upload
+                .join("writers/40000000-0000-4000-8000-000000000004/manifests");
+            fs::create_dir_all(&man_dir).unwrap();
+            fs::write(
+                man_dir.join("00000000000000000001.json"),
+                br#"{"race_sibling":true}"#,
+            )
+            .unwrap();
+        }
+        None
+    })));
+
+    let rec_mid_upload = reconcile(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    back.set_coord_write_hook(None);
+    assert!(injected_upload.load(Ordering::Acquire));
+    assert!(matches!(
+        rec_mid_upload.publish,
+        PublishCycleOutcome::PausedAmbiguousSiblings { .. }
+    ));
+    assert!(!rec_mid_upload.verified_complete);
+    assert!(matches!(
+        rec_mid_upload.prune,
+        PruneOutcome::SkippedUnsafe { .. }
+    ));
+    assert_eq!(
+        snapshot_tree_bytes(&default_root),
+        default_snap_before_upload,
+        "mid-upload sibling must block placement before writing a single byte to default/"
+    );
+    assert_eq!(
+        fs::read(
+            sibling_root
+                .join("writers/40000000-0000-4000-8000-000000000004/manifests/00000000000000000001.json")
+        )
+        .unwrap(),
+        br#"{"race_sibling":true}"#
+    );
+
+    // 4. (Finding 1) Mid-upload vanished target via `set_coord_write_hook`:
+    //    `receive` and `late_rec` saw confirmed manifests in `default/`, then
+    //    `default/` (and even `libraries/`) vanishes right before placement.
+    //    MUST fail closed with `remote_library_missing`, ZERO recreation,
+    //    ZERO writes, and unchanged `last_verified_sync_at`!
+    fs::remove_dir_all(&sibling_root).unwrap();
+    let libs_dir = container.container_root().join("Documents/v2/libraries");
+    let backup_default = tmp.path().join("default-backup-for-placeholder-test");
+    copy_tree(&default_root, &backup_default);
+    let last_verified_before_vanish = load_reconcile_state(&core.db, &token.destination)
+        .unwrap()
+        .and_then(|s| s.last_verified_sync_at)
+        .expect("verified sync timestamp before vanish");
+
+    let libs_dir_remove = libs_dir.clone();
+    let vanish_fired = Arc::new(AtomicBool::new(false));
+    let vanish_fired_c = Arc::clone(&vanish_fired);
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        if !vanish_fired_c.swap(true, Ordering::AcqRel) {
+            fs::remove_dir_all(&libs_dir_remove).unwrap();
+        }
+        None
+    })));
+    let vanish_err = reconcile(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            now_ms: Some(last_verified_before_vanish + 90_000),
+            ..Default::default()
+        },
+    )
+    .expect_err("mid-upload vanished target library must fail closed");
+    back.set_coord_write_hook(None);
+    assert!(vanish_fired.load(Ordering::Acquire));
+    assert!(
+        vanish_err.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing, got: {vanish_err}"
+    );
+    assert!(
+        !default_root.exists() && !libs_dir.exists(),
+        "mid-upload vanished target must NEVER recreate Documents/v2/libraries/default/"
+    );
+    assert_eq!(
+        load_reconcile_state(&core.db, &token.destination)
+            .unwrap()
+            .and_then(|s| s.last_verified_sync_at),
+        Some(last_verified_before_vanish),
+        "mid-upload vanished target must NOT advance last_verified_sync_at"
+    );
+
+    // 4b. (Finding 1) Target replaced by `.default.icloud` placeholder right
+    //     before placement: guard MUST NOT accept `.default.icloud` as `default`
+    //     and `discover_container` MUST NOT treat it as an empty container!
+    copy_tree(&backup_default, &default_root);
+    let default_root_ph = default_root.clone();
+    let libs_dir_ph = libs_dir.clone();
+    let ph_fired = Arc::new(AtomicBool::new(false));
+    let ph_fired_c = Arc::clone(&ph_fired);
+    back.set_coord_write_hook(Some(Arc::new(move |_path: &Path| {
+        if !ph_fired_c.swap(true, Ordering::AcqRel) {
+            fs::remove_dir_all(&default_root_ph).unwrap();
+            fs::write(libs_dir_ph.join(".default.icloud"), b"placeholder").unwrap();
+        }
+        None
+    })));
+    let ph_err = reconcile(
+        &core.db,
+        &token,
+        PublicationRuntimeMode::Production,
+        &mut prov,
+        ReconcileTrigger::Manual,
+        &ReconcileOptions {
+            observed_account_id: Some(active.destination.account_id.clone()),
+            now_ms: Some(last_verified_before_vanish + 120_000),
+            ..Default::default()
+        },
+    )
+    .expect_err("placeholder `.default.icloud` in place of target must fail closed");
+    back.set_coord_write_hook(None);
+    assert!(ph_fired.load(Ordering::Acquire));
+    assert!(
+        ph_err.to_string().contains("remote_library_missing"),
+        "expected remote_library_missing on .default.icloud placeholder, got: {ph_err}"
+    );
+    assert!(
+        !default_root.exists(),
+        "`.default.icloud` placeholder must NEVER allow recreating default/"
+    );
+    assert!(libs_dir.join(".default.icloud").exists());
+    assert_eq!(
+        load_reconcile_state(&core.db, &token.destination)
+            .unwrap()
+            .and_then(|s| s.last_verified_sync_at),
+        Some(last_verified_before_vanish),
+        "`.default.icloud` placeholder must NOT advance last_verified_sync_at"
+    );
+
+    // Read-only container discovery must also treat `.default.icloud` as
+    // incomplete discovery rather than skipping it as an empty container!
+    let ro_consent = IcloudConsent::read_only_discovery();
+    let ro_resolved = resolve_icloud_container(
+        back.as_ref(),
+        false,
+        &ro_consent,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let inspector = ReadOnlyIcloudInspector::new(
+        Arc::clone(&back),
+        ro_resolved,
+        Arc::new(acct),
+        Arc::new(AtomicBool::new(false)),
+        1,
+    )
+    .unwrap();
+    let disc_ph = inspector.discover_container(Duration::from_secs(5)).unwrap();
+    assert!(
+        !disc_ph.listing_complete,
+        "discover_container must fail closed (listing_complete = false) on `.default.icloud`"
+    );
+
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn single_library_legacy_migrate_boundary_blocks_vanished_existing_and_new_writer_before_put() {
+    use crate::sync::publish::DestinationKey;
+    use crate::sync::recovery::{
+        commit_recovery, load_recovery_runs, preview_recovery, resume_recovery, CancellationToken,
+        DefaultSpaceProvider, RecoveryBoundary, RecoveryConfirmation, RecoveryError,
+        RecoveryRunPhase, RecoveryScenario, StaticAccountObserver,
+    };
+
+    fn seed_legacy(container: &SharedSimulatedIcloudContainer, book_id: &str, title: &str, epub: &[u8]) {
+        let books_dir = container.container_root().join("Documents/books");
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(books_dir.join(format!("{book_id}.epub")), epub).unwrap();
+        let mut snap_books = std::collections::BTreeMap::new();
+        snap_books.insert(
+            book_id.to_string(),
+            LegacyBookRow {
+                title: title.to_string(),
+                author: "Author".to_string(),
+                description: None,
+                cover_path: None,
+                file_path: format!("books/{book_id}.epub"),
+                format: "epub".to_string(),
+                genre: None,
+                pages: None,
+                status: "reading".to_string(),
+                progress: 25,
+                current_cfi: None,
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+                updated_by_device: "legacy-dev".to_string(),
+                cover_data: None,
+            },
+        );
+        write_legacy_snapshot_to_container(
+            container.container_root(),
+            "legacy-dev",
+            &LegacySnapshot {
+                v: 1,
+                device: "legacy-dev".to_string(),
+                id: "01HYZX00000000000000000201".to_string(),
+                generated_at: 1_700_000_000_000,
+                truncated_before: None,
+                state: LegacySnapshotState {
+                    books: snap_books,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let acct = SimulatedAccountToken::new("acct-leg-bound", 1);
+    let legacy_epub = make_valid_epub_bytes("Legacy Boundary Book");
+
+    // -------------------------------------------------------------------------
+    // Variant A: Sole verified non-migrated v2 library (writers, NO baseline) +
+    //            valid legacy files passes `LegacyMigrateToV2` preview with
+    //            `will_publish_new_baseline = true` and `!remote_writer_ids.is_empty()`.
+    //            If that library vanishes at `AfterDbCommitBeforePublish`, BOTH
+    //            commit preflight AND `resume_recovery` must fail closed with
+    //            `remote_library_missing`, ZERO PUTs, and retained rollback backup!
+    // -------------------------------------------------------------------------
+    for interrupt_before_resume in [true, false] {
+        let label = if interrupt_before_resume { "resume" } else { "commit" };
+        let c = SharedSimulatedIcloudContainer::new(tmp.path().join(format!("c-var-a-{label}")))
+            .unwrap();
+        seed_legacy(&c, "leg-var-a", "Legacy Var A", &legacy_epub);
+
+        // Seed a sole verified non-migrated v2 library (`lib-abcdef012345`)
+        // with a confirmed writer and NO migration baseline.
+        let (_hs, core_seed) = boot_disposable_core(&tmp.path().join(format!("seed-a-{label}")));
+        let back_seed = c.device_backend(Some(acct.clone()));
+        let seed_epub = tmp.path().join(format!("seed-a-{label}.epub"));
+        fs::write(&seed_epub, make_valid_epub_bytes("Existing V2 Book")).unwrap();
+        commands::books::import_book(&core_seed, seed_epub.to_string_lossy().into_owned()).unwrap();
+        let consent =
+            IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+        let res_seed =
+            resolve_icloud_container(back_seed.as_ref(), false, &consent, Duration::from_secs(5))
+                .unwrap();
+        let mut prov_seed = IcloudProvider::new(
+            Arc::clone(&back_seed),
+            res_seed,
+            LibraryId::parse("lib-abcdef012345").unwrap(),
+            Arc::new(acct.clone()),
+            core_seed.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let seed_dest = DestinationKey::new(
+            "icloud",
+            "acct-leg-bound",
+            LibraryId::parse("lib-abcdef012345").unwrap(),
+        )
+        .unwrap();
+        let seed_req = PreviewRequest {
+            scenario: RecoveryScenario::EmptyDestination,
+            destination: Some(seed_dest),
+            observed_account_id: Some("acct-leg-bound".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let seed_prev =
+            preview_recovery::<IcloudProvider<_>>(&core_seed.db, &seed_req, None, Some(&prov_seed))
+                .unwrap();
+        let obs_seed = StaticAccountObserver(Some("acct-leg-bound".to_string()));
+        commit_recovery(
+            &core_seed.db,
+            &RecoveryConfirmation {
+                request: seed_req,
+                expected_preview_fingerprint: seed_prev.preview_fingerprint,
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            None,
+            Some(&mut prov_seed),
+            Some(&obs_seed),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            None,
+            None,
+        )
+        .unwrap();
+        c.confirm_all_staged_uploads();
+        core_seed.shutdown();
+
+        let lib_dir = c
+            .container_root()
+            .join("Documents/v2/libraries/lib-abcdef012345");
+        assert!(lib_dir.exists());
+
+        // Second Mac previews `LegacyMigrateToV2` against `lib-abcdef012345`.
+        let (_hm, core_mig) = boot_disposable_core(&tmp.path().join(format!("mig-a-{label}")));
+        let back_mig = c.device_backend(Some(acct.clone()));
+        let res_mig =
+            resolve_icloud_container(back_mig.as_ref(), false, &consent, Duration::from_secs(5))
+                .unwrap();
+        let mut prov_mig = IcloudProvider::new(
+            Arc::clone(&back_mig),
+            res_mig.clone(),
+            LibraryId::parse("lib-abcdef012345").unwrap(),
+            Arc::new(acct.clone()),
+            core_mig.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let insp_mig = ReadOnlyIcloudInspector::new(
+            Arc::clone(&back_mig),
+            res_mig,
+            Arc::new(acct.clone()),
+            Arc::new(AtomicBool::new(false)),
+            1,
+        )
+        .unwrap();
+        let leg_src = insp_mig.legacy_source(true);
+        let mig_dest = DestinationKey::new(
+            "icloud",
+            "acct-leg-bound",
+            LibraryId::parse("lib-abcdef012345").unwrap(),
+        )
+        .unwrap();
+        let mig_req = PreviewRequest {
+            scenario: RecoveryScenario::LegacyMigrateToV2,
+            destination: Some(mig_dest),
+            observed_account_id: Some("acct-leg-bound".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let mig_prev = preview_recovery(&core_mig.db, &mig_req, Some(&leg_src), Some(&prov_mig))
+            .unwrap();
+        assert!(mig_prev.can_commit, "blockers: {:?}", mig_prev.blockers);
+        assert!(mig_prev.will_publish_new_baseline);
+        assert!(
+            !mig_prev.remote_writer_ids.is_empty(),
+            "non-migrated existing v2 library must report verified remote writers"
+        );
+
+        let mut captured_run_id = String::new();
+        let lib_dir_c = lib_dir.clone();
+        let mut hook = |b: RecoveryBoundary, rid: &str| {
+            if b == RecoveryBoundary::AfterDbCommitBeforePublish {
+                captured_run_id = rid.to_string();
+                fs::remove_dir_all(&lib_dir_c).unwrap();
+                if interrupt_before_resume {
+                    return Err("simulate interrupt after DB commit".to_string());
+                }
+            }
+            Ok(())
+        };
+        let obs_mig = StaticAccountObserver(Some("acct-leg-bound".to_string()));
+        let err = commit_recovery(
+            &core_mig.db,
+            &RecoveryConfirmation {
+                request: mig_req,
+                expected_preview_fingerprint: mig_prev.preview_fingerprint,
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            Some(&leg_src),
+            Some(&mut prov_mig),
+            Some(&obs_mig),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            Some(&mut hook),
+            None,
+        )
+        .expect_err("vanished existing library must block commit/resume before first PUT");
+
+        if interrupt_before_resume {
+            assert!(matches!(
+                err,
+                RecoveryError::InterruptedAtBoundary {
+                    boundary: RecoveryBoundary::AfterDbCommitBeforePublish,
+                    ..
+                }
+            ));
+            // Use a BRAND-NEW IcloudProvider (matching controller.rs restart/resume,
+            // so in-memory `observed_established_target` is false and cannot hide
+            // a missing journal proof!).
+            let res_fresh = resolve_icloud_container(
+                back_mig.as_ref(),
+                false,
+                &consent,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut prov_fresh = IcloudProvider::new(
+                Arc::clone(&back_mig),
+                res_fresh.clone(),
+                LibraryId::parse("lib-abcdef012345").unwrap(),
+                Arc::new(acct.clone()),
+                core_mig.db.data_dir.join("staging"),
+                IcloudProviderConfig::default(),
+            )
+            .unwrap();
+            let res_err = resume_recovery(
+                &core_mig.db,
+                &captured_run_id,
+                Some(&mut prov_fresh),
+                PublicationRuntimeMode::Production,
+                Some("acct-leg-bound"),
+                None,
+            )
+            .expect_err("resuming vanished existing LegacyMigrateToV2 must fail closed");
+            assert!(
+                res_err.to_string().contains("remote_library_missing"),
+                "expected remote_library_missing on resume, got: {res_err}"
+            );
+            assert_eq!(prov_fresh.metrics().put_requests, 0, "fresh provider must perform ZERO PUTs");
+            assert!(!lib_dir.exists());
+
+            // Pre-upgrade journal case (`c9ea402` journal omitting
+            // `expected_remote_writers_at_preview`): strip that field from
+            // `journal.json` and retry with another BRAND-NEW provider -> MUST
+            // STILL fail closed with `remote_library_missing`, ZERO PUTs, and
+            // ZERO folder recreation!
+            let journal_path = core_mig
+                .db
+                .data_dir
+                .join(format!(".sync-recovery/runs/{captured_run_id}/journal.json"));
+            let orig_journal_bytes = fs::read(&journal_path).unwrap();
+            let mut j_val: serde_json::Value = serde_json::from_slice(&orig_journal_bytes).unwrap();
+            j_val
+                .as_object_mut()
+                .unwrap()
+                .remove("expected_remote_writers_at_preview");
+            fs::write(&journal_path, serde_json::to_vec_pretty(&j_val).unwrap()).unwrap();
+
+            let mut prov_old_j = IcloudProvider::new(
+                Arc::clone(&back_mig),
+                res_fresh,
+                LibraryId::parse("lib-abcdef012345").unwrap(),
+                Arc::new(acct.clone()),
+                core_mig.db.data_dir.join("staging"),
+                IcloudProviderConfig::default(),
+            )
+            .unwrap();
+            let old_j_err = resume_recovery(
+                &core_mig.db,
+                &captured_run_id,
+                Some(&mut prov_old_j),
+                PublicationRuntimeMode::Production,
+                Some("acct-leg-bound"),
+                None,
+            )
+            .expect_err("old journal missing expected_remote_writers_at_preview must fail closed on absent target");
+            assert!(
+                old_j_err.to_string().contains("remote_library_missing"),
+                "expected remote_library_missing on pre-upgrade journal, got: {old_j_err}"
+            );
+            assert_eq!(
+                prov_old_j.metrics().put_requests,
+                0,
+                "pre-upgrade journal resume must perform ZERO PUTs"
+            );
+            assert!(
+                !lib_dir.exists(),
+                "pre-upgrade journal resume must NOT recreate vanished lib-abcdef012345/"
+            );
+
+            // Restore current journal (`expected_remote_writers_at_preview: true`),
+            // persist the matching account token in secrets (just as
+            // controller.rs does on confirm), Disconnect via controller (`phase`
+            // -> `cancelled`, `status` -> `disconnected`), and verify controller
+            // STILL refuses fresh preview on the vanished destination (both
+            // absent container and empty unverified `lib-abcdef012345/` folder)
+            // with ZERO PUTs and ZERO folder recreation!
+            fs::write(&journal_path, &orig_journal_bytes).unwrap();
+            crate::sync::icloud::save_bound_account_token(
+                &core_mig.secrets,
+                "acct-leg-bound",
+                &acct,
+            )
+            .unwrap();
+            core_mig
+                .sync_controller
+                .inject_test_backend(Arc::clone(&back_mig), Some(false));
+            core_mig
+                .sync_controller
+                .set_test_worker_config(Some(fast_worker_config()));
+            let _: LibrarySyncStatusSnapshot = serde_json::from_value(
+                dispatch(Arc::clone(&core_mig), "library_sync_disconnect", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let chk_disc: CheckIcloudResult = serde_json::from_value(
+                dispatch(
+                    Arc::clone(&core_mig),
+                    "library_sync_check_icloud",
+                    &json!({ "mode": "recovery_only" }).to_string(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(chk_disc.outcome, "choose_recovery_mode");
+            let prev_disc_err = dispatch(
+                Arc::clone(&core_mig),
+                "library_sync_preview",
+                &json!({
+                    "scenario": "legacy_migrate_to_v2",
+                    "inspectionHandle": chk_disc.inspection_handle,
+                })
+                .to_string(),
+            )
+            .await
+            .expect_err("disconnected migration that observed remote writers must NOT re-preview as fresh when target is gone");
+            assert_eq!(
+                prev_disc_err.to_string(),
+                "sync_error:remote_library_missing"
+            );
+            assert!(
+                !lib_dir.exists(),
+                "blocked post-disconnect preview must NOT recreate vanished lib-abcdef012345/"
+            );
+            assert!(
+                !c.container_root()
+                    .join("Documents/v2/libraries/default")
+                    .exists(),
+                "blocked post-disconnect preview must NOT create default/"
+            );
+
+            // Also verify `is_proven_interrupted_initial_setup` returns false
+            // if an empty unverified `lib-abcdef012345/` folder is present!
+            fs::create_dir_all(&lib_dir).unwrap();
+            let chk_empty_dir: CheckIcloudResult = serde_json::from_value(
+                dispatch(
+                    Arc::clone(&core_mig),
+                    "library_sync_check_icloud",
+                    &json!({ "mode": "recovery_only" }).to_string(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let prev_empty_dir: SyncPreviewView = serde_json::from_value(
+                dispatch(
+                    Arc::clone(&core_mig),
+                    "library_sync_preview",
+                    &json!({
+                        "scenario": "legacy_migrate_to_v2",
+                        "inspectionHandle": chk_empty_dir.inspection_handle,
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !prev_empty_dir.can_commit,
+                "post-disconnect existing-writer migration must NOT pass is_proven_interrupted_initial_setup: {prev_empty_dir:?}"
+            );
+            assert!(
+                prev_empty_dir
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "incomplete_remote_migration"),
+                "expected incomplete_remote_migration blocker, got: {:?}",
+                prev_empty_dir.blockers
+            );
+            fs::remove_dir_all(&lib_dir).unwrap();
+        } else {
+            assert!(
+                err.to_string().contains("remote_library_missing"),
+                "expected remote_library_missing on commit preflight, got: {err}"
+            );
+        }
+
+        assert_eq!(prov_mig.metrics().put_requests, 0, "must perform ZERO PUTs");
+        assert!(
+            !lib_dir.exists(),
+            "must NOT recreate vanished lib-abcdef012345/"
+        );
+        let runs = load_recovery_runs(&core_mig.db).unwrap();
+        let run = runs.iter().find(|r| r.run_id == captured_run_id).unwrap();
+        assert_eq!(
+            run.phase,
+            if interrupt_before_resume {
+                RecoveryRunPhase::Cancelled
+            } else {
+                RecoveryRunPhase::DbCommitted
+            }
+        );
+        assert!(
+            run.rollback_rel_dir
+                .as_deref()
+                .is_some_and(|rel| core_mig.db.data_dir.join(rel).exists()),
+            "verified rollback backup must be retained"
+        );
+        core_mig.shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant B: Empty `LegacyMigrateToV2` preview (`remote_writer_ids.is_empty()`)
+    //            gains a valid non-baseline v2 writer at `AfterDbCommitBeforePublish`
+    //            -> BOTH commit preflight AND `resume_recovery` must fail closed
+    //            with ZERO PUTs and retained rollback backup!
+    // -------------------------------------------------------------------------
+    for interrupt_before_resume in [true, false] {
+        let label = if interrupt_before_resume { "resume" } else { "commit" };
+        let c = Arc::new(
+            SharedSimulatedIcloudContainer::new(tmp.path().join(format!("c-var-b-{label}")))
+                .unwrap(),
+        );
+        seed_legacy(&c, "leg-var-b", "Legacy Var B", &legacy_epub);
+        let consent =
+            IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+
+        let (_hm, core_mig) = boot_disposable_core(&tmp.path().join(format!("mig-b-{label}")));
+        let back_mig = c.device_backend(Some(acct.clone()));
+        let res_mig =
+            resolve_icloud_container(back_mig.as_ref(), false, &consent, Duration::from_secs(5))
+                .unwrap();
+        let mut prov_mig = IcloudProvider::new(
+            Arc::clone(&back_mig),
+            res_mig.clone(),
+            LibraryId::parse("default").unwrap(),
+            Arc::new(acct.clone()),
+            core_mig.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let insp_mig = ReadOnlyIcloudInspector::new(
+            Arc::clone(&back_mig),
+            res_mig,
+            Arc::new(acct.clone()),
+            Arc::new(AtomicBool::new(false)),
+            1,
+        )
+        .unwrap();
+        let leg_src = insp_mig.legacy_source(true);
+        let mig_dest =
+            DestinationKey::new("icloud", "acct-leg-bound", LibraryId::parse("default").unwrap())
+                .unwrap();
+        let mig_req = PreviewRequest {
+            scenario: RecoveryScenario::LegacyMigrateToV2,
+            destination: Some(mig_dest),
+            observed_account_id: Some("acct-leg-bound".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let mig_prev = preview_recovery(&core_mig.db, &mig_req, Some(&leg_src), Some(&prov_mig))
+            .unwrap();
+        assert!(mig_prev.can_commit, "blockers: {:?}", mig_prev.blockers);
+        assert!(mig_prev.will_publish_new_baseline);
+        assert!(mig_prev.remote_writer_ids.is_empty());
+
+        let c_race = Arc::clone(&c);
+        let acct_race = acct.clone();
+        let race_dir = tmp.path().join(format!("race-b-{label}"));
+        let race_epub = tmp.path().join(format!("race-b-{label}.epub"));
+        fs::write(&race_epub, make_valid_epub_bytes("Racing Non-Baseline Book")).unwrap();
+        let mut captured_run_id = String::new();
+        let mut hook = |b: RecoveryBoundary, rid: &str| {
+            if b == RecoveryBoundary::AfterDbCommitBeforePublish {
+                captured_run_id = rid.to_string();
+                let (_hr, core_race) = boot_disposable_core(&race_dir);
+                let back_race = c_race.device_backend(Some(acct_race.clone()));
+                commands::books::import_book(&core_race, race_epub.to_string_lossy().into_owned())
+                    .unwrap();
+                let res_r = resolve_icloud_container(
+                    back_race.as_ref(),
+                    false,
+                    &consent,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                let mut prov_r = IcloudProvider::new(
+                    Arc::clone(&back_race),
+                    res_r,
+                    LibraryId::parse("default").unwrap(),
+                    Arc::new(acct_race.clone()),
+                    core_race.db.data_dir.join("staging"),
+                    IcloudProviderConfig::default(),
+                )
+                .unwrap();
+                let r_dest = DestinationKey::new(
+                    "icloud",
+                    "acct-leg-bound",
+                    LibraryId::parse("default").unwrap(),
+                )
+                .unwrap();
+                let r_req = PreviewRequest {
+                    scenario: RecoveryScenario::EmptyDestination,
+                    destination: Some(r_dest),
+                    observed_account_id: Some("acct-leg-bound".to_string()),
+                    protection_mode: ProtectionMode::ProviderManaged,
+                    runtime_mode: PublicationRuntimeMode::Production,
+                    explicit_baseline_selection: None,
+                };
+                let r_prev =
+                    preview_recovery::<IcloudProvider<_>>(&core_race.db, &r_req, None, Some(&prov_r))
+                        .unwrap();
+                let obs_r = StaticAccountObserver(Some("acct-leg-bound".to_string()));
+                commit_recovery(
+                    &core_race.db,
+                    &RecoveryConfirmation {
+                        request: r_req,
+                        expected_preview_fingerprint: r_prev.preview_fingerprint,
+                        decisions: Default::default(),
+                        publish_approved: true,
+                        now_ms: None,
+                    },
+                    None,
+                    Some(&mut prov_r),
+                    Some(&obs_r),
+                    &CancellationToken::new(),
+                    &DefaultSpaceProvider,
+                    None,
+                    None,
+                )
+                .unwrap();
+                c_race.confirm_all_staged_uploads();
+                core_race.shutdown();
+                if interrupt_before_resume {
+                    return Err("simulate interrupt after racing writer appeared".to_string());
+                }
+            }
+            Ok(())
+        };
+
+        let obs_mig = StaticAccountObserver(Some("acct-leg-bound".to_string()));
+        let err = commit_recovery(
+            &core_mig.db,
+            &RecoveryConfirmation {
+                request: mig_req,
+                expected_preview_fingerprint: mig_prev.preview_fingerprint,
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            Some(&leg_src),
+            Some(&mut prov_mig),
+            Some(&obs_mig),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            Some(&mut hook),
+            None,
+        )
+        .expect_err("new non-baseline writer before first PUT must block empty LegacyMigrateToV2");
+
+        if interrupt_before_resume {
+            assert!(matches!(
+                err,
+                RecoveryError::InterruptedAtBoundary {
+                    boundary: RecoveryBoundary::AfterDbCommitBeforePublish,
+                    ..
+                }
+            ));
+            let res_err = resume_recovery(
+                &core_mig.db,
+                &captured_run_id,
+                Some(&mut prov_mig),
+                PublicationRuntimeMode::Production,
+                Some("acct-leg-bound"),
+                None,
+            )
+            .expect_err("resuming empty LegacyMigrateToV2 after racing writer must fail closed");
+            assert!(
+                res_err
+                    .to_string()
+                    .contains("is no longer empty before initial publication"),
+                "expected no-longer-empty rejection on resume, got: {res_err}"
+            );
+        } else {
+            assert!(
+                err.to_string()
+                    .contains("is no longer empty before initial publication"),
+                "expected no-longer-empty rejection on commit preflight, got: {err}"
+            );
+        }
+
+        assert_eq!(prov_mig.metrics().put_requests, 0, "must perform ZERO PUTs");
+        assert!(
+            !c.container_root()
+                .join("Documents/v2/libraries/default/migrations")
+                .exists(),
+            "blocked empty migration must NOT upload a migration baseline"
+        );
+        let runs = load_recovery_runs(&core_mig.db).unwrap();
+        let run = runs.iter().find(|r| r.run_id == captured_run_id).unwrap();
+        assert_eq!(run.phase, RecoveryRunPhase::DbCommitted);
+        assert!(
+            run.rollback_rel_dir
+                .as_deref()
+                .is_some_and(|rel| core_mig.db.data_dir.join(rel).exists()),
+            "verified rollback backup must be retained"
+        );
+        core_mig.shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant C: Legitimate interrupted fresh `LegacyMigrateToV2` on an empty
+    //            container STILL resumes cleanly and publishes into `default/`!
+    // -------------------------------------------------------------------------
+    {
+        let c = SharedSimulatedIcloudContainer::new(tmp.path().join("c-var-c")).unwrap();
+        seed_legacy(&c, "leg-var-c", "Legacy Var C", &legacy_epub);
+        let consent =
+            IcloudConsent::for_provider_managed_sync(PROVIDER_MANAGED_DISCLOSURE_ID).unwrap();
+        let (_hm, core_mig) = boot_disposable_core(&tmp.path().join("mig-c"));
+        let back_mig = c.device_backend(Some(acct.clone()));
+        let res_mig =
+            resolve_icloud_container(back_mig.as_ref(), false, &consent, Duration::from_secs(5))
+                .unwrap();
+        let mut prov_mig = IcloudProvider::new(
+            Arc::clone(&back_mig),
+            res_mig.clone(),
+            LibraryId::parse("default").unwrap(),
+            Arc::new(acct.clone()),
+            core_mig.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let insp_mig = ReadOnlyIcloudInspector::new(
+            Arc::clone(&back_mig),
+            res_mig,
+            Arc::new(acct.clone()),
+            Arc::new(AtomicBool::new(false)),
+            1,
+        )
+        .unwrap();
+        let leg_src = insp_mig.legacy_source(true);
+        let mig_dest =
+            DestinationKey::new("icloud", "acct-leg-bound", LibraryId::parse("default").unwrap())
+                .unwrap();
+        let mig_req = PreviewRequest {
+            scenario: RecoveryScenario::LegacyMigrateToV2,
+            destination: Some(mig_dest),
+            observed_account_id: Some("acct-leg-bound".to_string()),
+            protection_mode: ProtectionMode::ProviderManaged,
+            runtime_mode: PublicationRuntimeMode::Production,
+            explicit_baseline_selection: None,
+        };
+        let mig_prev = preview_recovery(&core_mig.db, &mig_req, Some(&leg_src), Some(&prov_mig))
+            .unwrap();
+        let mut run_id = String::new();
+        let mut hook = |b: RecoveryBoundary, rid: &str| {
+            if b == RecoveryBoundary::AfterDbCommitBeforePublish {
+                run_id = rid.to_string();
+                return Err("simulate fresh migration crash".to_string());
+            }
+            Ok(())
+        };
+        let obs_mig = StaticAccountObserver(Some("acct-leg-bound".to_string()));
+        let _ = commit_recovery(
+            &core_mig.db,
+            &RecoveryConfirmation {
+                request: mig_req,
+                expected_preview_fingerprint: mig_prev.preview_fingerprint,
+                decisions: Default::default(),
+                publish_approved: true,
+                now_ms: None,
+            },
+            Some(&leg_src),
+            Some(&mut prov_mig),
+            Some(&obs_mig),
+            &CancellationToken::new(),
+            &DefaultSpaceProvider,
+            Some(&mut hook),
+            None,
+        )
+        .unwrap_err();
+        // Resume with a BRAND-NEW IcloudProvider to confirm proven fresh
+        // migration (`expected_remote_writers_at_preview: Some(false)`) still
+        // succeeds across restarts/fresh providers!
+        let res_c_fresh =
+            resolve_icloud_container(back_mig.as_ref(), false, &consent, Duration::from_secs(5))
+                .unwrap();
+        let mut prov_c_fresh = IcloudProvider::new(
+            Arc::clone(&back_mig),
+            res_c_fresh,
+            LibraryId::parse("default").unwrap(),
+            Arc::new(acct.clone()),
+            core_mig.db.data_dir.join("staging"),
+            IcloudProviderConfig::default(),
+        )
+        .unwrap();
+        let _ = resume_recovery(
+            &core_mig.db,
+            &run_id,
+            Some(&mut prov_c_fresh),
+            PublicationRuntimeMode::Production,
+            Some("acct-leg-bound"),
+            None,
+        )
+        .unwrap();
+        c.confirm_all_staged_uploads();
+        let done = resume_recovery(
+            &core_mig.db,
+            &run_id,
+            Some(&mut prov_c_fresh),
+            PublicationRuntimeMode::Production,
+            Some("acct-leg-bound"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(done.final_phase, RecoveryRunPhase::Completed);
+        assert!(c
+            .container_root()
+            .join("Documents/v2/libraries/default/migrations")
+            .exists());
+        core_mig.shutdown();
     }
 }

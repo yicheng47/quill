@@ -1115,8 +1115,6 @@ describe("SettingsView and redesigned sections", () => {
           disabledReason: null,
           state: "up_to_date",
           connectedLibrary: {
-            libraryId: "lib-aabbcc",
-            displayCode: "AABBCC",
             lastVerifiedSyncAt: 1_735_000_000_000,
             pendingUploads: 0,
             pendingDownloads: 0,
@@ -1124,7 +1122,6 @@ describe("SettingsView and redesigned sections", () => {
             failedDownloads: [],
             totalBooks: 2,
             availableOfflineBooks: 2,
-            siblingLibraries: [],
           },
           pausedAccountInfo: null,
           recovery: {

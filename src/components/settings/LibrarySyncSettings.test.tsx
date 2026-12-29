@@ -64,9 +64,6 @@ function basePreview(overrides: Partial<SyncPreviewView> = {}): SyncPreviewView 
   return {
     previewHandle: "prev-1",
     scenario: "join_existing_v2",
-    libraryId: "lib-a1b2c3d4",
-    libraryDisplayCode: "B2C3D4",
-    targetLibraryIsNew: false,
     requiresUploadConsent: true,
     disclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
     counts: {
@@ -90,7 +87,6 @@ function basePreview(overrides: Partial<SyncPreviewView> = {}): SyncPreviewView 
     conflicts: [],
     blockers: [],
     subsequentLegacyWritesCount: 0,
-    siblingLibraries: [],
     accountSwitchNotice: false,
     hasRetryableEvictedItems: false,
     ...overrides,
@@ -159,7 +155,6 @@ describe("LibrarySyncSettings", () => {
     expect(container.querySelector('[data-testid="library-sync-checking"]')).not.toBeNull();
     expect(mocks.invoke).toHaveBeenCalledWith("library_sync_check_icloud", {
       mode: "auto",
-      targetLibraryId: null,
       materializeEvicted: false,
     });
 
@@ -180,7 +175,6 @@ describe("LibrarySyncSettings", () => {
     pending.resolve?.({
       outcome: "preview_ready",
       inspectionHandle: "late",
-      libraries: [],
       hasLegacyFiles: false,
       legacyBookCount: 0,
       missingLocalBookCount: 0,
@@ -200,11 +194,13 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "preview_ready",
           inspectionHandle: `insp-${previewSeq}`,
-          libraries: [],
           hasLegacyFiles: false,
           legacyBookCount: 0,
           missingLocalBookCount: 0,
-          preview: basePreview({ previewHandle: `prev-${previewSeq}` }),
+          preview: basePreview({
+            previewHandle: `prev-${previewSeq}`,
+            scenario: previewSeq === 1 ? "empty_destination" : "join_existing_v2",
+          }),
         } satisfies CheckIcloudResult;
       }
       if (cmd === "library_sync_preview") {
@@ -219,8 +215,6 @@ describe("LibrarySyncSettings", () => {
           runId: "run-1",
           scenario: "join_existing_v2",
           phase: "publishing",
-          libraryId: "lib-a1b2c3d4",
-          libraryDisplayCode: "B2C3D4",
           booksCopiedLocally: 0,
           totalLocalBooks: 5,
           awaitingRemoteConfirmation: true,
@@ -328,7 +322,6 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "choose_recovery_mode",
           inspectionHandle: "insp-legacy",
-          libraries: [],
           hasLegacyFiles: true,
           legacyBookCount: 2,
           missingLocalBookCount: 2,
@@ -339,8 +332,6 @@ describe("LibrarySyncSettings", () => {
         return basePreview({
           previewHandle: "prev-copy",
           scenario: "legacy_local_copy_back",
-          libraryId: null,
-          libraryDisplayCode: null,
           requiresUploadConsent: false,
           disclosureId: null,
           counts: {
@@ -364,8 +355,6 @@ describe("LibrarySyncSettings", () => {
           runId: "run-copy-1",
           scenario: "legacy_local_copy_back",
           phase: "completed",
-          libraryId: null,
-          libraryDisplayCode: null,
           booksCopiedLocally: 2,
           totalLocalBooks: 2,
           awaitingRemoteConfirmation: false,
@@ -445,7 +434,6 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "preview_ready",
           inspectionHandle: "insp-conflict",
-          libraries: [],
           hasLegacyFiles: true,
           legacyBookCount: 1,
           missingLocalBookCount: 0,
@@ -490,8 +478,6 @@ describe("LibrarySyncSettings", () => {
           runId: "run-mig",
           scenario: "legacy_migrate_to_v2",
           phase: "publishing",
-          libraryId: "lib-a1b2c3d4",
-          libraryDisplayCode: "B2C3D4",
           booksCopiedLocally: 0,
           totalLocalBooks: 1,
           awaitingRemoteConfirmation: true,
@@ -557,8 +543,6 @@ describe("LibrarySyncSettings", () => {
     let currentStatus = baseStatus({
       state: "paused_low_space",
       connectedLibrary: {
-        libraryId: "lib-998877",
-        displayCode: "998877",
         lastVerifiedSyncAt: 1_735_000_000_000,
         pendingUploads: 1,
         pendingDownloads: 2,
@@ -572,7 +556,6 @@ describe("LibrarySyncSettings", () => {
         ],
         totalBooks: 5,
         availableOfflineBooks: 3,
-        siblingLibraries: [],
       },
     });
     mocks.invoke.mockImplementation(async (cmd) => {
@@ -658,14 +641,14 @@ describe("LibrarySyncSettings", () => {
     expect(Object.keys(zhJson).sort()).toEqual(Object.keys(enJson).sort());
   });
 
-  it("preserves accountSwitchApproved through choose_library picker, resets checkbox on any confirm error, and exposes Check again for evicted metadata", async () => {
+  it("blocks multiple_libraries without picker or codes, preserves accountSwitchApproved on recheck, resets checkbox on confirm error, and transitions on ambiguous_sibling_libraries", async () => {
+    let checkCall = 0;
+    let confirmCall = 0;
     mocks.invoke.mockImplementation(async (cmd) => {
       if (cmd === "library_sync_get_status") {
         return baseStatus({
           state: "paused_account_mismatch",
           pausedAccountInfo: {
-            libraryId: "lib-old111",
-            displayCode: "OLD111",
             pendingUploadCount: 0,
             hasUnresolvedStage: false,
             reason: "account_changed",
@@ -674,39 +657,45 @@ describe("LibrarySyncSettings", () => {
         });
       }
       if (cmd === "library_sync_check_icloud") {
+        checkCall += 1;
+        if (checkCall === 1) {
+          return {
+            outcome: "multiple_libraries",
+            inspectionHandle: "",
+            hasLegacyFiles: false,
+            legacyBookCount: 0,
+            missingLocalBookCount: 0,
+            preview: null,
+          } satisfies CheckIcloudResult;
+        }
         return {
-          outcome: "multiple_libraries",
-          inspectionHandle: "insp-switch-multi",
-          libraries: [
-            { libraryId: "lib-new111", displayCode: "NEW111", isConnected: false, hasPlaceholders: false },
-            { libraryId: "lib-new222", displayCode: "NEW222", isConnected: false, hasPlaceholders: false },
-          ],
+          outcome: "preview_ready",
+          inspectionHandle: "insp-switch-resolved",
           hasLegacyFiles: false,
           legacyBookCount: 0,
           missingLocalBookCount: 0,
-          preview: null,
+          preview: basePreview({
+            previewHandle: `prev-switch-${checkCall}`,
+            accountSwitchNotice: true,
+            canCommit: true,
+            hasRetryableEvictedItems: true,
+            blockers: [
+              {
+                code: "evicted_metadata_waiting",
+                affectedItems: [],
+                candidateIds: [],
+                retryable: true,
+              },
+            ],
+          }),
         } satisfies CheckIcloudResult;
       }
-      if (cmd === "library_sync_preview") {
-        return basePreview({
-          previewHandle: "prev-switch-1",
-          libraryId: "lib-new111",
-          libraryDisplayCode: "NEW111",
-          accountSwitchNotice: true,
-          canCommit: true,
-          hasRetryableEvictedItems: true,
-          blockers: [
-            {
-              code: "evicted_metadata_waiting",
-              affectedItems: [],
-              candidateIds: [],
-              retryable: true,
-            },
-          ],
-        });
-      }
       if (cmd === "library_sync_confirm") {
-        throw "sync_error:offline";
+        confirmCall += 1;
+        if (confirmCall === 1) {
+          throw "sync_error:offline";
+        }
+        throw "sync_error:ambiguous_sibling_libraries";
       }
       return null;
     });
@@ -716,7 +705,7 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // Open Switch Apple Account dialog -> confirm -> lands on choose_library -> choose first library!
+    // Open Switch Apple Account dialog -> confirm -> lands on fail-closed multiple_libraries card (NO picker or codes)!
     const switchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Switch Apple Account…"),
     )!;
@@ -735,25 +724,25 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    expect(container.querySelector('[data-testid="library-sync-choose-library"]')).not.toBeNull();
-    const firstPreviewBtn = container
-      .querySelector('[data-testid="library-sync-choose-library"]')!
-      .querySelector("button")!;
+    const multiCard = container.querySelector('[data-testid="library-sync-multiple-libraries"]')!;
+    expect(multiCard).not.toBeNull();
+    expect(multiCard.textContent).toContain("More than one library found in iCloud");
+    expect(multiCard.textContent).not.toContain("Choose");
+    expect(multiCard.textContent).not.toContain("Library ");
+
+    // Clicking "Check again" preserves `mode: "account_switch"` and never sends `targetLibraryId`.
+    const recheckBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-multiple-recheck-btn"]',
+    )!;
     await act(async () => {
-      firstPreviewBtn.click();
+      recheckBtn.click();
     });
     await flush();
 
-    // `accountSwitchApproved: true` MUST be preserved through the picker!
-    expect(mocks.invoke).toHaveBeenCalledWith(
-      "library_sync_preview",
-      expect.objectContaining({
-        scenario: "join_existing_v2",
-        inspectionHandle: "insp-switch-multi",
-        targetLibraryId: "lib-new111",
-        accountSwitchApproved: true,
-      }),
-    );
+    expect(mocks.invoke).toHaveBeenLastCalledWith("library_sync_check_icloud", {
+      mode: "account_switch",
+      materializeEvicted: false,
+    });
 
     // Retryable evicted metadata blocker exposes Download & re-check button!
     const checkAgainBtn = container.querySelector<HTMLButtonElement>(
@@ -783,9 +772,29 @@ describe("LibrarySyncSettings", () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-btn"]')!
         .disabled,
     ).toBe(true);
+
+    // Refreshing a stale join preview re-runs checkIcloudLibrary with `mode: "account_switch"`.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-refresh-preview-btn"]')!
+        .click();
+    });
+    await flush();
+
+    // If a duplicate appears before confirm (`ambiguous_sibling_libraries`), UI transitions to blocked multiple_libraries stage!
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!.click();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-multiple-libraries"]')).not.toBeNull();
   });
 
-  it("omits targetLibraryId on fresh legacy migration retry, preserves literal 'None' titles, localizes highlight lifecycle conflicts, and excludes empty-choice anchors from choices", async () => {
+  it("never sends targetLibraryId on legacy migration retry, preserves literal 'None' titles, localizes highlight lifecycle conflicts, and excludes empty-choice anchors from choices", async () => {
     let previewCall = 0;
     mocks.invoke.mockImplementation(async (cmd) => {
       if (cmd === "library_sync_get_status") return baseStatus();
@@ -793,7 +802,6 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "choose_recovery_mode",
           inspectionHandle: "insp-legacy-mig",
-          libraries: [],
           hasLegacyFiles: true,
           legacyBookCount: 2,
           missingLocalBookCount: 1,
@@ -806,9 +814,6 @@ describe("LibrarySyncSettings", () => {
           return basePreview({
             previewHandle: "prev-mig-evicted",
             scenario: "legacy_migrate_to_v2",
-            libraryId: "lib-minted999",
-            libraryDisplayCode: "TED999",
-            targetLibraryIsNew: true,
             canCommit: false,
             hasRetryableEvictedItems: true,
             missingOriginals: [
@@ -819,9 +824,6 @@ describe("LibrarySyncSettings", () => {
         return basePreview({
           previewHandle: "prev-mig-conflicts",
           scenario: "legacy_migrate_to_v2",
-          libraryId: "lib-minted999",
-          libraryDisplayCode: "TED999",
-          targetLibraryIsNew: true,
           canCommit: false,
           blockers: [
             {
@@ -927,15 +929,13 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    expect(mocks.invoke).toHaveBeenLastCalledWith(
-      "library_sync_preview",
-      expect.objectContaining({
-        scenario: "legacy_migrate_to_v2",
-        inspectionHandle: "insp-legacy-mig",
-        targetLibraryId: null,
-        materializeEvicted: true,
-      }),
-    );
+    expect(mocks.invoke).toHaveBeenLastCalledWith("library_sync_preview", {
+      scenario: "legacy_migrate_to_v2",
+      inspectionHandle: "insp-legacy-mig",
+      explicitBaselineId: null,
+      accountSwitchApproved: false,
+      materializeEvicted: true,
+    });
 
     // Actionable conflicts section shows ONLY the 2 actionable conflicts (NOT the empty-choice anchor!).
     const conflictsSection = container.querySelector('[data-testid="library-sync-conflicts"]')!;
@@ -962,8 +962,6 @@ describe("LibrarySyncSettings", () => {
           return baseStatus({
             state: "paused_account_mismatch",
             connectedLibrary: {
-              libraryId: "lib-unfin1",
-              displayCode: "UNFIN1",
               lastVerifiedSyncAt: null,
               pendingUploads: 0,
               pendingDownloads: 0,
@@ -971,11 +969,8 @@ describe("LibrarySyncSettings", () => {
               failedDownloads: [],
               totalBooks: 2,
               availableOfflineBooks: 2,
-              siblingLibraries: [],
             },
             pausedAccountInfo: {
-              libraryId: "lib-unfin1",
-              displayCode: "UNFIN1",
               pendingUploadCount: 0,
               hasUnresolvedStage: false,
               reason: "signed_out",
@@ -1012,8 +1007,6 @@ describe("LibrarySyncSettings", () => {
         return baseStatus({
           state: "up_to_date",
           connectedLibrary: {
-            libraryId: "lib-fresh1",
-            displayCode: "FRESH1",
             lastVerifiedSyncAt: 1_735_000_000_000,
             pendingUploads: 0,
             pendingDownloads: 0,
@@ -1021,7 +1014,6 @@ describe("LibrarySyncSettings", () => {
             failedDownloads: [],
             totalBooks: 2,
             availableOfflineBooks: 2,
-            siblingLibraries: [],
           },
           pausedAccountInfo: null,
         });
@@ -1038,14 +1030,11 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "preview_ready",
           inspectionHandle: "insp-reapproved",
-          libraries: [],
           hasLegacyFiles: false,
           legacyBookCount: 0,
           missingLocalBookCount: 0,
           preview: basePreview({
             previewHandle: "prev-reapproved",
-            libraryId: "lib-fresh1",
-            libraryDisplayCode: "FRESH1",
           }),
         } satisfies CheckIcloudResult;
       }
@@ -1055,8 +1044,6 @@ describe("LibrarySyncSettings", () => {
           runId: "rec-00000000-0000-0000-0000-000000000002",
           scenario: "empty_destination",
           phase: "publishing",
-          libraryId: "lib-fresh1",
-          libraryDisplayCode: "FRESH1",
           booksCopiedLocally: 0,
           totalLocalBooks: 2,
           awaitingRemoteConfirmation: false,
@@ -1140,8 +1127,6 @@ describe("LibrarySyncSettings", () => {
           state: "error",
           errorCode: "cross_destination_history_blocked",
           connectedLibrary: {
-            libraryId: "lib-new999",
-            displayCode: "NEW999",
             lastVerifiedSyncAt: null,
             pendingUploads: 0,
             pendingDownloads: 0,
@@ -1149,7 +1134,6 @@ describe("LibrarySyncSettings", () => {
             failedDownloads: [],
             totalBooks: 1,
             availableOfflineBooks: 1,
-            siblingLibraries: [],
           },
         });
       }
@@ -1157,7 +1141,6 @@ describe("LibrarySyncSettings", () => {
         return {
           outcome: "preview_ready",
           inspectionHandle: "insp-iso",
-          libraries: [],
           hasLegacyFiles: false,
           legacyBookCount: 0,
           missingLocalBookCount: 0,
@@ -1167,7 +1150,7 @@ describe("LibrarySyncSettings", () => {
             blockers: [
               {
                 code: "cross_destination_history_blocked",
-                affectedItems: ["OLD111"],
+                affectedItems: [],
                 candidateIds: [],
                 retryable: false,
               },
@@ -1215,7 +1198,7 @@ describe("LibrarySyncSettings", () => {
 
     const blockers = container.querySelector('[data-testid="library-sync-blockers"]')!;
     expect(blockers.textContent).toContain("This Mac still holds sync history from another library");
-    expect(blockers.textContent).toContain("OLD111");
+    expect(blockers.textContent).not.toContain("OLD111");
     expect(
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-btn"]')!
         .disabled,
@@ -1230,15 +1213,13 @@ describe("LibrarySyncSettings", () => {
     expect(blockers.textContent).toContain("重新登录原 Apple 账户");
   });
 
-  it("shows honest paused_siblings card in EN and ZH without a misleading incomplete recovery loop", async () => {
+  it("shows honest paused_siblings card in EN and ZH without library IDs, codes, or a misleading incomplete recovery loop", async () => {
     mocks.invoke.mockImplementation(async (cmd) => {
       if (cmd === "library_sync_get_status") {
         return baseStatus({
           state: "paused_siblings",
           errorCode: "ambiguous_sibling_libraries",
           connectedLibrary: {
-            libraryId: "lib-bound001",
-            displayCode: "BOUND001",
             lastVerifiedSyncAt: null,
             pendingUploads: 2,
             pendingDownloads: 0,
@@ -1246,20 +1227,6 @@ describe("LibrarySyncSettings", () => {
             failedDownloads: [],
             totalBooks: 3,
             availableOfflineBooks: 3,
-            siblingLibraries: [
-              {
-                libraryId: "lib-bound001",
-                displayCode: "BOUND001",
-                isConnected: true,
-                hasPlaceholders: false,
-              },
-              {
-                libraryId: "lib-other002",
-                displayCode: "OTHER002",
-                isConnected: false,
-                hasPlaceholders: false,
-              },
-            ],
           },
           recovery: {
             needsAttention: false,
@@ -1286,10 +1253,13 @@ describe("LibrarySyncSettings", () => {
     const attention = container.querySelector('[data-testid="library-sync-attention"]')!;
     expect(attention).not.toBeNull();
     expect(attention.textContent).toContain("Outbound syncing and cleanup are paused safely");
-    expect(attention.textContent).toContain("Once iCloud Drive has only your connected library");
+    expect(attention.textContent).toContain("left both libraries and your local changes untouched");
     expect(attention.textContent).not.toContain("Leave only one library");
-    expect(attention.textContent).toContain("BOUND001");
-    expect(attention.textContent).toContain("OTHER002");
+    expect(attention.textContent).not.toContain("Keep only one");
+    expect(container.textContent).not.toContain("Syncing your library with iCloud Drive");
+    expect(container.textContent).not.toMatch(/Library [A-F0-9]{4,}|lib-/i);
+    expect(container.textContent).not.toContain("BOUND001");
+    expect(container.textContent).not.toContain("OTHER002");
 
     await act(async () => {
       await i18n.changeLanguage("zh");
@@ -1297,8 +1267,166 @@ describe("LibrarySyncSettings", () => {
     await flush();
     expect(container.querySelector('[data-testid="library-sync-incomplete-recovery"]')).toBeNull();
     expect(attention.textContent).toContain("上传与清理已安全暂停");
-    expect(attention.textContent).toContain("仅保留当前已连接的书库");
+    expect(attention.textContent).toContain("保持所有书库与本地修改原样未动");
+    expect(attention.textContent).not.toContain("仅保留一个");
     expect(attention.textContent).toContain("重试");
+  });
+
+  it("renders Pencil-aligned first-sync, empty-Mac join, populated-Mac join, and remote_library_missing attention copy in EN and ZH without library IDs", async () => {
+    let scenarioMode: "first" | "join_empty" | "join_populated" = "first";
+    let statusMode: "off" | "missing" = "off";
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") {
+        if (statusMode === "missing") {
+          return baseStatus({
+            state: "paused_verification",
+            errorCode: "remote_library_missing",
+            connectedLibrary: {
+              lastVerifiedSyncAt: 1_735_000_000_000,
+              pendingUploads: 1,
+              pendingDownloads: 0,
+              pendingCoverDownloads: 0,
+              failedDownloads: [],
+              totalBooks: 2,
+              availableOfflineBooks: 2,
+            },
+          });
+        }
+        return baseStatus();
+      }
+      if (cmd === "library_sync_check_icloud") {
+        if (scenarioMode === "first") {
+          return {
+            outcome: "preview_ready",
+            inspectionHandle: "insp-first",
+            hasLegacyFiles: false,
+            legacyBookCount: 0,
+            missingLocalBookCount: 0,
+            preview: basePreview({
+              previewHandle: "prev-first",
+              scenario: "empty_destination",
+              counts: {
+                ...basePreview().counts,
+                totalBooksAfter: 3,
+                localBooks: 3,
+                readableLocalBooks: 3,
+                remoteOrSourceBooks: 0,
+                toUpload: 3,
+                toDownload: 0,
+                inBoth: 0,
+              },
+            }),
+          } satisfies CheckIcloudResult;
+        }
+        if (scenarioMode === "join_empty") {
+          return {
+            outcome: "preview_ready",
+            inspectionHandle: "insp-join-empty",
+            hasLegacyFiles: false,
+            legacyBookCount: 0,
+            missingLocalBookCount: 0,
+            preview: basePreview({
+              previewHandle: "prev-join-empty",
+              scenario: "join_existing_v2",
+              counts: {
+                ...basePreview().counts,
+                totalBooksAfter: 4,
+                localBooks: 0,
+                readableLocalBooks: 0,
+                remoteOrSourceBooks: 4,
+                toUpload: 0,
+                toDownload: 4,
+                inBoth: 0,
+              },
+            }),
+          } satisfies CheckIcloudResult;
+        }
+        return {
+          outcome: "preview_ready",
+          inspectionHandle: "insp-join-pop",
+          hasLegacyFiles: false,
+          legacyBookCount: 0,
+          missingLocalBookCount: 0,
+          preview: basePreview({
+            previewHandle: "prev-join-pop",
+            scenario: "join_existing_v2",
+          }),
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_cancel_preview") return null;
+      return null;
+    });
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    // 1. First sync (empty iCloud)
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("Sync your books with iCloud");
+    expect(container.textContent).toContain("You have no Quill books in iCloud yet");
+    expect(container.textContent).toContain("Books to upload");
+    expect(container.querySelector('[data-testid="library-sync-confirm-btn"]')!.textContent).toContain(
+      "Start syncing",
+    );
+    expect(container.textContent).not.toMatch(/Library [A-F0-9]{4,}|lib-/i);
+
+    // Cancel and check second Mac with 0 local books
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("Cancel"))!
+        .click();
+    });
+    await flush();
+    scenarioMode = "join_empty";
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("Sync this Mac with iCloud");
+    expect(container.textContent).toContain("Quill found 4 books in iCloud");
+    expect(container.textContent).toContain("In iCloud");
+    expect(container.textContent).toContain("To download");
+
+    // Cancel and check second Mac with local books & overlap
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("Cancel"))!
+        .click();
+    });
+    await flush();
+    scenarioMode = "join_populated";
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(container.textContent).toContain("2 books on this Mac and 4 in iCloud. Quill found 1 in both places.");
+    expect(container.textContent).toContain("Books after sync");
+    expect(container.textContent).toContain("In both");
+
+    // Verify remote_library_missing attention message in EN and ZH
+    statusMode = "missing";
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent?.includes("Cancel"))!
+        .click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-attention"]')!.textContent).toContain(
+      "previously connected Quill library could not be found",
+    );
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-attention"]')!.textContent).toContain(
+      "无法在 iCloud 云盘中找到之前连接的 Quill 书库",
+    );
   });
 
   it("refreshes stale parent-managed paused status on mount, focus, and before opening Disconnect dialog", async () => {
@@ -1307,8 +1435,6 @@ describe("LibrarySyncSettings", () => {
         state: "paused_account_mismatch",
         errorCode: "account_mismatch",
         connectedLibrary: {
-          libraryId: "lib-a41c451f56ed",
-          displayCode: "1F56ED",
           lastVerifiedSyncAt: Date.now() - 60_000,
           pendingUploads,
           pendingDownloads: 0,
@@ -1316,11 +1442,8 @@ describe("LibrarySyncSettings", () => {
           failedDownloads: [],
           totalBooks: 2,
           availableOfflineBooks: 2,
-          siblingLibraries: [],
         },
         pausedAccountInfo: {
-          libraryId: "lib-a41c451f56ed",
-          displayCode: "1F56ED",
           pendingUploadCount: pendingUploads,
           hasUnresolvedStage: false,
           reason: "account_changed",

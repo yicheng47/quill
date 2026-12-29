@@ -591,6 +591,14 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
             listing_hasher.update(b"sibling:");
             listing_hasher.update(sib.as_str().as_bytes());
         }
+        if !discovered_sibling_libraries.is_empty() {
+            blockers.push(RecoveryBlocker::SiblingLibrariesDetected {
+                sibling_library_ids: discovered_sibling_libraries
+                    .iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect(),
+            });
+        }
         let l_digest = listing_hasher.finalize();
         let l_hex: String = l_digest.iter().map(|b| format!("{b:02x}")).collect();
         remote_listing_fp = Some(Sha256Digest::parse_canonical(&format!("sha256:{l_hex}"))?);
@@ -676,6 +684,28 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
             blockers.push(RecoveryBlocker::RemoteLibraryMissing {
                 library_id: dest.library_id.as_str().to_string(),
             });
+        }
+
+        // Reject unverified/partial remote objects or placeholders under an
+        // EmptyDestination or LegacyMigrateToV2 target when neither a verified
+        // writer nor a verified migration baseline exists yet (prevents writing
+        // a new baseline into an incomplete upload or foreign partial folder).
+        if matches!(
+            request.scenario,
+            RecoveryScenario::EmptyDestination | RecoveryScenario::LegacyMigrateToV2
+        ) && (!lib_entries.is_empty()
+            || prov.has_unresolved_placeholders(&lib_prefix)
+            || prov.has_unconfirmed_objects(&lib_prefix))
+            && remote_writer_ids.is_empty()
+            && matches!(baseline_discovery, RemoteBaselineDiscovery::None)
+        {
+            let detail = format!(
+                "unverified or partial remote files exist under {lib_prefix} without a verified writer or migration baseline"
+            );
+            unresolved.push(UnresolvedItem::IncompleteSourceListing {
+                reason: detail.clone(),
+            });
+            blockers.push(RecoveryBlocker::IncompleteRemoteState { detail });
         }
 
         // Verify remote book & cover blob availability BEFORE allowing commit

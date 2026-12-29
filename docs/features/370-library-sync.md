@@ -12,6 +12,28 @@ Keep the working library local. Sync is optional and off by default. A reader ca
 
 Support iCloud first on Mac and compatible iPhone builds. Keep Windows local-only until Google Drive follows on Mac and Windows. Qualify each phone pairing separately. Legacy recovery must leave the source intact and offer a local-only path.
 
+## One iCloud library per user
+
+One Apple Account has one active Quill library across Mac and iPhone. Quill finds it automatically. The reader reviews changes and confirms sync on each device. A local-only copy and files retained for recovery are never additional sync destinations. Keep library IDs internal.
+
+| What Quill can verify | Required behavior |
+| --- | --- |
+| The account is new to sync and discovery is complete with no v2 library | Only new iCloud v2 setup uses the exact library ID `default`, rooted at `Documents/v2/libraries/default/` in the account’s container. Use this ID for first legacy conversion too. Each device keeps its own writer ID. |
+| Exactly one existing v2 library | Use its existing ID in place, even if created by an older build. Validate it and any saved binding before connecting. Never create a parallel default, rename a folder or rewrite history to change IDs. |
+| Account, history, consent or discovery is uncertain | Pause, preserve local work and allow another check. A missing bound library, incomplete upload or placeholder is not proof of a fresh account. Only resume a proven same-account interrupted setup for its original destination. |
+| More than one v2 library, including a conflict introduced later by an older build | Block first connection and pause active cloud writes, deletions and pruning. Keep local reading available. Show one localized explanation and a way to recheck. No picker, codes, switching, automatic winner, merge or cleanup. |
+| Only files from earlier versions of Quill | Keep the existing recovery and local-only paths. Preserve originals and backups. Copying locally leaves sync off. |
+
+Enforce the rule at the application’s sync authority on every route, including direct requests, migration, restart, retry and reconnect. Keep provider, verified account identity and library ID together. Matching `default` on different accounts never grants access to earlier history or consent. Keep per-device consent unchecked on fresh setup and revalidate the account, destination and current preview before writing. Existing late-write and stale-preview protections still apply.
+
+When two updated devices both see an empty container, they must target the same path. If one discovers the other's upload before confirmation or publication, preserve work and require a fresh review where needed. If both publish before seeing the other, retain both writers and reconcile through normal verified sync. Never assume a global filesystem lock or silently discard a divergent edit. This rule prevents updated clients from intentionally creating competing destinations. It cannot prevent old clients or external tools from creating extra folders.
+
+### Design and validation
+
+The one-library decision supersedes earlier multi-library controls in M5b. See the saved Pencil spec `quill/desktop/specs/370-icloud-sync-experience.pen` in the private design repo. Frames `QHnGr`, `WyirN`, `tlvpW` (overview `sGRRX/F6OnEm`), `YbN0R` and `zskAm` cover discovery and the direct sync preview. An empty Mac and a populated Mac are alternative previews. Keep the existing approval and recovery safeguards. Other proposals on this canvas, including fresh-start and cleanup actions, are outside this change.
+
+Use isolated synthetic storage only for this change. Exercise SET-04 in English and Chinese to check setup, cancellation and retry without ID or picker controls. Rehearse the relevant parts of SYN-06 for first setup, reuse and round-trip, SYN-09 for account changes, collisions, pending work and reconnect, and SYN-10 for the destination chosen by legacy conversion and the write-free copy path. Test two stale empty previews, independent publications before mutual visibility, a sole existing random ID, a duplicate appearing before confirmation and after connection, and two different accounts both using `default`. Confirm the stored paths, preserved records and lack of writes while blocked. Signed runs and SYN-11 device qualification remain separate.
+
 ## Implementation phases
 
 - M1 removed legacy desktop sync. M2 proves library changes converge offline. The first slice, M2a, covers reading state and highlight notes and colors.
@@ -28,7 +50,7 @@ Use option A in `quill/desktop/specs/370-library-sync.pen` in the private design
 | `XlEtJ` | For each uncertain edit, show the item and both values. Require an explicit choice from the engine’s allowed options. The sample shows the result of selecting both positions. If no choice is safe, preserve both sources and explain what needs attention. |
 | `cSglC`, `Q0nA9r`, `ZVdHx` | Show pending uploads and downloads, last verified sync, manual sync and retry. Download books automatically while space allows. A local write alone never advances the last verified time. |
 | `i5QsCB`, `w5CPv`, `px0Ii`, `ebql0` | Detect legacy evidence locally at launch. Offer Later and a persistent recovery entry. Inspect only after explicit action. Preview one-time copy-back with sync off or recovery into the new library. Verify originals, keep a local backup, support restart and preserve older files. |
-| `Xmo1b`, `IYcyp` | Pause for offline, account, quota, verification and sibling-library problems. Keep queues separate and require a fresh preview for a different destination. Warn about pending work before disconnect. Retain local books and edits and leave iCloud untouched. Use the left side of `IYcyp` for confirmations. Its right side is the unused alternative. |
+| `Xmo1b`, `IYcyp` | Pause for offline, account, quota, verification and conflicting iCloud data. Preserve pending work and offer a recheck. Warn about pending work before disconnect. Retain local books and edits and leave iCloud untouched. Use the left side of `IYcyp` for confirmations. Its right side is the unused alternative. |
 
 Before any upload, describe the synced data and show the [storage disclosure](../impls/370-library-sync/v2-format-draft.md) with acknowledgement `quill.sync.provider_managed.no_quill_e2ee.v1`. Quill adds no encryption to books, covers, notes, highlights or chats. These rely on iCloud protection. Deleted files can still consume storage. Private settings and credentials stay local. Start unchecked, require explicit confirmation for this device, account and library and never transfer consent. Local copy-back requires no upload acknowledgement.
 

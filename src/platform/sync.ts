@@ -44,16 +44,7 @@ export interface FailedBookDownloadItem {
   errorCode: string;
 }
 
-export interface SiblingLibrarySummary {
-  libraryId: string;
-  displayCode: string;
-  isConnected: boolean;
-  hasPlaceholders: boolean;
-}
-
 export interface ConnectedLibrarySummary {
-  libraryId: string;
-  displayCode: string;
   lastVerifiedSyncAt: number | null;
   pendingUploads: number;
   pendingDownloads: number;
@@ -61,12 +52,9 @@ export interface ConnectedLibrarySummary {
   failedDownloads: FailedBookDownloadItem[];
   totalBooks: number;
   availableOfflineBooks: number;
-  siblingLibraries: SiblingLibrarySummary[];
 }
 
 export interface PausedAccountSummary {
-  libraryId: string;
-  displayCode: string;
   pendingUploadCount: number;
   hasUnresolvedStage: boolean;
   reason: "signed_out" | "account_changed" | string;
@@ -164,9 +152,6 @@ export interface PreviewBlockerItem {
 export interface SyncPreviewView {
   previewHandle: string;
   scenario: SyncPreviewScenario | string;
-  libraryId: string | null;
-  libraryDisplayCode: string | null;
-  targetLibraryIsNew: boolean;
   requiresUploadConsent: boolean;
   disclosureId: string | null;
   counts: PreviewCountsView;
@@ -177,7 +162,6 @@ export interface SyncPreviewView {
   conflicts: PreviewConflictItem[];
   blockers: PreviewBlockerItem[];
   subsequentLegacyWritesCount: number;
-  siblingLibraries: SiblingLibrarySummary[];
   accountSwitchNotice: boolean;
   hasRetryableEvictedItems: boolean;
 }
@@ -185,7 +169,6 @@ export interface SyncPreviewView {
 export interface CheckIcloudResult {
   outcome: CheckIcloudOutcome | string;
   inspectionHandle: string;
-  libraries: SiblingLibrarySummary[];
   hasLegacyFiles: boolean;
   legacyBookCount: number;
   missingLocalBookCount: number;
@@ -196,8 +179,6 @@ export interface ConfirmSyncResult {
   runId: string;
   scenario: string;
   phase: string;
-  libraryId: string | null;
-  libraryDisplayCode: string | null;
   booksCopiedLocally: number;
   totalLocalBooks: number;
   awaitingRemoteConfirmation: boolean;
@@ -244,12 +225,10 @@ export function getLibrarySyncStatus(): Promise<LibrarySyncStatusSnapshot> {
 
 export function checkIcloudLibrary(params?: {
   mode?: "auto" | "recovery_only" | "account_switch";
-  targetLibraryId?: string;
   materializeEvicted?: boolean;
 }): Promise<CheckIcloudResult> {
   return invoke<CheckIcloudResult>("library_sync_check_icloud", {
     mode: params?.mode ?? null,
-    targetLibraryId: params?.targetLibraryId ?? null,
     materializeEvicted: params?.materializeEvicted ?? false,
   });
 }
@@ -257,7 +236,6 @@ export function checkIcloudLibrary(params?: {
 export function previewLibrarySync(params: {
   scenario: SyncPreviewScenario;
   inspectionHandle?: string;
-  targetLibraryId?: string;
   explicitBaselineId?: string;
   accountSwitchApproved?: boolean;
   materializeEvicted?: boolean;
@@ -265,7 +243,6 @@ export function previewLibrarySync(params: {
   return invoke<SyncPreviewView>("library_sync_preview", {
     scenario: params.scenario,
     inspectionHandle: params.inspectionHandle ?? null,
-    targetLibraryId: params.targetLibraryId ?? null,
     explicitBaselineId: params.explicitBaselineId ?? null,
     accountSwitchApproved: params.accountSwitchApproved ?? false,
     materializeEvicted: params.materializeEvicted ?? false,
