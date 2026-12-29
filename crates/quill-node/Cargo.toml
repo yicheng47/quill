@@ -10,6 +10,8 @@ default = []
 sync-local-test-backend = ["quill-core/sync-local-test-backend"]
 # Forward opt-in isolated signed macOS two-Mac sync test app identity.
 macos-sync-test-app = ["quill-core/macos-sync-test-app"]
+# Forward narrowly scoped signed regular macOS Nightly opt-in.
+macos-nightly-icloud = ["quill-core/macos-nightly-icloud"]
 
 [lib]
 crate-type = ["cdylib"]

@@ -4855,3 +4855,71 @@ fn r3_finding_3_paused_submitted_stage_cannot_be_discarded_without_provider_reso
         assert_eq!(remote.vocab_words[&vw_id].reviews.total(), 1);
     }
 }
+
+#[test]
+fn stale_token_cannot_disconnect_newer_paused_session_across_pause_resume_pause() {
+    use super::{disconnect_paused_destination, pause_binding_for_account_change};
+
+    let dir = TempDir::new().unwrap();
+    let db = Db::init(dir.path()).unwrap();
+    capture_initial_library(&db).unwrap();
+
+    let dest = test_dest("acct-stale-paused", "lib-stale-paused");
+    // Session 1: bind at epoch N.
+    let tok_n = bind_destination(
+        &db,
+        dest.clone(),
+        ProtectionMode::UnencryptedTestDraft,
+        PublicationRuntimeMode::OfflineSimulator,
+    )
+    .unwrap();
+    assert_eq!(load_local_state(&db).unwrap().capture_state, CaptureState::Active);
+
+    // Pause session 1 -> epoch N + 1.
+    assert!(pause_binding_for_account_change(&db, &tok_n, Some("acct-other")).unwrap());
+    let paused_n1 = load_destination(&db, &dest).unwrap().unwrap();
+    assert_eq!(paused_n1.status, DestinationStatus::PausedAccountMismatch);
+    assert_eq!(paused_n1.binding_epoch, tok_n.binding_epoch + 1);
+
+    // Resume same key -> epoch N + 2 (Active).
+    let tok_n2 = resume_destination_if_account_matches(
+        &db,
+        &dest,
+        &dest.account_id,
+        PublicationRuntimeMode::OfflineSimulator,
+    )
+    .unwrap();
+    assert_eq!(tok_n2.binding_epoch, tok_n.binding_epoch + 2);
+
+    // Pause session 2 -> epoch N + 3.
+    assert!(pause_binding_for_account_change(&db, &tok_n2, Some("acct-other-2")).unwrap());
+    let paused_n3 = load_destination(&db, &dest).unwrap().unwrap();
+    assert_eq!(paused_n3.status, DestinationStatus::PausedAccountMismatch);
+    assert_eq!(paused_n3.binding_epoch, tok_n.binding_epoch + 3);
+    assert_eq!(load_local_state(&db).unwrap().capture_state, CaptureState::Active);
+
+    // Stale token from epoch N MUST NOT disconnect the newer paused session at N + 3!
+    assert!(matches!(
+        disconnect_paused_destination(&db, &tok_n),
+        Err(DurablePublishError::StaleBinding { .. })
+    ));
+    let still_paused = load_destination(&db, &dest).unwrap().unwrap();
+    assert_eq!(still_paused.status, DestinationStatus::PausedAccountMismatch);
+    assert_eq!(still_paused.binding_epoch, paused_n3.binding_epoch);
+    assert_eq!(load_local_state(&db).unwrap().capture_state, CaptureState::Active);
+
+    // Matching session 2 token (epoch N + 2 -> paused at N + 3) DOES disconnect cleanly!
+    disconnect_paused_destination(&db, &tok_n2).unwrap();
+    let disconnected = load_destination(&db, &dest).unwrap().unwrap();
+    assert_eq!(disconnected.status, DestinationStatus::Disconnected);
+    assert!(!disconnected.is_active);
+    assert_eq!(disconnected.binding_epoch, paused_n3.binding_epoch + 1);
+    assert_eq!(
+        load_local_state(&db).unwrap().capture_state,
+        CaptureState::Disconnected
+    );
+
+    // Already-disconnected row remains idempotent for both tokens.
+    disconnect_paused_destination(&db, &tok_n2).unwrap();
+    disconnect_paused_destination(&db, &tok_n).unwrap();
+}

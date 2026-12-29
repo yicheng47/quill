@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 import { assertBinaryArch } from "./binary-arch.mjs";
 import {
+  MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY,
   STANDARD_PROFILE_POLICY,
   SYNC_TEST_PROFILE_POLICY,
   assertBinaryBuildVariant,
@@ -128,11 +129,17 @@ function assertPdfjsPackLayout(resourcesDir) {
 
 const args = parseArgs(process.argv.slice(2));
 const rawVariant = args.variant ?? "standard";
-if (!["standard", "macos-sync-test"].includes(rawVariant)) {
+if (!["standard", "macos-nightly-icloud", "macos-sync-test"].includes(rawVariant)) {
   throw new Error(`Unsupported pack validation variant: ${rawVariant}`);
 }
-const variant = rawVariant === "macos-sync-test" ? "macos_sync_test" : "standard";
+const variant =
+  rawVariant === "macos-sync-test"
+    ? "macos_sync_test"
+    : rawVariant === "macos-nightly-icloud"
+      ? "macos_nightly_icloud"
+      : "standard";
 const isSyncTest = variant === "macos_sync_test";
+const isNightlyIcloud = variant === "macos_nightly_icloud";
 const platform = args.platform ?? process.platform;
 const arch = args.arch ?? (process.arch === "arm64" ? "arm64" : "x64");
 const distDir = path.resolve(
@@ -142,8 +149,8 @@ const distDir = path.resolve(
 if (!["darwin", "win32"].includes(platform)) {
   throw new Error(`Unsupported platform for pack validation: ${platform}`);
 }
-if (isSyncTest && platform !== "darwin") {
-  throw new Error("macos-sync-test pack validation is macOS-only");
+if ((isSyncTest || isNightlyIcloud) && platform !== "darwin") {
+  throw new Error(`${rawVariant} pack validation is macOS-only`);
 }
 if (!["arm64", "x64"].includes(arch)) {
   throw new Error(`Unsupported arch for pack validation: ${arch}`);
@@ -201,8 +208,25 @@ if (platform === "darwin") {
         `app.asar:package.json productName mismatch for Quill Sync Test: expected "Quill Sync Test", got ${JSON.stringify(asarPkg.productName)}`,
       );
     }
-  } else if (asarPkg.productName === "Quill Sync Test") {
-    throw new Error("Standard app.asar:package.json must not declare Quill Sync Test productName");
+  } else {
+    if (asarPkg.productName === "Quill Sync Test") {
+      throw new Error("Standard/Nightly app.asar:package.json must not declare Quill Sync Test productName");
+    }
+    if (isNightlyIcloud) {
+      if (asarPkg.productName !== "Quill") {
+        throw new Error(
+          `Mac Nightly app.asar:package.json productName mismatch: expected "Quill", got ${JSON.stringify(asarPkg.productName)}`,
+        );
+      }
+      if (
+        typeof asarPkg.version !== "string" ||
+        !/^\d+\.\d+\.\d+-nightly\.\d{12}$/.test(asarPkg.version)
+      ) {
+        throw new Error(
+          `Mac Nightly app.asar:package.json must declare a strict nightly version, got ${JSON.stringify(asarPkg.version)}`,
+        );
+      }
+    }
   }
 
   const infoPlist = fs.readFileSync(path.join(contentsDir, "Info.plist"), "utf8");
@@ -271,7 +295,17 @@ if (platform === "darwin") {
       }
     }
     if (infoPlist.includes("com.wycstudios.quill.test")) {
-      throw new Error("Standard Quill Info.plist must not reference sync-test bundle ID");
+      throw new Error("Standard/Nightly Quill Info.plist must not reference sync-test bundle ID");
+    }
+    if (isNightlyIcloud) {
+      const shortVersionMatch =
+        /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(infoPlist);
+      const shortVersion = shortVersionMatch?.[1] ?? "";
+      if (!/^\d+\.\d+\.\d+-nightly\.\d{12}$/.test(shortVersion)) {
+        throw new Error(
+          `Mac Nightly Info.plist CFBundleShortVersionString must match strict nightly format, got ${JSON.stringify(shortVersion)}`,
+        );
+      }
     }
   }
 
@@ -284,7 +318,11 @@ if (platform === "darwin") {
     if (process.platform === "darwin") {
       validateProvisioningProfileFile(
         profilePath,
-        isSyncTest ? SYNC_TEST_PROFILE_POLICY : STANDARD_PROFILE_POLICY,
+        isSyncTest
+          ? SYNC_TEST_PROFILE_POLICY
+          : isNightlyIcloud
+            ? MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY
+            : STANDARD_PROFILE_POLICY,
       );
     }
   } else if (fs.existsSync(profilePath)) {

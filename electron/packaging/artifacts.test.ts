@@ -13,16 +13,24 @@ import {
   PROVISIONING_PROFILE_PATH,
   SYNC_TEST_PROVISIONING_PROFILE_PATH,
   isMacSigningDisabled,
+  isStrictNightlyVersion,
   resolveMacBundleVersion,
+  resolveMacNightlySigningConfig,
   resolveMacSigningConfig,
   resolveMacSyncTestSigningConfig,
   resolveNativeBundleSources,
+  resolveNightlyMacNativeBundleSources,
   resolveSyncTestNativeBundleSources,
 } from "./artifacts";
 import {
+  MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY,
+  NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER,
+  NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER,
   STANDARD_BINARY_IDENTITY_MARKER,
+  STANDARD_MAIN_BUNDLE_MARKER,
   STANDARD_PROFILE_POLICY,
   SYNC_TEST_BINARY_IDENTITY_MARKER,
+  SYNC_TEST_MAIN_BUNDLE_MARKER,
   SYNC_TEST_PROFILE_POLICY,
   assertBinaryBuildVariant,
   assertLeafCertificateInProfile,
@@ -808,6 +816,292 @@ describe("Quill Sync Test packaging, profile, entitlements, and cross-contaminat
     ).not.toThrow();
     expect(() =>
       assertMainBundleContentVariant('const x = { variant: "macos_sync_test" };', "standard"),
-    ).toThrow(/unexpectedly appears compiled for macos_sync_test/);
+    ).toThrow(/non-standard variant/);
+  });
+});
+
+describe("Regular Mac Nightly iCloud opt-in packaging, isolation, and refusal guards", () => {
+  const futureDate = "2028-01-01T00:00:00.000Z";
+  const now = new Date("2026-12-29T08:00:00.000Z");
+
+  function validProdProfileMeta() {
+    return {
+      expirationDate: futureDate,
+      platforms: ["OSX"],
+      developerCertificateCount: 1,
+      entitlements: {
+        "com.apple.application-identifier": "49B2V2W538.com.wycstudios.quill",
+        "com.apple.developer.team-identifier": "49B2V2W538",
+        "com.apple.developer.icloud-services": "*",
+        "com.apple.developer.icloud-container-identifiers": ["iCloud.com.wycstudios.quill"],
+        "com.apple.developer.ubiquity-container-identifiers": ["iCloud.com.wycstudios.quill"],
+        "com.apple.developer.icloud-container-environment": "Production",
+      },
+    };
+  }
+
+  it("enforces strict nightly semver format and rejects stable, RC, and malformed versions", () => {
+    expect(isStrictNightlyVersion("2.0.0-nightly.202612290830")).toBe(true);
+    expect(isStrictNightlyVersion("2.1.3-nightly.202701012359")).toBe(true);
+    for (const rejected of [
+      "2.0.0",
+      "2.0.0-rc.1",
+      "2.0.0-beta.1",
+      "2.0.0-nightly",
+      "2.0.0-nightly.20261229",
+      "2.0.0-nightly.2026122908301",
+      "v2.0.0-nightly.202612290830",
+      "2.0.0-rc.1-nightly.202612290830",
+    ]) {
+      expect(isStrictNightlyVersion(rejected)).toBe(false);
+    }
+  });
+
+  it("enforces signed production provisioning profile for Mac Nightly and refuses unsigned, missing, symlinked, or test profiles", () => {
+    const repo = makeTempDir();
+    const prodProfilePath = path.join(repo, PROVISIONING_PROFILE_PATH);
+    const testProfilePath = path.join(repo, SYNC_TEST_PROVISIONING_PROFILE_PATH);
+    fs.mkdirSync(path.dirname(prodProfilePath), { recursive: true });
+
+    // Non-macOS refused.
+    expect(() =>
+      resolveMacNightlySigningConfig(repo, {}, { platform: "win32", validateProfile: () => {} }),
+    ).toThrow(/macOS only/);
+
+    // Unsigned refused by default even if a profile exists.
+    fs.writeFileSync(prodProfilePath, "prod-profile");
+    expect(() =>
+      resolveMacNightlySigningConfig(
+        repo,
+        { CSC_IDENTITY_AUTO_DISCOVERY: "false" },
+        { platform: "darwin", validateProfile: () => {} },
+      ),
+    ).toThrow(/requires Developer ID signing/);
+
+    // Unsigned base-entitlements fallback ONLY when allowUnsignedDebugPack is explicitly set.
+    expect(
+      resolveMacNightlySigningConfig(
+        repo,
+        { CSC_IDENTITY_AUTO_DISCOVERY: "false" },
+        { platform: "darwin", allowUnsignedDebugPack: true, validateProfile: () => {} },
+      ),
+    ).toEqual({
+      entitlements: MAC_BASE_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      useIcloudEntitlements: false,
+    });
+
+    // Signed with validated production profile succeeds.
+    expect(
+      resolveMacNightlySigningConfig(
+        repo,
+        {},
+        { platform: "darwin", validateProfile: () => {} },
+      ),
+    ).toEqual({
+      entitlements: MAC_ICLOUD_ENTITLEMENTS_PATH,
+      entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+      provisioningProfile: PROVISIONING_PROFILE_PATH,
+      useIcloudEntitlements: true,
+    });
+
+    // Missing production profile fails even when sync-test profile exists.
+    fs.rmSync(prodProfilePath);
+    fs.writeFileSync(testProfilePath, "sync-test-profile");
+    expect(() =>
+      resolveMacNightlySigningConfig(repo, {}, { platform: "darwin", validateProfile: () => {} }),
+    ).toThrow(/Missing staged provisioning profile/);
+
+    // Symlinked production profile fails closed.
+    fs.symlinkSync(testProfilePath, prodProfilePath);
+    expect(() =>
+      resolveMacNightlySigningConfig(repo, {}, { platform: "darwin", validateProfile: () => {} }),
+    ).toThrow(/Invalid staged provisioning profile/);
+
+    // Production/Nightly profile policy accepts standard prod profile and rejects sync-test profile.
+    expect(() =>
+      validateProvisioningProfileMetadata(validProdProfileMeta(), MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY, now),
+    ).not.toThrow();
+    const testMeta = validProdProfileMeta();
+    testMeta.entitlements["com.apple.application-identifier"] = "49B2V2W538.com.wycstudios.quill.test";
+    testMeta.entitlements["com.apple.developer.icloud-container-identifiers"] = [
+      "iCloud.com.wycstudios.quill.test",
+    ];
+    testMeta.entitlements["com.apple.developer.ubiquity-container-identifiers"] = [
+      "iCloud.com.wycstudios.quill.test",
+    ];
+    expect(() =>
+      validateProvisioningProfileMetadata(testMeta, MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY, now),
+    ).toThrow(/application-identifier mismatch/);
+  });
+
+  it("isolates both arm64 and x64 Mac Nightly native artifacts and blocks stale or cross-variant contamination", () => {
+    const repo = makeTempDir();
+    const makeMarked = (cpuType: number, marker: string) =>
+      Buffer.concat([makeMachoHeader(cpuType), Buffer.from(marker, "utf8")]);
+
+    const arm64Cpu = 0x0100000c;
+    const x64Cpu = 0x01000007;
+
+    const pathsByArch = [
+      { arch: "arm64" as const, target: "aarch64-apple-darwin", pdfDir: "macos-aarch64", cpu: arm64Cpu },
+      { arch: "x64" as const, target: "x86_64-apple-darwin", pdfDir: "macos-x86_64", cpu: x64Cpu },
+    ];
+
+    const dictDb = path.join(repo, "crates", "quill-core", "resources", "dict.db");
+    fs.mkdirSync(path.dirname(dictDb), { recursive: true });
+    fs.writeFileSync(dictDb, "SQLite format 3\0");
+
+    for (const entry of pathsByArch) {
+      const nNode = path.join(repo, "out-nightly-mac", "native", entry.target, "index.node");
+      const nMcp = path.join(repo, "out-nightly-mac", "native", entry.target, "quill-mcp");
+      const pdf = path.join(repo, "crates", "quill-core", "binaries", entry.pdfDir, "libpdfium.dylib");
+      for (const p of [nNode, nMcp, pdf]) {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+      }
+      fs.writeFileSync(nNode, makeMarked(entry.cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+      fs.writeFileSync(nMcp, makeMarked(entry.cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+      fs.writeFileSync(pdf, makeMachoHeader(entry.cpu));
+
+      const resolved = resolveNightlyMacNativeBundleSources(repo, "darwin", entry.arch, {
+        envRustTarget: entry.target,
+      });
+      expect(resolved.nodeAddon).toBe(nNode);
+      expect(resolved.mcpBinary).toBe(nMcp);
+      expect(resolved.pdfiumLib).toBe(pdf);
+      expect(resolved.dictDb).toBe(dictDb);
+    }
+
+    // Windows is rejected.
+    expect(() => resolveNightlyMacNativeBundleSources(repo, "win32", "x64")).toThrow(/macOS-only/);
+
+    // Arch swap (arm64 addon in x64 staging dir) is rejected.
+    const x64Node = path.join(repo, "out-nightly-mac", "native", "x86_64-apple-darwin", "index.node");
+    fs.writeFileSync(x64Node, makeMarked(arm64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+    expect(() => resolveNightlyMacNativeBundleSources(repo, "darwin", "x64")).toThrow(
+      /Binary architecture mismatch/,
+    );
+    fs.writeFileSync(x64Node, makeMarked(x64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+
+    // Stale standard or sync-test addon/mcp inside out-nightly-mac is rejected.
+    const armNode = path.join(repo, "out-nightly-mac", "native", "aarch64-apple-darwin", "index.node");
+    const armMcp = path.join(repo, "out-nightly-mac", "native", "aarch64-apple-darwin", "quill-mcp");
+    fs.writeFileSync(armNode, makeMarked(arm64Cpu, STANDARD_BINARY_IDENTITY_MARKER));
+    expect(() => resolveNightlyMacNativeBundleSources(repo, "darwin", "arm64")).toThrow(
+      /cross-contamination/,
+    );
+    fs.writeFileSync(armNode, makeMarked(arm64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+
+    fs.writeFileSync(armMcp, makeMarked(arm64Cpu, SYNC_TEST_BINARY_IDENTITY_MARKER));
+    expect(() => resolveNightlyMacNativeBundleSources(repo, "darwin", "arm64")).toThrow(
+      /cross-contamination/,
+    );
+    fs.writeFileSync(armMcp, makeMarked(arm64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+
+    // Missing out-nightly-mac addon never falls back to standard crates/quill-node/index.node!
+    const stdNode = path.join(repo, "crates", "quill-node", "index.node");
+    const stdMcp = path.join(repo, "target", "release", "quill-mcp");
+    fs.mkdirSync(path.dirname(stdNode), { recursive: true });
+    fs.mkdirSync(path.dirname(stdMcp), { recursive: true });
+    fs.writeFileSync(stdNode, makeMarked(arm64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+    fs.writeFileSync(stdMcp, makeMarked(arm64Cpu, STANDARD_BINARY_IDENTITY_MARKER));
+
+    // Standard build MUST reject a stale nightly addon left in crates/quill-node/index.node!
+    expect(() =>
+      resolveNativeBundleSources(repo, "darwin", "arm64", {
+        hostPlatform: "darwin",
+        hostArch: "arm64",
+        verifyBuildVariant: "standard",
+      }),
+    ).toThrow(/cross-contamination/);
+
+    fs.rmSync(armNode);
+    expect(() => resolveNightlyMacNativeBundleSources(repo, "darwin", "arm64")).toThrow(
+      /Missing isolated Mac Nightly quill-node addon/,
+    );
+
+    // Sync-test build MUST reject a stale nightly addon in out-sync-test!
+    const syncTestNode = path.join(repo, "out-sync-test", "native", "aarch64-apple-darwin", "index.node");
+    const syncTestMcp = path.join(repo, "out-sync-test", "native", "aarch64-apple-darwin", "quill-mcp");
+    fs.mkdirSync(path.dirname(syncTestNode), { recursive: true });
+    fs.writeFileSync(syncTestNode, makeMarked(arm64Cpu, NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER));
+    fs.writeFileSync(syncTestMcp, makeMarked(arm64Cpu, SYNC_TEST_BINARY_IDENTITY_MARKER));
+    expect(() => resolveSyncTestNativeBundleSources(repo, "darwin", "arm64")).toThrow(
+      /cross-contamination/,
+    );
+
+    // Main bundle JS content checks distinguish all three variants cleanly.
+    const nightlyJs = `const m="${NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER}"; const b="com.wycstudios.quill"; const c="iCloud.com.wycstudios.quill";`;
+    const standardJs = `const m="${STANDARD_MAIN_BUNDLE_MARKER}"; const b="com.wycstudios.quill"; const c="iCloud.com.wycstudios.quill";`;
+    const syncTestJs = `const m="${SYNC_TEST_MAIN_BUNDLE_MARKER}"; const v="macos_sync_test"; const b="com.wycstudios.quill.test"; const c="iCloud.com.wycstudios.quill.test"; const p="Quill Sync Test";`;
+
+    expect(() => assertMainBundleContentVariant(nightlyJs, "macos_nightly_icloud")).not.toThrow();
+    expect(() => assertMainBundleContentVariant(standardJs, "standard")).not.toThrow();
+    expect(() => assertMainBundleContentVariant(syncTestJs, "macos_sync_test")).not.toThrow();
+
+    expect(() => assertMainBundleContentVariant(standardJs, "macos_nightly_icloud")).toThrow();
+    expect(() => assertMainBundleContentVariant(syncTestJs, "macos_nightly_icloud")).toThrow();
+    expect(() => assertMainBundleContentVariant(nightlyJs, "standard")).toThrow();
+    expect(() => assertMainBundleContentVariant(nightlyJs, "macos_sync_test")).toThrow();
+  });
+
+  it("wires Mac Nightly opt-in strictly to nightly.yml macOS job while keeping release.yml, ci.yaml, Windows Nightly, and standard configs locked off", () => {
+    const repoRoot = path.resolve(__dirname, "..", "..");
+    const nightlyYml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "nightly.yml"), "utf8");
+    const releaseYml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+    const ciYaml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "ci.yaml"), "utf8");
+    const ordinaryBuilder = fs.readFileSync(path.join(repoRoot, "electron-builder.ts"), "utf8");
+    const ordinaryVite = fs.readFileSync(path.join(repoRoot, "electron.vite.config.ts"), "utf8");
+    const nightlyBuilder = fs.readFileSync(path.join(repoRoot, "electron-builder.nightly-mac.ts"), "utf8");
+    const nightlyVite = fs.readFileSync(path.join(repoRoot, "electron.vite.nightly-mac.config.ts"), "utf8");
+
+    const macJobStart = nightlyYml.indexOf("  build-macos:");
+    const winJobStart = nightlyYml.indexOf("  build-windows:");
+    const publishJobStart = nightlyYml.indexOf("  publish:");
+    expect(macJobStart).toBeGreaterThan(0);
+    expect(winJobStart).toBeGreaterThan(macJobStart);
+    expect(publishJobStart).toBeGreaterThan(winJobStart);
+
+    const macNightlyJob = nightlyYml.slice(macJobStart, winJobStart);
+    const winNightlyJob = nightlyYml.slice(winJobStart, publishJobStart);
+
+    // Mac Nightly job enables the narrow build-time opt-in for both arm64 and x64.
+    expect(macNightlyJob).toContain("arch: arm64");
+    expect(macNightlyJob).toContain("arch: x64");
+    expect(macNightlyJob).toContain("--features macos-nightly-icloud");
+    expect(macNightlyJob).toContain("out-nightly-mac/native/${{ matrix.rust_target }}");
+    expect(macNightlyJob).toContain("electron.vite.nightly-mac.config.ts");
+    expect(macNightlyJob).toContain("electron-builder.nightly-mac.ts");
+    expect(macNightlyJob).toContain(
+      '--variant macos-nightly-icloud --platform darwin --arch "$arch" --require-app-update true --expect-provisioning-profile true --verify-signed true --source-profile build/embedded.provisionprofile',
+    );
+
+    // Windows Nightly, release.yml, ci.yaml, and ordinary configs NEVER enable macos-nightly-icloud!
+    for (const locked of [winNightlyJob, releaseYml, ciYaml, ordinaryBuilder, ordinaryVite]) {
+      expect(locked).not.toContain("macos-nightly-icloud");
+      expect(locked).not.toContain("macos_nightly_icloud");
+      expect(locked).not.toContain("electron.vite.nightly-mac.config.ts");
+      expect(locked).not.toContain("electron-builder.nightly-mac.ts");
+      expect(locked).not.toContain("out-nightly-mac");
+    }
+
+    // Nightly Mac builder & Vite configs preserve standard Quill identity/assets and never ship test assets.
+    expect(nightlyBuilder).toContain('appId: "com.wycstudios.quill"');
+    expect(nightlyBuilder).toContain('productName: "Quill"');
+    expect(nightlyBuilder).toContain("extraMetadata:");
+    expect(nightlyBuilder).toMatch(/extraMetadata:\s*\{\s*productName:\s*"Quill",?\s*\}/);
+    expect(nightlyBuilder).toContain('icon: "build/icons/icon.icns"');
+    expect(nightlyBuilder).toContain("isStrictNightlyVersion");
+    expect(nightlyBuilder).toContain('from: "out-nightly-mac"');
+    expect(nightlyBuilder).toContain('"!out/**"');
+    expect(nightlyBuilder).toContain('"!out-sync-test/**"');
+    expect(nightlyBuilder).not.toContain("sync-test.icns");
+    expect(nightlyBuilder).not.toContain("com.wycstudios.quill.test");
+    expect(nightlyBuilder).not.toContain("iCloud.com.wycstudios.quill.test");
+
+    expect(nightlyVite).toContain('__QUILL_APP_VARIANT__: JSON.stringify("macos_nightly_icloud")');
+    expect(nightlyVite).toContain('__QUILL_APP_VARIANT__: JSON.stringify("standard")');
+    expect(nightlyVite).not.toContain("macos_sync_test");
+    expect(nightlyVite).not.toContain("com.wycstudios.quill.test");
   });
 });

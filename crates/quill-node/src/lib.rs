@@ -30,6 +30,7 @@ pub struct JsBuildIdentity {
     pub team_id: String,
     pub application_identifier: String,
     pub is_sync_test_app: bool,
+    pub is_nightly_icloud: bool,
 }
 
 #[napi(object)]
@@ -167,6 +168,10 @@ fn parse_expected_identity(config: &JsBootConfig) -> Result<Option<paths::Expect
                 Err(Error::from_reason(
                     "Quill Sync Test requires expectedVariant, expectedBundleId, and expectedIcloudContainerId",
                 ))
+            } else if cfg!(feature = "macos-nightly-icloud") {
+                Err(Error::from_reason(
+                    "Quill Mac Nightly iCloud requires expectedVariant, expectedBundleId, and expectedIcloudContainerId",
+                ))
             } else {
                 Ok(None)
             }
@@ -189,6 +194,11 @@ impl QuillCore {
         if cfg!(feature = "macos-sync-test-app") && config.is_dev {
             return Err(Error::from_reason(
                 "Quill Sync Test refuses development/unpackaged mode",
+            ));
+        }
+        if cfg!(feature = "macos-nightly-icloud") && config.is_dev {
+            return Err(Error::from_reason(
+                "Quill Mac Nightly iCloud refuses development/unpackaged mode",
             ));
         }
         let expected_identity = parse_expected_identity(&config)?;
@@ -288,6 +298,7 @@ pub fn get_build_identity() -> JsBuildIdentity {
         team_id: id.team_id.to_string(),
         application_identifier: id.application_identifier.to_string(),
         is_sync_test_app: id.is_sync_test_app,
+        is_nightly_icloud: id.is_nightly_icloud,
     }
 }
 
@@ -559,6 +570,10 @@ mod tests {
             id.is_sync_test_app,
             paths::ACTIVE_BUILD_IDENTITY.is_sync_test_app
         );
+        assert_eq!(
+            id.is_nightly_icloud,
+            paths::ACTIVE_BUILD_IDENTITY.is_nightly_icloud
+        );
 
         let verify_dev = verify_signed_host_bundle(true);
         assert!(!verify_dev.ok);
@@ -608,6 +623,58 @@ mod tests {
         assert!(err.reason.contains("mismatch"));
         assert!(!appdata.exists());
         assert!(!logs.exists());
+
+        #[cfg(feature = "macos-nightly-icloud")]
+        {
+            const {
+                assert!(!quill_core::sync::controller::MAC_REAL_ICLOUD_QUALIFIED);
+            }
+            assert_eq!(id.variant, paths::NIGHTLY_ICLOUD_BUILD_VARIANT);
+            assert!(id.is_nightly_icloud);
+            assert!(!id.is_sync_test_app);
+            assert_eq!(id.bundle_id, paths::PROD_IDENTIFIER);
+            assert_eq!(id.icloud_container_id, paths::PROD_ICLOUD_CONTAINER_ID);
+
+            // Missing expected identity fails closed in parse_expected_identity.
+            let missing_cfg = JsBootConfig {
+                app_data_base_dir: dir.path().join("missing-id-app").to_string_lossy().into_owned(),
+                log_dir: dir.path().join("missing-id-logs").to_string_lossy().into_owned(),
+                is_dev: false,
+                mcp_binary_path: dir.path().join("quill-mcp").to_string_lossy().into_owned(),
+                pdfium_path: None,
+                dict_path: None,
+                expected_variant: None,
+                expected_bundle_id: None,
+                expected_icloud_container_id: None,
+            };
+            assert!(parse_expected_identity(&missing_cfg).is_err());
+
+            // Standard expected identity mismatched against nightly addon fails closed before touching disk.
+            let std_appdata = dir.path().join("std-mismatch-appdata");
+            let std_logs = dir.path().join("std-mismatch-logs");
+            let std_err = boot_blocking(
+                BootConfig {
+                    app_data_base_dir: std_appdata.clone(),
+                    log_dir: std_logs.clone(),
+                    is_dev: false,
+                    mcp_binary_path: dir.path().join("quill-mcp"),
+                    pdfium_path: None,
+                    dict_path: None,
+                    expected_identity: Some(paths::ExpectedBuildIdentity {
+                        variant: paths::STANDARD_BUILD_VARIANT.to_string(),
+                        bundle_id: paths::PROD_IDENTIFIER.to_string(),
+                        icloud_container_id: paths::PROD_ICLOUD_CONTAINER_ID.to_string(),
+                    }),
+                },
+                Arc::new(NoopHost),
+            )
+            .await
+            .err()
+            .expect("standard expected identity must fail closed on nightly addon");
+            assert!(std_err.reason.contains("mismatch"));
+            assert!(!std_appdata.exists());
+            assert!(!std_logs.exists());
+        }
 
         #[cfg(feature = "macos-sync-test-app")]
         {

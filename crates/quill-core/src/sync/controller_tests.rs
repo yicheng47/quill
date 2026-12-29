@@ -7507,3 +7507,971 @@ async fn cross_destination_isolation_blocks_deleted_note_sentinel_pending_edits_
         core8_ok.shutdown();
     }
 }
+
+#[tokio::test]
+async fn nightly_shared_library_upgrade_rollback_to_stable_and_return_preserves_data_pending_work_and_capture() {
+    use crate::sync::capture::{list_dirty_revisions, with_synced_tx};
+    use crate::sync::identity::{load_local_state, CaptureState};
+    use crate::sync::publish::load_staged_generation_summary;
+    use crate::sync::reader_state::{get_book_sync_states, open_reading_session};
+
+    const {
+        assert!(!MAC_REAL_ICLOUD_QUALIFIED);
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let shared_dev_a = tmp.path().join("mac-a-shared-local");
+    let peer_b_dir = tmp.path().join("mac-b-peer");
+    let cloud_root = tmp.path().join("icloud-shared");
+    let container = SharedSimulatedIcloudContainer::new(cloud_root).unwrap();
+    let acct = SimulatedAccountToken::new("acct-nightly-rollback", 701);
+    let foreign_acct = SimulatedAccountToken::new("acct-foreign-rollback", 999);
+
+    // -------------------------------------------------------------------------
+    // Phase A: Unlinked round-trip (Nightly -> Stable disabled -> Nightly)
+    // -------------------------------------------------------------------------
+    {
+        let (_h, core_nightly) = boot_disposable_core(&shared_dev_a);
+        let back = container.device_backend(Some(acct.clone()));
+        core_nightly
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back), Some(false));
+        core_nightly
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_nightly), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(st.controls_enabled);
+        assert_eq!(st.state, "off");
+        assert_eq!(back.gathering_calls(), 0);
+        assert_eq!(
+            load_local_state(&core_nightly.db).unwrap().capture_state,
+            CaptureState::Inactive
+        );
+        core_nightly.shutdown();
+    }
+
+    // Switch to ordinary disabled build (simulating 2.0.0 stable) on the SAME shared library.
+    {
+        let (_h, core_stable) = boot_disposable_core(&shared_dev_a);
+        let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_stable), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!st.controls_enabled);
+        assert_eq!(st.state, "disabled");
+        let col = commands::collections::create_collection(
+            &core_stable,
+            "Stable Unlinked Shelf".into(),
+        )
+        .unwrap();
+        assert_eq!(col.name, "Stable Unlinked Shelf");
+        assert_eq!(
+            load_local_state(&core_stable.db).unwrap().capture_state,
+            CaptureState::Inactive
+        );
+        assert!(list_dirty_revisions(&core_stable.db).unwrap().is_empty());
+        core_stable.shutdown();
+    }
+
+    // Return to Nightly: stays unlinked, zero provider calls, stable edit preserved.
+    {
+        let (_h, core_nightly) = boot_disposable_core(&shared_dev_a);
+        let back = container.device_backend(Some(acct.clone()));
+        core_nightly
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back), Some(false));
+        core_nightly
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(back.gathering_calls(), 0);
+        let cols = commands::collections::list_collections(&core_nightly).unwrap();
+        assert!(cols.iter().any(|c| c.name == "Stable Unlinked Shelf"));
+        core_nightly.shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B: Linked Nightly with pending staged upload + pending download ->
+    //          switch to 2.0.0 stable (disabled), edit via desktop & MCP ->
+    //          return to Nightly and verify automatic resume & full convergence!
+    // -------------------------------------------------------------------------
+    let book1_id = "bk-shared-1".to_string();
+    let epub2_bytes = make_valid_epub_bytes("Book Two Pending");
+
+    let lib_id_str = {
+        let (_hb, core_b) = boot_disposable_core(&peer_b_dir);
+        let back_b = container.device_backend(Some(acct.clone()));
+        core_b
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_b), Some(false));
+        core_b
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub1 = make_valid_epub_bytes("Book One Ready");
+        insert_local_book(
+            &core_b,
+            &book1_id,
+            "Book One Ready",
+            "Author One",
+            "books/bk-shared-1.epub",
+            "epub",
+            "reading",
+            25,
+            Some("epubcfi(/6/4!)"),
+            Some(&epub1),
+            "migration",
+        );
+
+        let chk: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_b), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev = chk.preview.expect("peer B create preview");
+        let conf: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_b),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let st = sync_now_settled(Arc::clone(&core_b)).await;
+        assert_eq!(st.state, "up_to_date");
+        core_b.shutdown();
+        conf.library_id.expect("peer B created library id")
+    };
+
+    // Mac A joins in Nightly, receives Book 1 locally, and stages a local edit
+    // to Book 1 WITHOUT confirming its upload in iCloud so an unconfirmed staged
+    // generation exists in `sync_staged_generations`.
+    let (staged_gen_before_stable, dest_before_stable) = {
+        let (_ha, core_a) = boot_disposable_core(&shared_dev_a);
+        let back_a = container.device_backend(Some(acct.clone()));
+        core_a
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_a), Some(false));
+        core_a
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let chk: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_a), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev = chk.preview.expect("Mac A join preview");
+        let _conf: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core_a),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let st = sync_now_settled(Arc::clone(&core_a)).await;
+        assert_eq!(st.state, "up_to_date");
+
+        // Stage a Nightly edit without calling `confirm_all_staged_uploads()`.
+        commands::books::update_book_metadata(
+            &core_a,
+            book1_id.clone(),
+            "Nightly Staged Title".to_string(),
+            "Author One".to_string(),
+        )
+        .unwrap();
+        let _ = sync_now_settled(Arc::clone(&core_a)).await;
+        let _ = core_a.sync_worker.flush_now(Duration::from_secs(5), false);
+        let active = load_active_destination(&core_a.db).unwrap().unwrap();
+        let staged = load_staged_generation_summary(&core_a.db, &active.destination)
+            .unwrap()
+            .expect("staged unconfirmed generation must exist before switching to stable");
+        let dest = active.destination.clone();
+        core_a.shutdown();
+        (staged.generation, dest)
+    };
+
+    // Peer B now imports Book 2 and publishes it to the shared iCloud library.
+    {
+        let (_hb, core_b) = boot_disposable_core(&peer_b_dir);
+        let back_b = container.device_backend(Some(acct.clone()));
+        core_b
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_b), Some(false));
+        core_b
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_b
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        let _ = sync_now_settled(Arc::clone(&core_b)).await;
+
+        let epub2_file = tmp.path().join("peer-b-book-2.epub");
+        fs::write(&epub2_file, &epub2_bytes).unwrap();
+        let _imported = commands::books::import_book(
+            &core_b,
+            epub2_file.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let _ = sync_now_settled(Arc::clone(&core_b)).await;
+        // Confirm ONLY Peer B's blob and writer uploads, keeping Mac A's staged
+        // manifest unconfirmed in iCloud.
+        let writer_b = load_local_state(&core_b.db).unwrap().writer_id;
+        let lib_parsed = LibraryId::parse(&lib_id_str).unwrap();
+        let b2_blob = ObjectKey::blob(lib_parsed.clone(), Sha256Digest::from_bytes(&epub2_bytes));
+        container.confirm_upload(&b2_blob);
+        // Confirm Peer B's staged writer manifests and chunks recursively without
+        // touching Mac A's staged writer objects.
+        let docs_root = container.container_root().join("Documents");
+        let docs_v2 = docs_root
+            .join("v2")
+            .join("libraries")
+            .join(&lib_id_str)
+            .join("writers")
+            .join(writer_b.to_string());
+        let mut stack = vec![docs_v2];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let rel = p
+                        .strip_prefix(&docs_root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if let Ok(key) = ObjectKey::parse(&rel) {
+                        container.confirm_upload(&key);
+                    }
+                }
+            }
+        }
+        let _ = sync_now_settled(Arc::clone(&core_b)).await;
+        core_b.shutdown();
+    }
+
+    let book2_blob_key = {
+        let digest2 = Sha256Digest::from_bytes(&epub2_bytes);
+        ObjectKey::blob(LibraryId::parse(&lib_id_str).unwrap(), digest2)
+    };
+
+    // Mac A reconciles while Book 2's blob is evicted/held (so Book 2 metadata
+    // arrives and stays pending in `sync_download_queue`, while Mac A's staged
+    // generation stays unconfirmed before switching to disabled stable).
+    let book2_id = {
+        let (_ha, core_a) = boot_disposable_core(&shared_dev_a);
+        let back_a = container.device_backend(Some(acct.clone()));
+        back_a.mark_evicted(&book2_blob_key);
+        core_a
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_a), Some(false));
+        core_a
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_a
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        let _ = sync_now_settled(Arc::clone(&core_a)).await;
+        let _ = core_a.sync_worker.flush_now(Duration::from_secs(5), false);
+
+        let queue_before = load_download_queue(&core_a.db, &dest_before_stable).unwrap();
+        let pending_b2 = queue_before
+            .iter()
+            .find(|j| j.asset_kind == AssetKind::BookFile)
+            .expect("Book 2 must remain in download queue before switching to stable")
+            .book_id
+            .clone();
+        assert_eq!(
+            load_staged_generation_summary(&core_a.db, &dest_before_stable)
+                .unwrap()
+                .expect("Mac A staged generation must remain unconfirmed")
+                .generation,
+            staged_gen_before_stable
+        );
+        core_a.shutdown();
+        pending_b2
+    };
+
+    // Switch Mac A to ordinary disabled build (2.0.0 stable: controlsEnabled = false).
+    let docs_files_before_stable = count_files_under(&container.container_root().join("Documents"));
+    let stable_hl_id = {
+        let (_hs, core_stable) = boot_disposable_core(&shared_dev_a);
+        // Boot resume must be a strict no-op when controls are disabled.
+        core_stable
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            count_files_under(&container.container_root().join("Documents")),
+            docs_files_before_stable,
+            "disabled stable build must never touch iCloud even with active Nightly binding"
+        );
+
+        let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_stable), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!st.controls_enabled);
+        assert_eq!(st.state, "disabled");
+
+        // Book 1 (locally present) is ready & readable offline; Book 2 (undownloaded)
+        // reports "disconnected" (NOT stuck "downloading"!) and refuses to open.
+        let states = get_book_sync_states(&core_stable, &[book1_id.clone(), book2_id.clone()])
+            .unwrap();
+        let st1 = states.iter().find(|s| s.book_id == book1_id).unwrap();
+        let st2 = states.iter().find(|s| s.book_id == book2_id).unwrap();
+        assert_eq!(st1.book_availability, "ready");
+        assert_eq!(st2.book_availability, "disconnected");
+
+        let open1 = open_reading_session(&core_stable, &book1_id).unwrap();
+        assert!(open1.opened, "locally present book must open offline in stable");
+        let open2 = open_reading_session(&core_stable, &book2_id).unwrap();
+        assert!(!open2.opened);
+        assert_eq!(open2.book_availability, "disconnected");
+
+        // Desktop edit on stable: rename Book 1 + add highlight.
+        commands::books::update_book_metadata(
+            &core_stable,
+            book1_id.clone(),
+            "Edited On Stable Title".to_string(),
+            "Author One".to_string(),
+        )
+        .unwrap();
+        let hl = commands::bookmarks::add_highlight(
+            &core_stable,
+            book1_id.clone(),
+            "epubcfi(/6/4!/4/2,/1:0,/1:12)".to_string(),
+            Some("yellow".to_string()),
+            Some("Note written on stable".to_string()),
+            Some("Opening text".to_string()),
+        )
+        .unwrap();
+
+        // Standalone MCP-style edit while on stable: open_readwrite on same DB + with_synced_tx.
+        let mcp_db = crate::db::Db::open_readwrite(&core_stable.local_dir.join("quill.db")).unwrap();
+        let mcp_col =
+            commands::collections::do_create_collection("MCP Shelf On Stable", &mcp_db).unwrap();
+        commands::collections::do_add_book_to_collection(&mcp_col.id, &book1_id, &mcp_db).unwrap();
+
+        // Verify ALL pending Nightly state (active destination, staged generation,
+        // download queue, consent, dirty revisions) is preserved intact!
+        let active_still = load_active_destination(&core_stable.db).unwrap().unwrap();
+        assert_eq!(active_still.destination, dest_before_stable);
+        let staged_still = load_staged_generation_summary(&core_stable.db, &dest_before_stable)
+            .unwrap()
+            .expect("staged generation must not be discarded by stable");
+        assert_eq!(staged_still.generation, staged_gen_before_stable);
+        assert!(
+            verify_persisted_sync_consent(
+                &core_stable.secrets,
+                &core_stable.device.device_uuid,
+                &dest_before_stable
+            )
+            .is_ok(),
+            "persisted consent must stay intact across switch to stable"
+        );
+        let dirty_on_stable = list_dirty_revisions(&core_stable.db).unwrap();
+        assert!(
+            !dirty_on_stable.is_empty(),
+            "edits made on stable and MCP must be captured into sync_dirty_revisions"
+        );
+        assert_eq!(
+            count_files_under(&container.container_root().join("Documents")),
+            docs_files_before_stable
+        );
+        core_stable.shutdown();
+        hl.id
+    };
+
+    // Return Mac A to enabled Nightly: auto-resumes matching binding, confirms
+    // prior staged generation, publishes desktop + MCP edits made on stable,
+    // and downloads Book 2 once online!
+    {
+        let (_ha2, core_a_back) = boot_disposable_core(&shared_dev_a);
+        let back_a2 = container.device_backend(Some(acct.clone()));
+        core_a_back
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_a2), Some(false));
+        core_a_back
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_a_back
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+
+        // First prove that `maybe_resume_confirmed_destination_async()` itself
+        // automatically attaches the worker and completes an initial pass
+        // BEFORE any manual `library_sync_retry` is issued.
+        let attach_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = core_a_back.sync_worker.status();
+            if core_a_back.sync_worker.is_active() && status.completed_passes >= 1 {
+                break;
+            }
+            if std::time::Instant::now() >= attach_deadline {
+                panic!(
+                    "returning to Nightly did not automatically attach worker and complete a pass: active={} status={status:?}",
+                    core_a_back.sync_worker.is_active()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            back_a2.gathering_calls() > 0,
+            "automatic boot resume pass must have queried the active destination backend before any manual retry"
+        );
+
+        // Now confirm staged uploads in the simulated container and invoke
+        // explicit `library_sync_retry` to clear any prior eviction backoff on
+        // Book 2 and drive convergence of staged + stable/MCP edits + Book 2.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            container.confirm_all_staged_uploads();
+            let _ = dispatch(Arc::clone(&core_a_back), "library_sync_retry", "{}").await;
+            container.confirm_all_staged_uploads();
+            let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+                dispatch(Arc::clone(&core_a_back), "library_sync_get_status", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let pending_up = st
+                .connected_library
+                .as_ref()
+                .map(|c| c.pending_uploads)
+                .unwrap_or(1);
+            let pending_down = st
+                .connected_library
+                .as_ref()
+                .map(|c| c.pending_downloads)
+                .unwrap_or(1);
+            if st.state == "up_to_date" && pending_up == 0 && pending_down == 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("returning to Nightly did not settle: {st:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Book 2 is now downloaded and readable!
+        let open2_after = open_reading_session(&core_a_back, &book2_id).unwrap();
+        assert!(
+            open2_after.opened,
+            "Book 2 must download and open after returning to Nightly"
+        );
+
+        // Now disconnect in Nightly for Phase C.
+        let disc: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core_a_back), "library_sync_disconnect", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disc.state, "off");
+        assert!(
+            load_persisted_sync_consent(&core_a_back.secrets, &dest_before_stable).is_none(),
+            "disconnect must clear persisted consent"
+        );
+        core_a_back.shutdown();
+    }
+
+    // Peer B reconciles and receives EVERY edit Mac A made while on stable (desktop + MCP)!
+    {
+        let (_hb2, core_b2) = boot_disposable_core(&peer_b_dir);
+        let back_b2 = container.device_backend(Some(acct.clone()));
+        core_b2
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_b2), Some(false));
+        core_b2
+            .sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+        core_b2
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        let st_b = sync_now_settled(Arc::clone(&core_b2)).await;
+        assert_eq!(st_b.state, "up_to_date");
+
+        let b1 = commands::books::get_book(&core_b2, book1_id.clone()).unwrap();
+        assert_eq!(b1.title, "Edited On Stable Title");
+        let hls = commands::bookmarks::list_highlights(&core_b2, book1_id.clone()).unwrap();
+        assert!(
+            hls.iter()
+                .any(|h| h.id == stable_hl_id && h.note.as_deref() == Some("Note written on stable")),
+            "highlight authored on stable must converge to peer B: {hls:?}"
+        );
+        let cols = commands::collections::list_collections(&core_b2).unwrap();
+        assert!(
+            cols.iter().any(|c| c.name == "MCP Shelf On Stable"),
+            "MCP collection authored on stable must converge to peer B: {cols:?}"
+        );
+        core_b2.shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase C: Disconnected round-trip (Stable edit -> Nightly stays unlinked
+    //          with zero auto-resume, blocks foreign account, allows original
+    //          account rejoin only after explicit Check + fresh consent)
+    // -------------------------------------------------------------------------
+    {
+        let (_hs2, core_stable2) = boot_disposable_core(&shared_dev_a);
+        with_synced_tx(&core_stable2.db, |tx, ctx| {
+            assert_eq!(ctx.capture_state(), CaptureState::Disconnected);
+            tx.execute(
+                "UPDATE books SET author = ?1 WHERE id = ?2",
+                params!["Author Edited Disconnected", &book1_id],
+            )?;
+            ctx.record_book_author(tx, &book1_id, "Author Edited Disconnected".to_string())?;
+            Ok(())
+        })
+        .unwrap();
+        core_stable2.shutdown();
+    }
+
+    {
+        let (_ha3, core_a3) = boot_disposable_core(&shared_dev_a);
+        let back_foreign = container.device_backend(Some(foreign_acct.clone()));
+        core_a3
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back_foreign), Some(false));
+        core_a3
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            back_foreign.gathering_calls(),
+            0,
+            "returning to Nightly after Disconnect must NEVER auto-resume or contact iCloud"
+        );
+
+        // Explicit Check under a foreign account must block switching without writes.
+        let chk_foreign: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core_a3), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev_foreign = chk_foreign.preview.expect("foreign preview");
+        assert!(
+            !prev_foreign.can_commit
+                && prev_foreign
+                    .blockers
+                    .iter()
+                    .any(|b| b.code == "cross_destination_history_blocked"),
+            "foreign account must be blocked while retained destination history exists: {:?}",
+            prev_foreign.blockers
+        );
+        core_a3.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn disabled_build_strict_open_honors_verified_local_bytes_with_retained_download_queue_row() {
+    use crate::sync::reader_state::{get_book_sync_states, open_reading_session};
+
+    let tmp = TempDir::new().unwrap();
+    let local_dir = tmp.path().join("shared-local");
+    let cloud_root = tmp.path().join("icloud");
+    let container = SharedSimulatedIcloudContainer::new(cloud_root).unwrap();
+    let acct = SimulatedAccountToken::new("acct-retained-queue", 711);
+
+    let (book_id, book_abs_path, orig_bytes, dest) = {
+        let (_h, core) = boot_disposable_core(&local_dir);
+        let back = container.device_backend(Some(acct.clone()));
+        core.sync_controller
+            .inject_test_backend(Arc::clone(&back), Some(false));
+        core.sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub = tmp.path().join("retained-queue.epub");
+        let bytes = make_valid_epub_bytes("Retained Queue Book");
+        fs::write(&epub, &bytes).unwrap();
+        let imported = commands::books::import_book(&core, epub.to_string_lossy().into_owned())
+            .unwrap();
+
+        let chk: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev = chk.preview.expect("create preview");
+        let _confirm: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let _ = sync_now_settled(Arc::clone(&core)).await;
+
+        let dest = load_active_destination(&core.db)
+            .unwrap()
+            .expect("active destination")
+            .destination;
+
+        // Simulate a download interrupted right after atomic file rename into
+        // `books/` and before SQLite deleted the `sync_download_queue` row.
+        let (rel_path, digest, byte_len): (String, String, i64) = {
+            let conn = core.db.reader();
+            let rel: String = conn
+                .query_row(
+                    "SELECT file_path FROM books WHERE id = ?1",
+                    params![&imported.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let raw_sync_book: String = conn
+                .query_row(
+                    "SELECT record_json FROM sync_books WHERE id = ?1",
+                    params![&imported.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw_sync_book).unwrap();
+            let digest = parsed["file_ref"]["digest"].as_str().unwrap().to_string();
+            let byte_len = parsed["file_ref"]["byte_length"].as_i64().unwrap();
+            (rel, digest, byte_len)
+        };
+        let obj_key = ObjectKey::blob(
+            dest.library_id.clone(),
+            Sha256Digest::parse_canonical(&digest).unwrap(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        core.db
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO sync_download_queue
+                       (provider, account_id, library_id, book_id, asset_kind, digest,
+                        byte_length, media_type, object_key, status, attempt_count,
+                        next_retry_at, staged_rel_path, last_error, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'book_file', ?5, ?6, 'application/epub+zip', ?7,
+                             'in_progress', 1, NULL, NULL, NULL, ?8, ?8)",
+                    params![
+                        dest.provider,
+                        dest.account_id,
+                        dest.library_id.as_str(),
+                        &imported.id,
+                        digest,
+                        byte_len,
+                        obj_key.as_str(),
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let abs = core.db.resolve_path(&rel_path);
+        core.shutdown();
+        (imported.id, abs, bytes, dest)
+    };
+
+    // Reopen on a sync-disabled same-schema build (`controlsEnabled == false`):
+    let (_hd, core_disabled) = boot_disposable_core(&local_dir);
+    assert!(!core_disabled.sync_controller.is_controls_enabled());
+
+    // 1. Fast length-only list check stays conservative while the queue row exists.
+    let states = get_book_sync_states(&core_disabled, std::slice::from_ref(&book_id)).unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].book_availability, "disconnected");
+
+    // 2. Strict SHA-256 open honors exact verified local bytes AND preserves the queue row.
+    let open_ok = open_reading_session(&core_disabled, &book_id).unwrap();
+    assert!(
+        open_ok.opened && open_ok.book_availability == "ready",
+        "disabled build must open book whose bytes strictly verify despite retained queue row: {open_ok:?}"
+    );
+    let queue_after_ok = load_download_queue(&core_disabled.db, &dest).unwrap();
+    assert!(
+        queue_after_ok
+            .iter()
+            .any(|q| q.book_id == book_id && q.asset_kind == AssetKind::BookFile),
+        "disabled build must preserve retained download queue row"
+    );
+
+    // 3. Corrupt local bytes must still be refused as verification_failed.
+    let mut corrupt = orig_bytes.clone();
+    corrupt[0] ^= 0xFF;
+    fs::write(&book_abs_path, &corrupt).unwrap();
+    let open_corrupt = open_reading_session(&core_disabled, &book_id).unwrap();
+    assert!(
+        !open_corrupt.opened
+            && open_corrupt.book_availability == "failed"
+            && open_corrupt.error_code.as_deref() == Some("verification_failed"),
+        "corrupt bytes must still be refused on disabled build: {open_corrupt:?}"
+    );
+
+    // 4. Missing local bytes must still be refused as disconnected.
+    fs::remove_file(&book_abs_path).unwrap();
+    let open_missing = open_reading_session(&core_disabled, &book_id).unwrap();
+    assert!(
+        !open_missing.opened && open_missing.book_availability == "disconnected",
+        "missing bytes must still be refused as disconnected on disabled build: {open_missing:?}"
+    );
+    core_disabled.shutdown();
+}
+
+#[cfg(feature = "macos-nightly-icloud")]
+#[tokio::test]
+async fn nightly_unsigned_packaged_boot_stays_local_only_with_isolated_mcp_paths() {
+    let dir = TempDir::new().unwrap();
+    let core = boot_with_mcp_config_paths(
+        BootConfig {
+            app_data_base_dir: dir.path().join("appdata"),
+            log_dir: dir.path().join("logs"),
+            is_dev: false,
+            mcp_binary_path: dir.path().join("quill-mcp"),
+            pdfium_path: None,
+            dict_path: None,
+            expected_identity: Some(crate::paths::ExpectedBuildIdentity::active()),
+        },
+        Arc::new(RecordingHost::default()),
+        None,
+        None,
+    )
+    .expect("unsigned/unbundled nightly packaged boot should degrade safely to local-only");
+
+    assert!(!core.sync_controller.is_controls_enabled());
+    assert!(!core.sync_worker.is_active());
+
+    let status_val = dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+        .await
+        .unwrap();
+    assert_eq!(status_val["controlsEnabled"], json!(false));
+    assert_eq!(status_val["state"], json!("disabled"));
+    assert_eq!(status_val["disabledReason"], json!("pending_qualification"));
+    assert!(dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+        .await
+        .is_err());
+
+    let probe = crate::sync::icloud_probe::probe_icloud_container(false).await;
+    assert_eq!(
+        probe.status,
+        crate::sync::icloud_probe::IcloudProbeStatus::RefusedUnbundled
+    );
+    assert_eq!(probe.container_id, crate::paths::PROD_ICLOUD_CONTAINER_ID);
+
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn disconnect_succeeds_from_live_paused_account_mismatch_with_pending_edit() {
+    use crate::sync::capture::list_dirty_revisions;
+    use crate::sync::identity::{load_local_state, CaptureState};
+    use crate::sync::publish::DestinationStatus;
+
+    let tmp = TempDir::new().unwrap();
+    let local_dir = tmp.path().join("mac-local");
+    let cloud_root = tmp.path().join("icloud");
+    let container = SharedSimulatedIcloudContainer::new(cloud_root).unwrap();
+    let acct_a = SimulatedAccountToken::new("acct-a-disconnect", 801);
+    let acct_b = SimulatedAccountToken::new("acct-b-foreign", 802);
+
+    let (book_id, dest_a, docs_files_before) = {
+        let (_h, core) = boot_disposable_core(&local_dir);
+        let back = container.device_backend(Some(acct_a.clone()));
+        core.sync_controller
+            .inject_test_backend(Arc::clone(&back), Some(false));
+        core.sync_controller
+            .set_test_worker_config(Some(fast_worker_config()));
+
+        let epub = tmp.path().join("frankenstein.epub");
+        fs::write(&epub, make_valid_epub_bytes("Frankenstein")).unwrap();
+        let book = commands::books::import_book(&core, epub.to_string_lossy().into_owned())
+            .unwrap();
+
+        let chk: CheckIcloudResult = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let prev = chk.preview.expect("create preview");
+        let _conf: ConfirmSyncResult = serde_json::from_value(
+            dispatch(
+                Arc::clone(&core),
+                "library_sync_confirm",
+                &json!({
+                    "previewHandle": prev.preview_handle,
+                    "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        container.confirm_all_staged_uploads();
+        let st = sync_now_settled(Arc::clone(&core)).await;
+        assert_eq!(st.state, "up_to_date");
+        assert!(core.sync_worker.is_active());
+
+        let dest = load_active_destination(&core.db)
+            .unwrap()
+            .expect("active destination")
+            .destination;
+
+        // Swap the live synthetic account while the worker is STILL attached,
+        // triggering a live `paused_account_mismatch` transition.
+        back.set_account(Some(acct_b.clone()));
+        let _ = dispatch(Arc::clone(&core), "library_sync_sync_now", "{}").await;
+        let pause_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let st_now: LibrarySyncStatusSnapshot = serde_json::from_value(
+                dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if st_now.state == "paused_account_mismatch" {
+                break;
+            }
+            if std::time::Instant::now() >= pause_deadline {
+                panic!("worker did not pause on live account mismatch: {st_now:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let docs_before = count_files_under(&container.container_root().join("Documents"));
+
+        // Make a local edit while paused (simulating turning a page in Frankenstein).
+        commands::books::update_book_metadata(
+            &core,
+            book.id.clone(),
+            "Frankenstein (Paused Edit)".to_string(),
+            "Mary Shelley".to_string(),
+        )
+        .unwrap();
+
+        // Durable status MUST report the pending upload BEFORE disconnect.
+        let paused_st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(paused_st.state, "paused_account_mismatch");
+        assert!(
+            paused_st
+                .connected_library
+                .as_ref()
+                .is_some_and(|c| c.pending_uploads >= 1),
+            "paused status must report pending uploads: {paused_st:?}"
+        );
+        assert!(
+            paused_st
+                .paused_account_info
+                .as_ref()
+                .is_some_and(|p| p.pending_upload_count >= 1),
+            "paused_account_info must report pending uploads: {paused_st:?}"
+        );
+
+        // First Disconnect confirmation MUST succeed cleanly even while the
+        // worker held the pre-pause active token.
+        let disc: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_disconnect", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disc.state, "off");
+        assert!(disc.connected_library.is_none());
+        assert!(disc.paused_account_info.is_none());
+        assert!(!core.sync_worker.is_active());
+
+        // Destination is durably Disconnected, capture is Disconnected, consent
+        // cleared, local edit & dirty revision retained, remote files untouched.
+        let dest_row = load_destination(&core.db, &dest).unwrap().unwrap();
+        assert_eq!(dest_row.status, DestinationStatus::Disconnected);
+        assert!(!dest_row.is_active);
+        assert_eq!(
+            load_local_state(&core.db).unwrap().capture_state,
+            CaptureState::Disconnected
+        );
+        assert!(load_persisted_sync_consent(&core.secrets, &dest).is_none());
+        assert!(!list_dirty_revisions(&core.db).unwrap().is_empty());
+        assert_eq!(
+            commands::books::get_book(&core, book.id.clone())
+                .unwrap()
+                .title,
+            "Frankenstein (Paused Edit)"
+        );
+        assert_eq!(
+            count_files_under(&container.container_root().join("Documents")),
+            docs_before
+        );
+
+        core.shutdown();
+        (book.id, dest, docs_before)
+    };
+
+    // Restart after Disconnect: stays Off with zero auto-resume and zero cloud calls.
+    {
+        let (_h2, core2) = boot_disposable_core(&local_dir);
+        let back2 = container.device_backend(Some(acct_a.clone()));
+        core2
+            .sync_controller
+            .inject_test_backend(Arc::clone(&back2), Some(false));
+        core2
+            .sync_controller
+            .maybe_resume_confirmed_destination_async();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert_eq!(back2.gathering_calls(), 0);
+        assert!(!core2.sync_worker.is_active());
+        let st2: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core2), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st2.state, "off");
+        assert_eq!(
+            commands::books::get_book(&core2, book_id).unwrap().title,
+            "Frankenstein (Paused Edit)"
+        );
+        assert!(load_persisted_sync_consent(&core2.secrets, &dest_a).is_none());
+        assert_eq!(
+            count_files_under(&container.container_root().join("Documents")),
+            docs_files_before
+        );
+        core2.shutdown();
+    }
+}

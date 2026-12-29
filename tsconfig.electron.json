@@ -14,8 +14,10 @@
   },
   "include": [
     "electron.vite.config.ts",
+    "electron.vite.nightly-mac.config.ts",
     "electron.vite.sync-test.config.ts",
     "electron-builder.ts",
+    "electron-builder.nightly-mac.ts",
     "electron-builder.sync-test.ts",
     "electron/**/*.ts"
   ]

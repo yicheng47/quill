@@ -17,7 +17,8 @@ mod tests;
 
 pub(crate) use durable::{
     check_not_aborted, compute_state_fingerprint, delete_staged_rows_in_tx,
-    detect_relayed_writer_fork, ensure_no_live_unsuperseded_abandoned_manifest,
+    detect_relayed_writer_fork, disconnect_paused_destination,
+    ensure_no_live_unsuperseded_abandoned_manifest,
     ensure_publication_schema_ready_on, is_exact_staged_manifest_in_flight,
     load_active_destination_on, load_staged_generation_summary_on,
     load_writer_confirmed_ceiling_and_abandoned_on,

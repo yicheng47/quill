@@ -8,6 +8,8 @@ authors.workspace = true
 default = []
 # Forward opt-in isolated signed macOS two-Mac sync test app identity.
 macos-sync-test-app = ["quill-core/macos-sync-test-app"]
+# Forward narrowly scoped signed regular macOS Nightly opt-in.
+macos-nightly-icloud = ["quill-core/macos-nightly-icloud"]
 
 [[bin]]
 name = "quill-mcp"

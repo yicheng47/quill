@@ -1300,4 +1300,155 @@ describe("LibrarySyncSettings", () => {
     expect(attention.textContent).toContain("仅保留当前已连接的书库");
     expect(attention.textContent).toContain("重试");
   });
+
+  it("refreshes stale parent-managed paused status on mount, focus, and before opening Disconnect dialog", async () => {
+    const makePaused = (pendingUploads: number): LibrarySyncStatusSnapshot =>
+      baseStatus({
+        state: "paused_account_mismatch",
+        errorCode: "account_mismatch",
+        connectedLibrary: {
+          libraryId: "lib-a41c451f56ed",
+          displayCode: "1F56ED",
+          lastVerifiedSyncAt: Date.now() - 60_000,
+          pendingUploads,
+          pendingDownloads: 0,
+          pendingCoverDownloads: 0,
+          failedDownloads: [],
+          totalBooks: 2,
+          availableOfflineBooks: 2,
+          siblingLibraries: [],
+        },
+        pausedAccountInfo: {
+          libraryId: "lib-a41c451f56ed",
+          displayCode: "1F56ED",
+          pendingUploadCount: pendingUploads,
+          hasUnresolvedStage: false,
+          reason: "account_changed",
+          requiresFreshSetup: false,
+        },
+      });
+
+    let livePending = 1;
+    const onStatusChange = vi.fn();
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "library_sync_get_status") {
+        return makePaused(livePending);
+      }
+      if (cmd === "library_sync_disconnect") {
+        return baseStatus({ state: "off" });
+      }
+      return null;
+    });
+
+    // Mount with STALE parent-managed initialStatus (pendingUploads: 0) while SQLite already has 1 dirty edit.
+    await act(async () => {
+      await i18n.changeLanguage("en");
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={makePaused(0)}
+          onStatusChange={onStatusChange}
+        />,
+      );
+    });
+    await flush();
+
+    // Mount refresh updates Pending transfers and attention banner without needing a backend push event.
+    expect(container.textContent).toContain("1 upload waiting");
+    expect(onStatusChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectedLibrary: expect.objectContaining({ pendingUploads: 1 }),
+      }),
+    );
+
+    // Another edit occurs while Settings remains mounted; window focus refreshes local counts.
+    livePending = 2;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    expect(container.textContent).toContain("2 uploads waiting");
+
+    // Another edit occurs before clicking Disconnect…; awaiting local refresh before opening dialog shows fresh warning.
+    livePending = 3;
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-disconnect-open-btn"]')!
+        .click();
+    });
+    await flush();
+    const dialog = document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain("Uploads haven't finished yet (3 waiting)");
+
+    // Close dialog, test the primary `requiresFreshSetup` Disconnect button with fresh pending work
+    // and with a rejected local status read (must fail closed to error banner, never open dialog with stale counts).
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')).toBeNull();
+
+    const makeReapprovalPaused = (pendingUploads: number): LibrarySyncStatusSnapshot => {
+      const base = makePaused(pendingUploads);
+      return {
+        ...base,
+        pausedAccountInfo: {
+          ...base.pausedAccountInfo!,
+          requiresFreshSetup: true,
+        },
+      };
+    };
+
+    let reapprovalPending = 4;
+    let rejectNextStatusRead = false;
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "library_sync_get_status") {
+        if (rejectNextStatusRead) {
+          throw new Error("sync_error:recovery_failed");
+        }
+        return makeReapprovalPaused(reapprovalPending);
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={makeReapprovalPaused(0)}
+          onStatusChange={onStatusChange}
+        />,
+      );
+    });
+    await flush();
+
+    // Primary reapproval Disconnect button refreshes before opening and reflects fresh pending work (5 waiting).
+    reapprovalPending = 5;
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-reapproval-disconnect-btn"]')!
+        .click();
+    });
+    await flush();
+    const reapprovalDialog = document.body.querySelector(
+      '[data-testid="library-sync-disconnect-dialog"]',
+    )!;
+    expect(reapprovalDialog).not.toBeNull();
+    expect(reapprovalDialog.textContent).toContain("Uploads haven't finished yet (5 waiting)");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+
+    // Rejected local status read must NOT open Disconnect modal with stale counts and must show error banner.
+    rejectNextStatusRead = true;
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-reapproval-disconnect-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-error-banner"]')).not.toBeNull();
+  });
 });

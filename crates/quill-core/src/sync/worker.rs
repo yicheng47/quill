@@ -39,9 +39,9 @@ use crate::sync::icloud::{
     IcloudObserverHandle, IcloudProvider, IcloudSystemBackend, ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::publish::{
-    disconnect_destination, load_destination, pause_binding_for_account_change, BindingToken,
-    DestinationStatus, DurablePublishError, PublishCycleOutcome, PublicationRuntimeMode,
-    SyncObjectProvider,
+    disconnect_destination, disconnect_paused_destination, load_destination,
+    pause_binding_for_account_change, BindingToken, DestinationStatus, DurablePublishError,
+    PublishCycleOutcome, PublicationRuntimeMode, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     reconcile, AffectedIds, ReconcileError, ReconcileOptions, ReconcileReport, ReconcileTrigger,
@@ -1435,24 +1435,37 @@ impl SyncWorker {
                 let outcome = match disconnect_destination(&db_clone, &token_clone) {
                     Ok(()) => Ok(()),
                     Err(DurablePublishError::StaleBinding { .. }) => {
-                        // Only succeed when SQLite durably confirms this exact
-                        // destination is Disconnected (never swallow lookup
-                        // errors or supersession by a newer active epoch!).
-                        match load_destination(&db_clone, &token_clone.destination) {
-                            Ok(Some(row))
-                                if !row.is_active
-                                    && row.status == DestinationStatus::Disconnected =>
-                            {
-                                Ok(())
+                        // Also allow disconnecting this exact destination when
+                        // the worker already paused it (`PausedAccountMismatch`
+                        // or `PausedUnsupported`) with no active supersession,
+                        // or when SQLite durably confirms it is already
+                        // `Disconnected` (never swallowing lookup errors or
+                        // supersession by a newer active epoch!).
+                        match disconnect_paused_destination(&db_clone, &token_clone) {
+                            Ok(()) => Ok(()),
+                            Err(DurablePublishError::StaleBinding { .. }) => {
+                                match load_destination(&db_clone, &token_clone.destination) {
+                                    Ok(Some(row))
+                                        if !row.is_active
+                                            && row.status == DestinationStatus::Disconnected =>
+                                    {
+                                        Ok(())
+                                    }
+                                    Ok(Some(_)) => Err(IcloudError::DurableState {
+                                        code: "disconnect_superseded_or_still_active".to_string(),
+                                    }),
+                                    Ok(None) => Err(IcloudError::DurableState {
+                                        code: "destination_not_found".to_string(),
+                                    }),
+                                    Err(lookup_err) => Err(IcloudError::DurableState {
+                                        code: super::icloud::sanitize_detail(
+                                            &lookup_err.to_string(),
+                                        ),
+                                    }),
+                                }
                             }
-                            Ok(Some(_)) => Err(IcloudError::DurableState {
-                                code: "disconnect_superseded_or_still_active".to_string(),
-                            }),
-                            Ok(None) => Err(IcloudError::DurableState {
-                                code: "destination_not_found".to_string(),
-                            }),
-                            Err(lookup_err) => Err(IcloudError::DurableState {
-                                code: super::icloud::sanitize_detail(&lookup_err.to_string()),
+                            Err(other) => Err(IcloudError::DurableState {
+                                code: super::icloud::sanitize_detail(&other.to_string()),
                             }),
                         }
                     }

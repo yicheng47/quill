@@ -1,4 +1,4 @@
-export type PackBuildVariant = "standard" | "macos_sync_test";
+export type PackBuildVariant = "standard" | "macos_nightly_icloud" | "macos_sync_test";
 
 export interface ProvisioningProfilePolicy {
   readonly variant: PackBuildVariant;
@@ -17,8 +17,13 @@ export interface ProvisioningProfileMetadata {
 }
 
 export const STANDARD_BINARY_IDENTITY_MARKER: string;
+export const NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER: string;
 export const SYNC_TEST_BINARY_IDENTITY_MARKER: string;
+export const STANDARD_MAIN_BUNDLE_MARKER: string;
+export const NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER: string;
+export const SYNC_TEST_MAIN_BUNDLE_MARKER: string;
 export const STANDARD_PROFILE_POLICY: ProvisioningProfilePolicy;
+export const MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY: ProvisioningProfilePolicy;
 export const SYNC_TEST_PROFILE_POLICY: ProvisioningProfilePolicy;
 
 export function assertBinaryBuildVariant(

@@ -4,6 +4,7 @@ import type { AfterPackContext } from "electron-builder";
 import { Arch } from "electron-builder";
 import { assertBinaryArch, type BinaryArch } from "../../scripts/binary-arch.mjs";
 import {
+  MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY,
   SYNC_TEST_PROFILE_POLICY,
   assertBinaryBuildVariant,
   assertMainBundleContentVariant,
@@ -67,6 +68,72 @@ export function resolveMacSigningConfig(
     entitlements: MAC_BASE_ENTITLEMENTS_PATH,
     entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
     useIcloudEntitlements: false,
+  };
+}
+
+/**
+ * Signing configuration for the regular signed macOS Nightly iCloud build
+ * (`com.wycstudios.quill` / `iCloud.com.wycstudios.quill`).
+ *
+ * Refuses unsigned packaging and missing/symlinked/invalid provisioning
+ * profiles by default so CI can never silently emit an unsigned Nightly.
+ * Only permits an unsigned base-entitlements fallback when BOTH signing is
+ * explicitly disabled AND `allowUnsignedDebugPack` (`QUILL_PACK_ALLOW_DEBUG=1`)
+ * is set for local secret-free `--dir` smoke checks.
+ */
+export function resolveMacNightlySigningConfig(
+  projectDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    platform?: NodeJS.Platform;
+    allowUnsignedDebugPack?: boolean;
+    validateProfile?: (profilePath: string) => void;
+  } = {},
+): MacSigningConfig {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") {
+    throw new Error("Quill Mac Nightly iCloud signing is supported on macOS only");
+  }
+  if (isMacSigningDisabled(env)) {
+    if (options.allowUnsignedDebugPack) {
+      return {
+        entitlements: MAC_BASE_ENTITLEMENTS_PATH,
+        entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+        useIcloudEntitlements: false,
+      };
+    }
+    throw new Error(
+      "Quill Mac Nightly iCloud packaging requires Developer ID signing (unsigned packaging is refused)",
+    );
+  }
+
+  const profileAbsPath = path.resolve(projectDir, PROVISIONING_PROFILE_PATH);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(profileAbsPath);
+  } catch {
+    throw new Error(
+      `Missing staged provisioning profile for Mac Nightly at ${PROVISIONING_PROFILE_PATH}`,
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) {
+    throw new Error(
+      `Invalid staged provisioning profile for Mac Nightly at ${PROVISIONING_PROFILE_PATH}`,
+    );
+  }
+
+  const validator =
+    options.validateProfile ??
+    ((p: string) => {
+      validateProvisioningProfileFile(p, MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY);
+    });
+  validator(profileAbsPath);
+
+  return {
+    entitlements: MAC_ICLOUD_ENTITLEMENTS_PATH,
+    entitlementsInherit: MAC_INHERIT_ENTITLEMENTS_PATH,
+    provisioningProfile: PROVISIONING_PROFILE_PATH,
+    useIcloudEntitlements: true,
   };
 }
 
@@ -139,6 +206,10 @@ export interface NativeBundleSources {
   mcpBinary: string;
   pdfiumLib: string;
   dictDb: string;
+}
+
+export function isStrictNightlyVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+-nightly\.\d{12}$/.test(version);
 }
 
 /**
@@ -322,6 +393,79 @@ export function resolveNativeBundleSources(
 }
 
 /**
+ * Resolve native artifacts strictly from the isolated `out-nightly-mac/native/<target>/`
+ * staging area for signed regular Mac Nightly builds (arm64 and x64). Never falls
+ * back to `out/native/`, `crates/quill-node/index.node`, or `target/{debug,release}`
+ * so stale standard or sync-test artifacts can never enter Mac Nightly.
+ */
+export function resolveNightlyMacNativeBundleSources(
+  projectDir: string,
+  electronPlatformName: string,
+  arch: Arch | "arm64" | "x64",
+  options: {
+    allowDebugFallback?: boolean;
+    envRustTarget?: string;
+  } = {},
+): NativeBundleSources {
+  if (electronPlatformName !== "darwin") {
+    throw new Error(
+      `Quill Mac Nightly iCloud packaging is macOS-only (got ${electronPlatformName})`,
+    );
+  }
+  const spec = resolvePackagingTarget(electronPlatformName, arch, options.envRustTarget);
+  const nativeStageDir = path.join(projectDir, "out-nightly-mac", "native", spec.rustTarget);
+
+  const nodeAddon = path.join(nativeStageDir, "index.node");
+  if (!fs.existsSync(nodeAddon)) {
+    throw new Error(
+      `Missing isolated Mac Nightly quill-node addon at ${nodeAddon}`,
+    );
+  }
+  assertBinaryArch(nodeAddon, spec.expectedBinaryArch);
+  assertBinaryBuildVariant(nodeAddon, "macos_nightly_icloud");
+
+  const mcpBinary = path.join(nativeStageDir, spec.mcpBinaryName);
+  if (!fs.existsSync(mcpBinary)) {
+    throw new Error(
+      `Missing isolated Mac Nightly quill-mcp binary at ${mcpBinary}`,
+    );
+  }
+  assertBinaryArch(mcpBinary, spec.expectedBinaryArch);
+  assertBinaryBuildVariant(mcpBinary, "macos_nightly_icloud");
+
+  const pdfiumLib = path.join(projectDir, spec.pdfiumRelativePath);
+  if (!fs.existsSync(pdfiumLib)) {
+    throw new Error(
+      `Missing target-arch pdfium library for ${spec.rustTarget} at ${pdfiumLib}`,
+    );
+  }
+  assertBinaryArch(pdfiumLib, spec.expectedBinaryArch);
+
+  const dictCandidates = [
+    path.join(projectDir, "crates", "quill-core", "resources", "dict.db"),
+  ];
+  if (options.allowDebugFallback) {
+    dictCandidates.push(
+      path.join(projectDir, "crates", "quill-core", "resources", "dict-test.db"),
+    );
+  }
+  const dictDb = firstExisting(dictCandidates);
+  if (!dictDb) {
+    throw new Error(
+      `Missing built-in dictionary database (checked ${dictCandidates.join(", ")})`,
+    );
+  }
+
+  return {
+    spec,
+    nodeAddon,
+    mcpBinary,
+    pdfiumLib,
+    dictDb,
+  };
+}
+
+/**
  * Resolve native artifacts strictly from the isolated `out-sync-test/native/<target>/`
  * staging area. Never falls back to ordinary `crates/quill-node/index.node`,
  * `out/native/`, or `target/{debug,release}` so stale ordinary or debug artifacts
@@ -428,6 +572,33 @@ export async function stageNativeResourcesIntoPack(context: AfterPackContext): P
       envRustTarget: process.env.QUILL_RUST_TARGET,
       cargoTargetDir: process.env.CARGO_TARGET_DIR,
       verifyBuildVariant: "standard",
+    },
+  );
+  copyStagedNativeResources(resourcesDir, sources);
+}
+
+export async function stageNightlyMacNativeResourcesIntoPack(
+  context: AfterPackContext,
+): Promise<void> {
+  const projectDir = context.packager.projectDir;
+  const mainEntry = path.join(projectDir, "out-nightly-mac", "main", "index.js");
+  if (!fs.existsSync(mainEntry)) {
+    throw new Error(`Missing Mac Nightly Electron main bundle at ${mainEntry}`);
+  }
+  assertMainBundleContentVariant(
+    fs.readFileSync(mainEntry, "utf8"),
+    "macos_nightly_icloud",
+    mainEntry,
+  );
+
+  const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
+  const sources = resolveNightlyMacNativeBundleSources(
+    projectDir,
+    context.electronPlatformName,
+    context.arch,
+    {
+      allowDebugFallback: process.env.QUILL_PACK_ALLOW_DEBUG === "1",
+      envRustTarget: process.env.QUILL_RUST_TARGET,
     },
   );
   copyStagedNativeResources(resourcesDir, sources);

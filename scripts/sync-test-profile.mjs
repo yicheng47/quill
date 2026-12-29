@@ -8,11 +8,31 @@ import path from "node:path";
 export const STANDARD_BINARY_IDENTITY_MARKER =
   "QUILL_BUILD_IDENTITY_V1:variant=standard;bundle_id=com.wycstudios.quill;container_id=iCloud.com.wycstudios.quill";
 
+export const NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER =
+  "QUILL_BUILD_IDENTITY_V1:variant=macos_nightly_icloud;bundle_id=com.wycstudios.quill;container_id=iCloud.com.wycstudios.quill";
+
 export const SYNC_TEST_BINARY_IDENTITY_MARKER =
   "QUILL_BUILD_IDENTITY_V1:variant=macos_sync_test;bundle_id=com.wycstudios.quill.test;container_id=iCloud.com.wycstudios.quill.test";
 
+export const STANDARD_MAIN_BUNDLE_MARKER =
+  "QUILL_MAIN_BUNDLE_V1:variant=standard;bundle_id=com.wycstudios.quill";
+
+export const NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER =
+  "QUILL_MAIN_BUNDLE_V1:variant=macos_nightly_icloud;bundle_id=com.wycstudios.quill";
+
+export const SYNC_TEST_MAIN_BUNDLE_MARKER =
+  "QUILL_MAIN_BUNDLE_V1:variant=macos_sync_test;bundle_id=com.wycstudios.quill.test";
+
 export const STANDARD_PROFILE_POLICY = Object.freeze({
   variant: "standard",
+  productName: "Quill",
+  bundleId: "com.wycstudios.quill",
+  teamId: "49B2V2W538",
+  icloudContainerId: "iCloud.com.wycstudios.quill",
+});
+
+export const MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY = Object.freeze({
+  variant: "macos_nightly_icloud",
   productName: "Quill",
   bundleId: "com.wycstudios.quill",
   teamId: "49B2V2W538",
@@ -38,28 +58,26 @@ function arraysEqual(a, b) {
   return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+const BINARY_MARKERS_BY_VARIANT = Object.freeze({
+  standard: STANDARD_BINARY_IDENTITY_MARKER,
+  macos_nightly_icloud: NIGHTLY_ICLOUD_BINARY_IDENTITY_MARKER,
+  macos_sync_test: SYNC_TEST_BINARY_IDENTITY_MARKER,
+});
+
 export function assertBinaryBuildVariant(binaryPath, expectedVariant) {
-  if (expectedVariant !== "standard" && expectedVariant !== "macos_sync_test") {
+  if (!Object.prototype.hasOwnProperty.call(BINARY_MARKERS_BY_VARIANT, expectedVariant)) {
     throw new Error(`Unsupported build variant: ${expectedVariant}`);
   }
   const bytes = fs.readFileSync(binaryPath);
-  const expectedMarker = Buffer.from(
-    expectedVariant === "macos_sync_test"
-      ? SYNC_TEST_BINARY_IDENTITY_MARKER
-      : STANDARD_BINARY_IDENTITY_MARKER,
-    "utf8",
-  );
-  const forbiddenMarker = Buffer.from(
-    expectedVariant === "macos_sync_test"
-      ? STANDARD_BINARY_IDENTITY_MARKER
-      : SYNC_TEST_BINARY_IDENTITY_MARKER,
-    "utf8",
-  );
+  const expectedMarker = Buffer.from(BINARY_MARKERS_BY_VARIANT[expectedVariant], "utf8");
 
-  if (bytes.includes(forbiddenMarker)) {
-    throw new Error(
-      `Binary build-variant cross-contamination in ${binaryPath}: found forbidden marker for opposite variant`,
-    );
+  for (const [otherVariant, marker] of Object.entries(BINARY_MARKERS_BY_VARIANT)) {
+    if (otherVariant === expectedVariant) continue;
+    if (bytes.includes(Buffer.from(marker, "utf8"))) {
+      throw new Error(
+        `Binary build-variant cross-contamination in ${binaryPath}: found forbidden marker for ${otherVariant} (expected ${expectedVariant})`,
+      );
+    }
   }
   if (!bytes.includes(expectedMarker)) {
     throw new Error(
@@ -70,6 +88,11 @@ export function assertBinaryBuildVariant(binaryPath, expectedVariant) {
 
 export function assertMainBundleContentVariant(content, expectedVariant, label = "out/main/index.js") {
   if (expectedVariant === "macos_sync_test") {
+    for (const forbidden of [STANDARD_MAIN_BUNDLE_MARKER, NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER]) {
+      if (content.includes(forbidden)) {
+        throw new Error(`${label} unexpectedly contains non-sync-test main bundle marker`);
+      }
+    }
     for (const required of [
       "macos_sync_test",
       "com.wycstudios.quill.test",
@@ -83,15 +106,50 @@ export function assertMainBundleContentVariant(content, expectedVariant, label =
     return;
   }
 
-  if (expectedVariant === "standard") {
+  if (expectedVariant === "macos_nightly_icloud") {
     for (const forbidden of [
+      STANDARD_MAIN_BUNDLE_MARKER,
+      SYNC_TEST_MAIN_BUNDLE_MARKER,
       "__QUILL_APP_VARIANT__:\"macos_sync_test\"",
       "variant:\"macos_sync_test\"",
       "variant: \"macos_sync_test\"",
+      "__QUILL_APP_VARIANT__:\"standard\"",
+      "variant:\"standard\"",
+      "variant: \"standard\"",
     ]) {
       if (content.includes(forbidden)) {
-        throw new Error(`${label} unexpectedly appears compiled for macos_sync_test`);
+        throw new Error(`${label} unexpectedly contains mismatched variant token "${forbidden}"`);
       }
+    }
+    for (const required of [
+      NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER,
+      "com.wycstudios.quill",
+      "iCloud.com.wycstudios.quill",
+    ]) {
+      if (!content.includes(required)) {
+        throw new Error(`${label} missing expected macos_nightly_icloud identity token "${required}"`);
+      }
+    }
+    return;
+  }
+
+  if (expectedVariant === "standard") {
+    for (const forbidden of [
+      SYNC_TEST_MAIN_BUNDLE_MARKER,
+      NIGHTLY_ICLOUD_MAIN_BUNDLE_MARKER,
+      "__QUILL_APP_VARIANT__:\"macos_sync_test\"",
+      "variant:\"macos_sync_test\"",
+      "variant: \"macos_sync_test\"",
+      "__QUILL_APP_VARIANT__:\"macos_nightly_icloud\"",
+      "variant:\"macos_nightly_icloud\"",
+      "variant: \"macos_nightly_icloud\"",
+    ]) {
+      if (content.includes(forbidden)) {
+        throw new Error(`${label} unexpectedly appears compiled for non-standard variant (${forbidden})`);
+      }
+    }
+    if (content.includes("QUILL_MAIN_BUNDLE_V1:") && !content.includes(STANDARD_MAIN_BUNDLE_MARKER)) {
+      throw new Error(`${label} missing expected standard main bundle marker`);
     }
     // In electron-vite production builds, the compiled define replaces
     // `__QUILL_APP_VARIANT__` with `"standard"` and dead-code-eliminates the
@@ -181,6 +239,15 @@ export function validateProvisioningProfileMetadata(meta, policy, now = new Date
       ubiquityList.includes("iCloud.com.wycstudios.quill")
     ) {
       throw new Error("Sync-test provisioning profile must never authorize the production container");
+    }
+  } else {
+    const icloudList = ent["com.apple.developer.icloud-container-identifiers"];
+    const ubiquityList = ent["com.apple.developer.ubiquity-container-identifiers"];
+    if (
+      icloudList.includes("iCloud.com.wycstudios.quill.test") ||
+      ubiquityList.includes("iCloud.com.wycstudios.quill.test")
+    ) {
+      throw new Error("Standard/Nightly provisioning profile must never authorize the sync-test container");
     }
   }
 }
@@ -348,7 +415,12 @@ export function verifySignedMacBundle({
   variant = "standard",
   sourceProfilePath,
 }) {
-  const policy = variant === "macos_sync_test" ? SYNC_TEST_PROFILE_POLICY : STANDARD_PROFILE_POLICY;
+  const policy =
+    variant === "macos_sync_test"
+      ? SYNC_TEST_PROFILE_POLICY
+      : variant === "macos_nightly_icloud"
+        ? MACOS_NIGHTLY_ICLOUD_PROFILE_POLICY
+        : STANDARD_PROFILE_POLICY;
 
   execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appDir], {
     stdio: ["ignore", "ignore", "pipe"],

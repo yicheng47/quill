@@ -981,7 +981,18 @@ impl LibrarySyncController {
                 }
                 SyncBackend::Unsupported
             }
-            #[cfg(not(feature = "macos-sync-test-app"))]
+            #[cfg(feature = "macos-nightly-icloud")]
+            {
+                if !is_dev
+                    && crate::sync::icloud::native_macos::is_signed_and_entitled_mac_app()
+                {
+                    return SyncBackend::MacOs(Arc::new(
+                        crate::sync::icloud::native_macos::MacOsIcloudBackend::new(),
+                    ));
+                }
+                SyncBackend::Unsupported
+            }
+            #[cfg(not(any(feature = "macos-sync-test-app", feature = "macos-nightly-icloud")))]
             {
                 #[cfg(feature = "sync-local-test-backend")]
                 {

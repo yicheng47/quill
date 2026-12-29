@@ -8,6 +8,15 @@ compile_error!("Cargo feature `macos-sync-test-app` is macOS-only");
 #[cfg(all(feature = "macos-sync-test-app", feature = "sync-local-test-backend"))]
 compile_error!("Cargo features `macos-sync-test-app` and `sync-local-test-backend` are mutually exclusive");
 
+#[cfg(all(feature = "macos-nightly-icloud", not(target_os = "macos")))]
+compile_error!("Cargo feature `macos-nightly-icloud` is macOS-only");
+
+#[cfg(all(feature = "macos-nightly-icloud", feature = "macos-sync-test-app"))]
+compile_error!("Cargo features `macos-nightly-icloud` and `macos-sync-test-app` are mutually exclusive");
+
+#[cfg(all(feature = "macos-nightly-icloud", feature = "sync-local-test-backend"))]
+compile_error!("Cargo features `macos-nightly-icloud` and `sync-local-test-backend` are mutually exclusive");
+
 pub const PROD_IDENTIFIER: &str = "com.wycstudios.quill";
 pub const DEV_IDENTIFIER: &str = "com.wycstudios.quill-dev";
 pub const SYNC_TEST_IDENTIFIER: &str = "com.wycstudios.quill.test";
@@ -20,6 +29,7 @@ pub const APPLE_TEAM_ID: &str = "49B2V2W538";
 pub const PROD_PRODUCT_NAME: &str = "Quill";
 pub const SYNC_TEST_PRODUCT_NAME: &str = "Quill Sync Test";
 pub const STANDARD_BUILD_VARIANT: &str = "standard";
+pub const NIGHTLY_ICLOUD_BUILD_VARIANT: &str = "macos_nightly_icloud";
 pub const SYNC_TEST_BUILD_VARIANT: &str = "macos_sync_test";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,9 +43,10 @@ pub struct BuildIdentity {
     pub team_id: &'static str,
     pub application_identifier: &'static str,
     pub is_sync_test_app: bool,
+    pub is_nightly_icloud: bool,
 }
 
-#[cfg(not(feature = "macos-sync-test-app"))]
+#[cfg(not(any(feature = "macos-sync-test-app", feature = "macos-nightly-icloud")))]
 pub const ACTIVE_BUILD_IDENTITY: BuildIdentity = BuildIdentity {
     variant: STANDARD_BUILD_VARIANT,
     product_name: PROD_PRODUCT_NAME,
@@ -45,6 +56,20 @@ pub const ACTIVE_BUILD_IDENTITY: BuildIdentity = BuildIdentity {
     team_id: APPLE_TEAM_ID,
     application_identifier: "49B2V2W538.com.wycstudios.quill",
     is_sync_test_app: false,
+    is_nightly_icloud: false,
+};
+
+#[cfg(feature = "macos-nightly-icloud")]
+pub const ACTIVE_BUILD_IDENTITY: BuildIdentity = BuildIdentity {
+    variant: NIGHTLY_ICLOUD_BUILD_VARIANT,
+    product_name: PROD_PRODUCT_NAME,
+    bundle_id: PROD_IDENTIFIER,
+    dev_bundle_id: DEV_IDENTIFIER,
+    icloud_container_id: PROD_ICLOUD_CONTAINER_ID,
+    team_id: APPLE_TEAM_ID,
+    application_identifier: "49B2V2W538.com.wycstudios.quill",
+    is_sync_test_app: false,
+    is_nightly_icloud: true,
 };
 
 #[cfg(feature = "macos-sync-test-app")]
@@ -57,12 +82,18 @@ pub const ACTIVE_BUILD_IDENTITY: BuildIdentity = BuildIdentity {
     team_id: APPLE_TEAM_ID,
     application_identifier: "49B2V2W538.com.wycstudios.quill.test",
     is_sync_test_app: true,
+    is_nightly_icloud: false,
 };
 
-#[cfg(not(feature = "macos-sync-test-app"))]
+#[cfg(not(any(feature = "macos-sync-test-app", feature = "macos-nightly-icloud")))]
 #[used]
 static QUILL_BUILD_IDENTITY_MARKER: &[u8] =
     b"QUILL_BUILD_IDENTITY_V1:variant=standard;bundle_id=com.wycstudios.quill;container_id=iCloud.com.wycstudios.quill\0";
+
+#[cfg(feature = "macos-nightly-icloud")]
+#[used]
+static QUILL_BUILD_IDENTITY_MARKER: &[u8] =
+    b"QUILL_BUILD_IDENTITY_V1:variant=macos_nightly_icloud;bundle_id=com.wycstudios.quill;container_id=iCloud.com.wycstudios.quill\0";
 
 #[cfg(feature = "macos-sync-test-app")]
 #[used]
@@ -119,6 +150,12 @@ pub fn validate_expected_build_identity(expected: &ExpectedBuildIdentity) -> Res
             || expected.icloud_container_id == PROD_ICLOUD_CONTAINER_ID)
     {
         return Err("sync test build refused production identity".to_string());
+    }
+    if !ACTIVE_BUILD_IDENTITY.is_sync_test_app
+        && (expected.bundle_id == SYNC_TEST_IDENTIFIER
+            || expected.icloud_container_id == SYNC_TEST_ICLOUD_CONTAINER_ID)
+    {
+        return Err("standard/nightly build refused sync test identity".to_string());
     }
     Ok(())
 }
@@ -367,7 +404,7 @@ mod tests {
     #[test]
     fn active_build_identity_matches_compile_time_variant() {
         let marker = std::str::from_utf8(build_identity_marker()).unwrap();
-        #[cfg(not(feature = "macos-sync-test-app"))]
+        #[cfg(not(any(feature = "macos-sync-test-app", feature = "macos-nightly-icloud")))]
         {
             assert_eq!(ACTIVE_BUILD_IDENTITY.variant, STANDARD_BUILD_VARIANT);
             assert_eq!(ACTIVE_BUILD_IDENTITY.product_name, PROD_PRODUCT_NAME);
@@ -379,8 +416,33 @@ mod tests {
             );
             const {
                 assert!(!ACTIVE_BUILD_IDENTITY.is_sync_test_app);
+                assert!(!ACTIVE_BUILD_IDENTITY.is_nightly_icloud);
             }
             assert!(marker.contains("variant=standard;"));
+            assert!(!marker.contains("macos_sync_test"));
+            assert!(!marker.contains("macos_nightly_icloud"));
+        }
+        #[cfg(feature = "macos-nightly-icloud")]
+        {
+            assert_eq!(ACTIVE_BUILD_IDENTITY.variant, NIGHTLY_ICLOUD_BUILD_VARIANT);
+            assert_eq!(ACTIVE_BUILD_IDENTITY.product_name, PROD_PRODUCT_NAME);
+            assert_eq!(ACTIVE_BUILD_IDENTITY.bundle_id, PROD_IDENTIFIER);
+            assert_eq!(ACTIVE_BUILD_IDENTITY.dev_bundle_id, DEV_IDENTIFIER);
+            assert_eq!(
+                ACTIVE_BUILD_IDENTITY.icloud_container_id,
+                PROD_ICLOUD_CONTAINER_ID
+            );
+            const {
+                assert!(!ACTIVE_BUILD_IDENTITY.is_sync_test_app);
+                assert!(ACTIVE_BUILD_IDENTITY.is_nightly_icloud);
+            }
+            assert_ne!(ACTIVE_BUILD_IDENTITY.bundle_id, SYNC_TEST_IDENTIFIER);
+            assert_ne!(
+                ACTIVE_BUILD_IDENTITY.icloud_container_id,
+                SYNC_TEST_ICLOUD_CONTAINER_ID
+            );
+            assert!(marker.contains("variant=macos_nightly_icloud;"));
+            assert!(!marker.contains("variant=standard;"));
             assert!(!marker.contains("macos_sync_test"));
         }
         #[cfg(feature = "macos-sync-test-app")]
@@ -398,6 +460,7 @@ mod tests {
             );
             const {
                 assert!(ACTIVE_BUILD_IDENTITY.is_sync_test_app);
+                assert!(!ACTIVE_BUILD_IDENTITY.is_nightly_icloud);
             }
             assert_ne!(ACTIVE_BUILD_IDENTITY.bundle_id, PROD_IDENTIFIER);
             assert_ne!(
@@ -406,6 +469,7 @@ mod tests {
             );
             assert!(marker.contains("variant=macos_sync_test;"));
             assert!(!marker.contains("variant=standard;"));
+            assert!(!marker.contains("macos_nightly_icloud"));
         }
     }
 
@@ -413,15 +477,20 @@ mod tests {
     fn expected_build_identity_rejects_cross_variant_mismatches() {
         assert!(validate_expected_build_identity(&ExpectedBuildIdentity::active()).is_ok());
 
-        let wrong_variant = ExpectedBuildIdentity {
-            variant: if ACTIVE_BUILD_IDENTITY.is_sync_test_app {
-                STANDARD_BUILD_VARIANT.to_string()
-            } else {
-                SYNC_TEST_BUILD_VARIANT.to_string()
-            },
-            ..ExpectedBuildIdentity::active()
-        };
-        assert!(validate_expected_build_identity(&wrong_variant).is_err());
+        for other_variant in [
+            STANDARD_BUILD_VARIANT,
+            NIGHTLY_ICLOUD_BUILD_VARIANT,
+            SYNC_TEST_BUILD_VARIANT,
+        ] {
+            if other_variant == ACTIVE_BUILD_IDENTITY.variant {
+                continue;
+            }
+            let wrong_variant = ExpectedBuildIdentity {
+                variant: other_variant.to_string(),
+                ..ExpectedBuildIdentity::active()
+            };
+            assert!(validate_expected_build_identity(&wrong_variant).is_err());
+        }
 
         let wrong_bundle = ExpectedBuildIdentity {
             bundle_id: if ACTIVE_BUILD_IDENTITY.is_sync_test_app {
