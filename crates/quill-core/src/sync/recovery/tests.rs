@@ -1674,7 +1674,7 @@ fn missing_delayed_competing_baselines_subsequent_writes_and_pruning_immunity() 
     let sibling_lib = LibraryId::parse("lib-sibling").unwrap();
     let sibling_blob = ObjectKey::blob(sibling_lib.clone(), Sha256Digest::from_bytes(b"sibling"));
     provider
-        .inject_remote_object(sibling_blob, b"sibling".to_vec())
+        .inject_remote_object(sibling_blob.clone(), b"sibling".to_vec())
         .unwrap();
 
     let (_dir_a, db_a) = new_db();
@@ -1686,8 +1686,40 @@ fn missing_delayed_competing_baselines_subsequent_writes_and_pruning_immunity() 
         runtime_mode: PublicationRuntimeMode::OfflineSimulator,
         explicit_baseline_selection: None,
     };
+    // While another v2 library exists, preview & commit MUST block fail-closed!
+    let prev_a_blocked = preview_recovery(&db_a, &req_a, Some(&legacy_src), Some(&provider)).unwrap();
+    assert_eq!(prev_a_blocked.discovered_sibling_libraries, vec![sibling_lib]);
+    assert!(!prev_a_blocked.can_commit);
+    assert!(prev_a_blocked
+        .blockers
+        .iter()
+        .any(|b| matches!(b, RecoveryBlocker::SiblingLibrariesDetected { .. })));
+    let cancel_blocked = CancellationToken::new();
+    let err_sib = commit_recovery(
+        &db_a,
+        &RecoveryConfirmation {
+            request: req_a.clone(),
+            expected_preview_fingerprint: prev_a_blocked.preview_fingerprint,
+            decisions: BTreeMap::new(),
+            publish_approved: true,
+            now_ms: Some(39_900),
+        },
+        Some(&legacy_src),
+        Some(&mut provider),
+        &cancel_blocked,
+        &DefaultSpaceProvider,
+        None,
+        None,
+    )
+    .expect_err("ambiguous sibling library must block commit_recovery even with explicit destination");
+    assert!(matches!(err_sib, RecoveryError::Blocked { .. }));
+
+    // Clear the sibling before exercising baseline-hiding, subsequent legacy
+    // writes, and pruning immunity for the single destination.
+    assert!(provider.delete(&sibling_blob).unwrap());
     let prev_a = preview_recovery(&db_a, &req_a, Some(&legacy_src), Some(&provider)).unwrap();
-    assert_eq!(prev_a.discovered_sibling_libraries, vec![sibling_lib]);
+    assert!(prev_a.discovered_sibling_libraries.is_empty());
+    assert!(prev_a.can_commit);
 
     let cancel = CancellationToken::new();
     let com_a = commit_recovery(
@@ -9749,6 +9781,11 @@ fn m4b_icloud_provider_managed_baseline_round_trip_stale_client_reuse_and_prunin
         prev_b_with_sib.discovered_sibling_libraries,
         vec![LibraryId::parse("lib-sibling-other").unwrap()]
     );
+    assert!(!prev_b_with_sib.can_commit);
+    assert!(prev_b_with_sib
+        .blockers
+        .iter()
+        .any(|b| matches!(b, RecoveryBlocker::SiblingLibrariesDetected { .. })));
 
     // 10. Local-only copy-back contacts ZERO providers, leaves `capture_state`
     //     inactive and `sync_destinations` empty, and restores readable bytes.

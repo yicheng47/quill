@@ -238,7 +238,6 @@ describe("electronPlatform", () => {
     await checkIcloudLibrary({ mode: "recovery_only", materializeEvicted: true });
     expect(invokeMock).toHaveBeenLastCalledWith("library_sync_check_icloud", {
       mode: "recovery_only",
-      targetLibraryId: null,
       materializeEvicted: true,
     });
 
@@ -249,7 +248,6 @@ describe("electronPlatform", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("library_sync_preview", {
       scenario: "legacy_local_copy_back",
       inspectionHandle: "insp-1",
-      targetLibraryId: null,
       explicitBaselineId: null,
       accountSwitchApproved: false,
       materializeEvicted: false,

@@ -268,6 +268,13 @@ fn ensure_omitted_manifest_truly_absent<P: SyncObjectProvider>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PruneExecution {
+    pub outcome: PruneOutcome,
+    pub detected_sibling: bool,
+    pub detected_missing_library: bool,
+}
+
 /// Safely prune ONLY the current local writer's older confirmed manifests and
 /// verified obsolete metadata chunks after new confirmation, retaining its
 /// latest three confirmed generations plus any staged work.
@@ -293,7 +300,57 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
     now: i64,
     before_delete_hook: Option<&mut dyn FnMut()>,
 ) -> ReconcileResult<PruneOutcome> {
+    Ok(prune_local_writer_history_detailed(
+        db,
+        token,
+        runtime_mode,
+        provider,
+        now,
+        before_delete_hook,
+    )?
+    .outcome)
+}
+
+pub(super) fn prune_local_writer_history_detailed<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    now: i64,
+    before_delete_hook: Option<&mut dyn FnMut()>,
+) -> ReconcileResult<PruneExecution> {
+    let mut detected_sibling = false;
+    let mut detected_missing_library = false;
+    let outcome = prune_local_writer_history_inner(
+        db,
+        token,
+        runtime_mode,
+        provider,
+        now,
+        before_delete_hook,
+        &mut detected_sibling,
+        &mut detected_missing_library,
+    )?;
+    Ok(PruneExecution {
+        outcome,
+        detected_sibling,
+        detected_missing_library,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_local_writer_history_inner<P: SyncObjectProvider>(
+    db: &Db,
+    token: &BindingToken,
+    runtime_mode: PublicationRuntimeMode,
+    provider: &mut P,
+    now: i64,
+    before_delete_hook: Option<&mut dyn FnMut()>,
+    detected_sibling: &mut bool,
+    detected_missing_library: &mut bool,
+) -> ReconcileResult<PruneOutcome> {
     let snap = take_prune_snapshot(db, token, runtime_mode)?;
+    let lib_prefix = ObjectKey::library_prefix(&token.destination.library_id);
 
     // Only prune after a new confirmation for THIS writer when more than 3
     // confirmed generations exist.
@@ -465,6 +522,13 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
     ) {
         Ok(true) => {}
         Ok(false) => {
+            if let Some(reason) = provider.unresolved_discovery_reason(&lib_prefix) {
+                if reason.contains("ambiguous_sibling_libraries") {
+                    *detected_sibling = true;
+                } else if reason.contains("remote_library_missing") {
+                    *detected_missing_library = true;
+                }
+            }
             return Ok(PruneOutcome::SkippedUnsafe {
                 reason: "provider cannot verify complete writer manifest coverage (hidden, omitted, or unaccounted staged manifest present); skipping pruning".to_string(),
             });
@@ -680,11 +744,31 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
         hook();
     }
 
-    // Revalidate active binding, writer identity, staged work, receipts, and
-    // complete provider manifest coverage immediately BEFORE any destructive
-    // provider delete (without holding a SQLite write lock across provider calls).
+    // Revalidate active binding, writer identity, staged work, receipts,
+    // sibling absence, and complete provider manifest coverage immediately
+    // BEFORE any destructive provider delete (without holding a SQLite write
+    // lock across provider calls).
     if let Some(reason) = revalidate_before_delete(db, token, runtime_mode, &snap)? {
         return Ok(PruneOutcome::SkippedUnsafe { reason });
+    }
+    match provider.discover_sibling_libraries() {
+        Ok(mut sibs) => {
+            sibs.retain(|id| *id != token.destination.library_id);
+            if !sibs.is_empty() {
+                *detected_sibling = true;
+                return Ok(PruneOutcome::SkippedUnsafe {
+                    reason: format!(
+                        "ambiguous_sibling_libraries: {} unexpected sibling library(ies) detected before pruning",
+                        sibs.len()
+                    ),
+                });
+            }
+        }
+        Err(err) => {
+            return Ok(PruneOutcome::SkippedUnsafe {
+                reason: format!("pre-delete sibling discovery check failed: {err}"),
+            });
+        }
     }
     match provider.verify_complete_writer_manifest_coverage(
         &writer_prefix,
@@ -693,6 +777,19 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
     ) {
         Ok(true) => {}
         Ok(false) => {
+            if let Some(reason) = provider.unresolved_discovery_reason(&lib_prefix) {
+                if reason.contains("ambiguous_sibling_libraries") {
+                    *detected_sibling = true;
+                    return Ok(PruneOutcome::SkippedUnsafe {
+                        reason: "ambiguous_sibling_libraries: unexpected sibling library detected before pruning".to_string(),
+                    });
+                } else if reason.contains("remote_library_missing") {
+                    *detected_missing_library = true;
+                    return Ok(PruneOutcome::SkippedUnsafe {
+                        reason: "remote_library_missing: bound library missing before pruning".to_string(),
+                    });
+                }
+            }
             return Ok(PruneOutcome::SkippedUnsafe {
                 reason: "writer manifest coverage changed before deletes; skipping pruning"
                     .to_string(),
@@ -739,7 +836,13 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
                     retained_chunk_keys.insert(ck.clone());
                 }
             }
-            Err(_) => {
+            Err(err) => {
+                let err_s = err.to_string();
+                if err_s.contains("ambiguous_sibling_libraries") {
+                    *detected_sibling = true;
+                } else if err_s.contains("remote_library_missing") {
+                    *detected_missing_library = true;
+                }
                 had_delete_error = true;
                 abort_chunk_pruning = true;
                 for ck in &item.referenced_chunks {
@@ -782,7 +885,17 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
                 match provider.delete(&chunk_key) {
                     Ok(true) => deleted_chunks.push(chunk_key),
                     Ok(false) => {}
-                    Err(_) => {
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        if err_s.contains("ambiguous_sibling_libraries") {
+                            *detected_sibling = true;
+                            had_delete_error = true;
+                            break;
+                        } else if err_s.contains("remote_library_missing") {
+                            *detected_missing_library = true;
+                            had_delete_error = true;
+                            break;
+                        }
                         had_delete_error = true;
                     }
                 }
@@ -829,8 +942,21 @@ pub(crate) fn prune_local_writer_history_with_hook<P: SyncObjectProvider>(
         }
     }
 
-    if deleted_manifests.is_empty() && deleted_chunks.is_empty() && !had_delete_error {
-        return Ok(PruneOutcome::NotNeeded);
+    if deleted_manifests.is_empty() && deleted_chunks.is_empty() {
+        if *detected_sibling {
+            return Ok(PruneOutcome::SkippedUnsafe {
+                reason: "ambiguous_sibling_libraries: unexpected sibling library detected during pruning".to_string(),
+            });
+        }
+        if *detected_missing_library {
+            return Ok(PruneOutcome::SkippedUnsafe {
+                reason: "remote_library_missing: bound library disappeared during pruning"
+                    .to_string(),
+            });
+        }
+        if !had_delete_error {
+            return Ok(PruneOutcome::NotNeeded);
+        }
     }
 
     Ok(PruneOutcome::Pruned {

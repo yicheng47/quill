@@ -77,6 +77,15 @@ use crate::sync::publish::{
 };
 
 pub const ICLOUD_PROVIDER_NAME: &str = "icloud";
+/// Canonical library ID for all brand-new iCloud v2 setups (including first
+/// legacy conversion when no v2 library exists yet). Existing non-default IDs
+/// (e.g., `lib-...` created by older builds) remain valid on the wire and are
+/// reused in place when discovered alone.
+pub const DEFAULT_ICLOUD_LIBRARY_ID: &str = "default";
+
+pub fn default_icloud_library_id() -> LibraryId {
+    LibraryId::parse(DEFAULT_ICLOUD_LIBRARY_ID).expect("static canonical default library id")
+}
 pub const ICLOUD_DOCUMENTS_SUBDIR: &str = "Documents";
 pub const V2_LIBRARIES_REL_DIR: &str = "Documents/v2/libraries";
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 4;
@@ -227,6 +236,10 @@ pub enum IcloudError {
     PermissionDenied,
     #[error("icloud transfer cancelled")]
     Cancelled,
+    #[error("ambiguous_sibling_libraries: multiple v2 libraries detected in icloud container")]
+    AmbiguousSiblingLibraries,
+    #[error("remote_library_missing: bound v2 library directory is missing or replaced by a placeholder")]
+    RemoteLibraryMissing,
     #[error("icloud account token persistence error: {code}")]
     TokenArchiveError { code: String },
     #[error("icloud container I/O failed: {code}")]
@@ -261,6 +274,8 @@ impl IcloudError {
             Self::CoordinatorFailed { .. } => "coordinator_failed",
             Self::PermissionDenied => "permission_denied",
             Self::Cancelled => "cancelled",
+            Self::AmbiguousSiblingLibraries => "ambiguous_sibling_libraries",
+            Self::RemoteLibraryMissing => "remote_library_missing",
             Self::TokenArchiveError { .. } => "token_archive_error",
             Self::Io { .. } => "io_error",
             Self::InvalidKey { .. } => "invalid_key",
@@ -1313,6 +1328,7 @@ pub struct IcloudProvider<B: IcloudSystemBackend> {
     download_scheduler: Mutex<DownloadRequestScheduler>,
     staged_transfers: Mutex<BTreeMap<ObjectKey, StagedTransferRecord>>,
     unresolved_placeholders: Mutex<BTreeSet<ObjectKey>>,
+    unconfirmed_objects: Mutex<BTreeSet<ObjectKey>>,
     discovery_issues: Mutex<BTreeMap<String, String>>,
     metrics: Mutex<ProviderMetrics>,
     coordinated_list_hash_reads: AtomicU64,
@@ -1320,6 +1336,7 @@ pub struct IcloudProvider<B: IcloudSystemBackend> {
     cancelled: Arc<AtomicBool>,
     external_cancelled: Mutex<Option<Arc<AtomicBool>>>,
     account_mismatch_observed: Arc<AtomicBool>,
+    observed_established_target: AtomicBool,
     force_download_retry: AtomicBool,
     next_transfer_id: AtomicU64,
     #[cfg(test)]
@@ -1385,6 +1402,7 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             download_scheduler: Mutex::new(scheduler),
             staged_transfers: Mutex::new(BTreeMap::new()),
             unresolved_placeholders: Mutex::new(BTreeSet::new()),
+            unconfirmed_objects: Mutex::new(BTreeSet::new()),
             discovery_issues: Mutex::new(BTreeMap::new()),
             metrics: Mutex::new(ProviderMetrics::default()),
             coordinated_list_hash_reads: AtomicU64::new(0),
@@ -1392,6 +1410,7 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             cancelled: Arc::new(AtomicBool::new(false)),
             external_cancelled: Mutex::new(None),
             account_mismatch_observed: Arc::new(AtomicBool::new(false)),
+            observed_established_target: AtomicBool::new(false),
             force_download_retry: AtomicBool::new(false),
             next_transfer_id: AtomicU64::new(1),
             #[cfg(test)]
@@ -1575,6 +1594,9 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
         }
         let mut discovered: BTreeMap<LibraryId, (bool, bool)> = BTreeMap::new();
 
+        let guard_scope = format!("{}__mutation_guard__", ObjectKey::library_prefix(&self.library_id));
+        let mut saw_target_placeholder = false;
+
         for entry in &listing.entries {
             if entry.is_symlink {
                 self.record_discovery_issue("__siblings__", "symlink_in_sibling_listing");
@@ -1587,6 +1609,17 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
                 continue;
             };
             let first_seg = rest.split('/').next().unwrap_or("");
+            if first_seg.starts_with('.') && first_seg.ends_with(".icloud") {
+                let logical = normalize_placeholder_relative_path(first_seg);
+                if let Ok(lib_id) = LibraryId::parse(&logical) {
+                    if lib_id == self.library_id {
+                        saw_target_placeholder = true;
+                    } else {
+                        discovered.entry(lib_id).or_insert((false, false)).1 = true;
+                    }
+                }
+                continue;
+            }
             let Ok(lib_id) = LibraryId::parse(first_seg) else {
                 continue;
             };
@@ -1599,6 +1632,19 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
                     slot.1 = true;
                 } else {
                     slot.0 = true;
+                }
+            }
+        }
+
+        if saw_target_placeholder {
+            self.record_discovery_issue(&guard_scope, "remote_library_missing");
+        } else if discovered.is_empty() {
+            if let Ok(mut map) = self.discovery_issues.lock() {
+                if map
+                    .get(&guard_scope)
+                    .is_some_and(|r| r == "ambiguous_sibling_libraries")
+                {
+                    map.remove(&guard_scope);
                 }
             }
         }
@@ -1974,6 +2020,8 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             });
         }
         if is_confirmed_current(&fresh_state) {
+            self.observed_established_target
+                .store(true, Ordering::Release);
             return Ok(PutOutcome::AlreadyConfirmed {
                 meta: existing_meta,
             });
@@ -2045,6 +2093,9 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
             .coordinate_write(&target_path, false, &mut |coord_path| {
                 self.check_operational()?;
                 self.assert_coordinated_path_matches_relative(&target_path, coord_path)?;
+                self.assert_target_and_no_visible_sibling_library(
+                    self.observed_established_target.load(Ordering::Acquire),
+                )?;
                 self.ensure_parent_dirs_no_symlink(coord_path)?;
                 self.assert_exact_coordinated_path(&target_path, coord_path)?;
 
@@ -2160,6 +2211,95 @@ impl<B: IcloudSystemBackend> IcloudProvider<B> {
                 })
             }
         }
+    }
+    /// Bounded, non-recursive check of direct entries under
+    /// `Documents/v2/libraries/` (zero full-library tree walk, zero global
+    /// lock) verifying:
+    /// 1. No unexpected sibling v2 library folder or `.lib.icloud` placeholder
+    ///    is visible.
+    /// 2. The bound target library itself is not replaced by a `.default.icloud`
+    ///    placeholder.
+    /// 3. When `require_target_dir_present` is true (an established target was
+    ///    already observed in this pass), the bound target directory still
+    ///    exists as a real directory so `ensure_parent_dirs_no_symlink` cannot
+    ///    silently recreate a vanished library.
+    fn assert_target_and_no_visible_sibling_library(
+        &self,
+        require_target_dir_present: bool,
+    ) -> Result<(), IcloudError> {
+        let guard_scope = format!(
+            "{}__mutation_guard__",
+            ObjectKey::library_prefix(&self.library_id)
+        );
+        let libs_dir = self.documents_root().join("v2").join("libraries");
+        match fs::symlink_metadata(&libs_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if require_target_dir_present {
+                    self.record_discovery_issue(&guard_scope, "remote_library_missing");
+                    return Err(IcloudError::RemoteLibraryMissing);
+                }
+                if let Ok(mut map) = self.discovery_issues.lock() {
+                    map.remove(&guard_scope);
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(sanitize_io_error(&e)),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(IcloudError::SymlinkRejected);
+                }
+                if !meta.is_dir() {
+                    return Err(IcloudError::PathAliasingRejected);
+                }
+            }
+        }
+        let read_dir = fs::read_dir(&libs_dir).map_err(|e| sanitize_io_error(&e))?;
+        let mut saw_real_target_dir = false;
+        let mut saw_target_placeholder = false;
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| sanitize_io_error(&e))?;
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') && name.ends_with(".icloud") {
+                let logical = normalize_placeholder_relative_path(name);
+                if let Ok(lib_id) = LibraryId::parse(&logical) {
+                    if lib_id != self.library_id {
+                        self.record_discovery_issue(&guard_scope, "ambiguous_sibling_libraries");
+                        return Err(IcloudError::AmbiguousSiblingLibraries);
+                    }
+                    saw_target_placeholder = true;
+                }
+                continue;
+            }
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let Ok(lib_id) = LibraryId::parse(name) else {
+                continue;
+            };
+            if lib_id != self.library_id {
+                self.record_discovery_issue(&guard_scope, "ambiguous_sibling_libraries");
+                return Err(IcloudError::AmbiguousSiblingLibraries);
+            }
+            let meta = fs::symlink_metadata(entry.path()).map_err(|e| sanitize_io_error(&e))?;
+            if meta.file_type().is_symlink() {
+                return Err(IcloudError::SymlinkRejected);
+            }
+            if !meta.is_dir() {
+                return Err(IcloudError::PathAliasingRejected);
+            }
+            saw_real_target_dir = true;
+        }
+        if saw_target_placeholder || (require_target_dir_present && !saw_real_target_dir) {
+            self.record_discovery_issue(&guard_scope, "remote_library_missing");
+            return Err(IcloudError::RemoteLibraryMissing);
+        }
+        if let Ok(mut map) = self.discovery_issues.lock() {
+            map.remove(&guard_scope);
+        }
+        Ok(())
     }
 }
 
@@ -2388,6 +2528,8 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         }
 
         if is_confirmed_current(&pre_state) && is_confirmed_current(&post_state) {
+            self.observed_established_target
+                .store(true, Ordering::Release);
             self.clear_placeholder(key);
             Ok(ConfirmationStatus::Confirmed { meta: actual_meta })
         } else {
@@ -2470,6 +2612,8 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 reason: "state_changed_mid_verification".to_string(),
             });
         }
+        self.observed_established_target
+            .store(true, Ordering::Release);
         self.clear_placeholder(key);
         Ok(Some(meta))
     }
@@ -2605,6 +2749,8 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 reason: "state_changed_mid_read".to_string(),
             });
         }
+        self.observed_established_target
+            .store(true, Ordering::Release);
         self.clear_placeholder(key);
         if let Ok(mut m) = self.metrics.lock() {
             m.get_requests += 1;
@@ -2757,6 +2903,8 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                 reason: "state_changed_mid_read".to_string(),
             });
         }
+        self.observed_established_target
+            .store(true, Ordering::Release);
         self.clear_placeholder(key);
         if let Ok(mut m) = self.metrics.lock() {
             m.get_requests += 1;
@@ -2810,9 +2958,12 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             self.record_discovery_issue(prefix, "incomplete_listing");
         }
 
-        // Refresh placeholder tracking under `prefix`.
+        // Refresh placeholder and unconfirmed-object tracking under `prefix`.
         if let Ok(mut ph) = self.unresolved_placeholders.lock() {
             ph.retain(|k| !k.as_str().starts_with(prefix));
+        }
+        if let Ok(mut unconf) = self.unconfirmed_objects.lock() {
+            unconf.retain(|k| !k.as_str().starts_with(prefix));
         }
 
         let force_retry = self.force_download_retry.load(Ordering::Acquire);
@@ -2901,6 +3052,9 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             }
             if !is_confirmed_current(&state) {
                 // Locally staged or actively uploading — NOT remotely confirmed!
+                if let Ok(mut unconf) = self.unconfirmed_objects.lock() {
+                    unconf.insert(key);
+                }
                 continue;
             }
 
@@ -2928,6 +3082,23 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
                         format!("list_read_failed:{}", err.category_code()),
                     );
                     self.record_placeholder(&key);
+                }
+            }
+        }
+
+        if !results.is_empty() {
+            self.observed_established_target
+                .store(true, Ordering::Release);
+            let guard_scope = format!(
+                "{}__mutation_guard__",
+                ObjectKey::library_prefix(&self.library_id)
+            );
+            if let Ok(mut map) = self.discovery_issues.lock() {
+                if map
+                    .get(&guard_scope)
+                    .is_some_and(|r| r == "remote_library_missing")
+                {
+                    map.remove(&guard_scope);
                 }
             }
         }
@@ -2965,6 +3136,7 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
             .coordinate_write(&target_path, true, &mut |coord_path| {
                 self.check_operational()?;
                 self.assert_exact_coordinated_path(&target_path, coord_path)?;
+                self.assert_target_and_no_visible_sibling_library(false)?;
                 match fs::symlink_metadata(coord_path) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
@@ -3000,7 +3172,13 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
         accounted_staged_manifests: &BTreeMap<ObjectKey, ObjectMeta>,
     ) -> ProviderResult<bool> {
         validate_scoped_prefix(&self.library_id, writer_prefix)?;
-        if self.check_operational().is_err() {
+        if self.check_operational().is_err()
+            || self
+                .assert_target_and_no_visible_sibling_library(
+                    self.observed_established_target.load(Ordering::Acquire),
+                )
+                .is_err()
+        {
             return Ok(false);
         }
         let dir_path = self.documents_root().join(writer_prefix.trim_end_matches('/'));
@@ -3075,6 +3253,14 @@ impl<B: IcloudSystemBackend> SyncObjectProvider for IcloudProvider<B> {
 
     fn has_unresolved_placeholders(&self, library_prefix: &str) -> bool {
         self.unresolved_placeholders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|k| k.as_str().starts_with(library_prefix))
+    }
+
+    fn has_unconfirmed_objects(&self, library_prefix: &str) -> bool {
+        self.unconfirmed_objects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()

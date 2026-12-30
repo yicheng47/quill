@@ -319,6 +319,8 @@ pub struct RecoveryJournal {
     pub baseline_object_key: Option<String>,
     pub will_publish_new_baseline: bool,
     #[serde(default)]
+    pub expected_remote_writers_at_preview: Option<bool>,
+    #[serde(default)]
     pub explicit_baseline_selected: bool,
     pub preview_fingerprint: String,
     pub publish_approved: bool,
@@ -597,6 +599,7 @@ pub fn commit_recovery_with_account_switch<P: SyncObjectProvider>(
             .filter(|_| !confirmation.request.scenario.is_local_only())
             .map(|e| e.object_key.as_str()),
         will_publish_new_baseline: fresh_preview.will_publish_new_baseline,
+        expected_remote_writers_at_preview: Some(!fresh_preview.remote_writer_ids.is_empty()),
         explicit_baseline_selected: confirmation.request.explicit_baseline_selection.is_some(),
         preview_fingerprint: fresh_preview.preview_fingerprint.as_prefixed_str(),
         publish_approved: confirmation.publish_approved,
@@ -1513,6 +1516,7 @@ pub fn commit_recovery_with_account_switch<P: SyncObjectProvider>(
         confirmation.request.runtime_mode,
         confirmation.request.scenario,
         fresh_preview.will_publish_new_baseline,
+        Some(!fresh_preview.remote_writer_ids.is_empty()),
         false,
         fresh_preview.established_or_joined_baseline_id.as_ref(),
         fresh_preview.encoded_baseline.as_ref().map(|e| &e.object_key),
@@ -2557,6 +2561,7 @@ pub fn resume_recovery_cancellable<P: SyncObjectProvider>(
                 runtime_mode,
                 journal.scenario,
                 journal.will_publish_new_baseline,
+                journal.expected_remote_writers_at_preview,
                 journal.remote_publish_attempted,
                 expected_baseline_id.as_ref(),
                 expected_baseline_key.as_ref(),
@@ -5197,6 +5202,7 @@ fn verify_remote_safe_before_publish<P: SyncObjectProvider>(
     runtime_mode: PublicationRuntimeMode,
     scenario: RecoveryScenario,
     will_publish_new_baseline: bool,
+    expected_remote_writers_at_preview: Option<bool>,
     already_attempted_publish: bool,
     expected_baseline_id: Option<&Sha256Digest>,
     expected_baseline_key: Option<&ObjectKey>,
@@ -5250,7 +5256,9 @@ fn verify_remote_safe_before_publish<P: SyncObjectProvider>(
         }
     }
 
-    if scenario == RecoveryScenario::EmptyDestination
+    if (scenario == RecoveryScenario::EmptyDestination
+        || (scenario == RecoveryScenario::LegacyMigrateToV2
+            && expected_remote_writers_at_preview == Some(false)))
         && !already_attempted_publish
         && !remote_writer_ids.is_empty()
     {
@@ -5272,6 +5280,46 @@ fn verify_remote_safe_before_publish<P: SyncObjectProvider>(
     let lib_prefix = ObjectKey::library_prefix(library_id);
     let writers_prefix = format!("v2/libraries/{}/writers/", library_id.as_str());
     let migrations_prefix = ObjectKey::migrations_prefix(library_id);
+
+    // A committed or resuming JoinExistingV2 — OR a LegacyMigrateToV2 whose
+    // journal does NOT explicitly prove a fresh new-baseline setup with zero
+    // prior remote writers (including `Some(true)` and pre-upgrade `None`) —
+    // must fail closed with `remote_library_missing` if the destination is
+    // absent before publication, keeping local work + rollback backup intact!
+    if (scenario == RecoveryScenario::JoinExistingV2
+        || (scenario == RecoveryScenario::LegacyMigrateToV2
+            && !(will_publish_new_baseline
+                && expected_remote_writers_at_preview == Some(false))))
+        && remote_writer_ids.is_empty()
+        && matches!(discovery, RemoteBaselineDiscovery::None)
+    {
+        return Err(RecoveryError::CorruptState(format!(
+            "remote_library_missing: destination library {} is no longer present before publication; retry after restoring access or roll back using retained backup",
+            library_id.as_str()
+        )));
+    }
+
+    // Never publish a fresh library or fresh legacy migration baseline into a
+    // destination that already holds unverified/partial remote files or
+    // placeholders without a verified writer or baseline.
+    if (scenario == RecoveryScenario::EmptyDestination
+        || (scenario == RecoveryScenario::LegacyMigrateToV2
+            && will_publish_new_baseline
+            && expected_remote_writers_at_preview == Some(false)))
+        && !already_attempted_publish
+        && remote_writer_ids.is_empty()
+        && matches!(discovery, RemoteBaselineDiscovery::None)
+    {
+        let existing_entries = provider.list_prefix(&lib_prefix)?;
+        if !existing_entries.is_empty()
+            || provider.has_unresolved_placeholders(&lib_prefix)
+            || provider.has_unconfirmed_objects(&lib_prefix)
+        {
+            return Err(RecoveryError::CorruptState(format!(
+                "incomplete_remote_state: unverified or partial remote files exist under {lib_prefix} without a verified writer or migration baseline; publication refused and rollback backup retained"
+            )));
+        }
+    }
     if let Some(reason) = provider.unresolved_discovery_reason(&lib_prefix) {
         return Err(RecoveryError::CorruptState(format!(
             "incomplete or unresolved remote discovery under {lib_prefix} ({reason}); publication refused and rollback backup retained"

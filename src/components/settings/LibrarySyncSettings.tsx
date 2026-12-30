@@ -57,7 +57,7 @@ type FlowStage =
   | { kind: "idle" }
   | { kind: "checking" }
   | { kind: "choose_recovery_mode"; check: CheckIcloudResult; accountSwitchApproved: boolean }
-  | { kind: "choose_library"; check: CheckIcloudResult; accountSwitchApproved: boolean }
+  | { kind: "multiple_libraries"; accountSwitchApproved: boolean }
   | {
       kind: "preview";
       preview: SyncPreviewView;
@@ -325,13 +325,6 @@ function ConfirmModal({
     </div>,
     document.body,
   );
-}
-
-function retryTargetLibraryId(preview: SyncPreviewView): string | null {
-  if (preview.targetLibraryIsNew || preview.scenario === "empty_destination") {
-    return null;
-  }
-  return preview.libraryId;
 }
 
 function formatConflictValue(
@@ -663,8 +656,7 @@ export default function LibrarySyncSettings({
         }
         if (res.outcome === "multiple_libraries") {
           setStage({
-            kind: "choose_library",
-            check: res,
+            kind: "multiple_libraries",
             accountSwitchApproved: switchApproved,
           });
           return;
@@ -722,7 +714,7 @@ export default function LibrarySyncSettings({
     const handle =
       stage.kind === "preview"
         ? stage.preview.previewHandle
-        : stage.kind === "choose_recovery_mode" || stage.kind === "choose_library"
+        : stage.kind === "choose_recovery_mode"
           ? stage.check.inspectionHandle
           : undefined;
     setStage({ kind: "idle" });
@@ -741,7 +733,6 @@ export default function LibrarySyncSettings({
     async (params: {
       scenario: SyncPreviewScenario;
       inspectionHandle?: string | null;
-      targetLibraryId?: string | null;
       explicitBaselineId?: string | null;
       accountSwitchApproved?: boolean;
       materializeEvicted?: boolean;
@@ -753,7 +744,6 @@ export default function LibrarySyncSettings({
         const preview = await previewLibrarySync({
           scenario: params.scenario,
           inspectionHandle: params.inspectionHandle ?? undefined,
-          targetLibraryId: params.targetLibraryId ?? undefined,
           explicitBaselineId: params.explicitBaselineId ?? undefined,
           accountSwitchApproved: params.accountSwitchApproved ?? false,
           materializeEvicted: params.materializeEvicted ?? false,
@@ -808,6 +798,14 @@ export default function LibrarySyncSettings({
       // so ANY failed confirm invalidates the displayed preview and resets the
       // disclosure checkbox, requiring a fresh unchecked preview before retry.
       setDisclosureChecked(false);
+      if (code === "ambiguous_sibling_libraries") {
+        setStage({
+          kind: "multiple_libraries",
+          accountSwitchApproved,
+        });
+        await refreshStatus();
+        return;
+      }
       setStage((prev) =>
         prev.kind === "preview" ? { ...prev, staleReason: true } : prev,
       );
@@ -1010,10 +1008,10 @@ export default function LibrarySyncSettings({
         subtitle: t("settings.librarySync.chooseMode.subtitle"),
       };
     }
-    if (stage.kind === "choose_library") {
+    if (stage.kind === "multiple_libraries") {
       return {
-        title: t("settings.librarySync.chooseLibrary.title"),
-        subtitle: t("settings.librarySync.chooseLibrary.subtitle"),
+        title: t("settings.librarySync.multipleLibraries.title"),
+        subtitle: t("settings.librarySync.multipleLibraries.subtitle"),
       };
     }
     if (stage.kind === "preview") {
@@ -1024,7 +1022,6 @@ export default function LibrarySyncSettings({
           subtitle: t("settings.librarySync.preview.subtitleBlocked"),
         };
       }
-      const code = p.libraryDisplayCode ?? "";
       if (p.scenario === "legacy_local_copy_back") {
         return {
           title: t("settings.librarySync.preview.titleCopy"),
@@ -1034,34 +1031,39 @@ export default function LibrarySyncSettings({
       if (p.scenario === "legacy_migrate_to_v2") {
         return {
           title: t("settings.librarySync.preview.titleRecover"),
-          subtitle: t("settings.librarySync.preview.subtitleRecover", { code }),
+          subtitle: t("settings.librarySync.preview.subtitleRecover"),
         };
       }
       if (p.scenario === "join_existing_v2") {
+        const subtitle =
+          p.counts.localBooks === 0
+            ? t("settings.librarySync.preview.subtitleJoinEmptyMac", {
+                count: p.counts.remoteOrSourceBooks,
+              })
+            : p.counts.inBoth > 0
+              ? t("settings.librarySync.preview.subtitleJoinPopulatedWithOverlap", {
+                  local: p.counts.localBooks,
+                  remote: p.counts.remoteOrSourceBooks,
+                  inBoth: p.counts.inBoth,
+                })
+              : t("settings.librarySync.preview.subtitleJoinPopulated", {
+                  local: p.counts.localBooks,
+                  remote: p.counts.remoteOrSourceBooks,
+                });
         return {
-          title: t("settings.librarySync.preview.titleSync"),
-          subtitle: t("settings.librarySync.preview.subtitleJoin", { code }),
+          title: t("settings.librarySync.preview.titleJoin"),
+          subtitle,
         };
       }
       return {
-        title: t("settings.librarySync.preview.titleSync"),
-        subtitle: t("settings.librarySync.preview.subtitleCreate", { code }),
+        title: t("settings.librarySync.preview.titleFirstSync"),
+        subtitle: t("settings.librarySync.preview.subtitleFirstSync"),
       };
     }
-    if (status?.connectedLibrary) {
+    if (status?.connectedLibrary || status?.pausedAccountInfo) {
       return {
         title: t("settings.librarySync.title"),
-        subtitle: t("settings.librarySync.connectedSubtitle", {
-          code: status.connectedLibrary.displayCode,
-        }),
-      };
-    }
-    if (status?.pausedAccountInfo) {
-      return {
-        title: t("settings.librarySync.title"),
-        subtitle: t("settings.librarySync.connectedSubtitle", {
-          code: status.pausedAccountInfo.displayCode,
-        }),
+        subtitle: t("settings.librarySync.connectedSubtitle"),
       };
     }
     return {
@@ -1077,10 +1079,8 @@ export default function LibrarySyncSettings({
         return t("settings.librarySync.actions.copyToMac");
       case "legacy_migrate_to_v2":
         return t("settings.librarySync.actions.recoverAndSync");
-      case "join_existing_v2":
-        return t("settings.librarySync.actions.joinAndSync");
       default:
-        return t("settings.librarySync.actions.createAndSync");
+        return t("settings.librarySync.actions.startSyncing");
     }
   }, [stage, t]);
 
@@ -1128,20 +1128,17 @@ export default function LibrarySyncSettings({
         return t("settings.librarySync.attention.unavailable");
       case "paused_account_mismatch":
         if (status.pausedAccountInfo?.requiresFreshSetup) {
-          return t("settings.librarySync.attention.unfinishedSetup", {
-            code: status.pausedAccountInfo.displayCode,
-          });
+          return t("settings.librarySync.attention.unfinishedSetup");
         }
         return status.pausedAccountInfo?.reason === "signed_out"
-          ? t("settings.librarySync.attention.signedOut", {
-              code: status.pausedAccountInfo.displayCode,
-            })
-          : t("settings.librarySync.attention.accountChanged", {
-              code: status.pausedAccountInfo?.displayCode ?? "",
-            });
+          ? t("settings.librarySync.attention.signedOut")
+          : t("settings.librarySync.attention.accountChanged");
       case "paused_siblings":
         return t("settings.librarySync.attention.siblings");
       case "paused_verification":
+        if (status.errorCode === "remote_library_missing") {
+          return t("settings.librarySync.attention.remoteLibraryMissing");
+        }
         return t("settings.librarySync.attention.verification");
       case "paused_unsupported":
         return t("settings.librarySync.attention.unsupported");
@@ -1259,44 +1256,38 @@ export default function LibrarySyncSettings({
         </section>
       )}
 
-      {/* STAGE 3: MULTIPLE LIBRARIES CHOOSER */}
-      {stage.kind === "choose_library" && (
+      {/* STAGE 3: MULTIPLE LIBRARIES BLOCKED (Fail-closed, no picker or codes) */}
+      {stage.kind === "multiple_libraries" && (
         <section
-          data-testid="library-sync-choose-library"
-          className="flex flex-col gap-3"
+          role="alert"
+          data-testid="library-sync-multiple-libraries"
+          className="bg-warning-tint border border-warning/30 rounded-[6px] p-5 flex flex-col gap-4"
         >
-          <SettingsOverline>{t("settings.librarySync.librariesOverline")}</SettingsOverline>
-          <SettingsGroup>
-            {stage.check.libraries.map((lib) => (
-              <SettingsRow
-                key={lib.libraryId}
-                title={t("settings.librarySync.libraryCode", { code: lib.displayCode })}
-                hint={
-                  lib.hasPlaceholders
-                    ? t("settings.librarySync.waitingPlaceholdersTag")
-                    : undefined
-                }
-              >
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    void handleRequestPreview({
-                      scenario: "join_existing_v2",
-                      inspectionHandle: stage.check.inspectionHandle,
-                      targetLibraryId: lib.libraryId,
-                      accountSwitchApproved: stage.accountSwitchApproved,
-                    })
-                  }
-                >
-                  {t("settings.librarySync.actions.preview")}
-                </Button>
-              </SettingsRow>
-            ))}
-          </SettingsGroup>
-          <div className="flex justify-end">
+          <div className="flex items-start gap-3">
+            <AlertTriangle size={18} className="text-warning shrink-0 mt-0.5" />
+            <div className="min-w-0 flex flex-col gap-1">
+              <p className="text-[14px] font-semibold text-text-primary">
+                {t("settings.librarySync.multipleLibraries.title")}
+              </p>
+              <p className="text-[13px] text-text-secondary leading-[1.55]">
+                {t("settings.librarySync.multipleLibraries.body")}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2.5">
             <Button variant="ghost" size="sm" onClick={() => void handleCancelFlow()}>
               {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="library-sync-multiple-recheck-btn"
+              onClick={() =>
+                void handleCheckIcloud(stage.accountSwitchApproved ? "account_switch" : "auto")
+              }
+            >
+              <RefreshCw size={13.5} />
+              <span>{t("settings.librarySync.actions.checkAgain")}</span>
             </Button>
           </div>
         </section>
@@ -1326,14 +1317,22 @@ export default function LibrarySyncSettings({
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() =>
-                  void handleRequestPreview({
-                    scenario: stage.preview.scenario as SyncPreviewScenario,
-                    inspectionHandle: stage.inspectionHandle,
-                    targetLibraryId: retryTargetLibraryId(stage.preview),
-                    accountSwitchApproved: stage.accountSwitchApproved,
-                  })
-                }
+                data-testid="library-sync-refresh-preview-btn"
+                onClick={() => {
+                  if (
+                    stage.preview.scenario === "empty_destination" ||
+                    stage.preview.scenario === "join_existing_v2"
+                  ) {
+                    void handleCheckIcloud(
+                      stage.accountSwitchApproved ? "account_switch" : "auto",
+                    );
+                  } else {
+                    void handleRequestPreview({
+                      scenario: stage.preview.scenario as SyncPreviewScenario,
+                      accountSwitchApproved: stage.accountSwitchApproved,
+                    });
+                  }
+                }}
               >
                 <RefreshCw size={13.5} />
                 <span>{t("settings.librarySync.actions.refreshPreview")}</span>
@@ -1363,32 +1362,63 @@ export default function LibrarySyncSettings({
           {/* Real Preview Counts */}
           <section className="flex flex-col gap-2.5">
             <SettingsOverline>{t("settings.librarySync.previewSummaryOverline")}</SettingsOverline>
-            <div className="dawn-inset rounded-[6px] p-4 grid grid-cols-2 sm:grid-cols-3 gap-4">
-              <div>
-                <p className="text-[11.5px] text-text-tertiary">
-                  {t("settings.librarySync.preview.metricTotalAfter")}
-                </p>
-                <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
-                  {stage.preview.counts.totalBooksAfter}
-                </p>
+            {stage.preview.scenario === "empty_destination" ? (
+              <div className="dawn-inset rounded-[6px] p-4 grid grid-cols-2 gap-4">
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricBooksToUpload")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.toUpload}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricToDownload")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.toDownload}
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="text-[11.5px] text-text-tertiary">
-                  {t("settings.librarySync.preview.metricOnMac")}
-                </p>
-                <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
-                  {stage.preview.counts.localBooks}
-                </p>
+            ) : stage.preview.scenario === "join_existing_v2" &&
+              stage.preview.counts.localBooks === 0 ? (
+              <div className="dawn-inset rounded-[6px] p-4 grid grid-cols-3 gap-4">
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricInIcloud")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.remoteOrSourceBooks}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricOnMac")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.localBooks}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricToDownload")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.toDownload}
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="text-[11.5px] text-text-tertiary">
-                  {t("settings.librarySync.preview.metricInIcloud")}
-                </p>
-                <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
-                  {stage.preview.counts.remoteOrSourceBooks}
-                </p>
-              </div>
-              {stage.preview.scenario !== "legacy_local_copy_back" && (
+            ) : stage.preview.scenario === "join_existing_v2" ? (
+              <div className="dawn-inset rounded-[6px] p-4 grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricBooksAfterSync")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.totalBooksAfter}
+                  </p>
+                </div>
                 <div>
                   <p className="text-[11.5px] text-text-tertiary">
                     {t("settings.librarySync.preview.metricToUpload")}
@@ -1397,24 +1427,77 @@ export default function LibrarySyncSettings({
                     {stage.preview.counts.toUpload}
                   </p>
                 </div>
-              )}
-              <div>
-                <p className="text-[11.5px] text-text-tertiary">
-                  {t("settings.librarySync.preview.metricToDownload")}
-                </p>
-                <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
-                  {stage.preview.counts.toDownload}
-                </p>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricToDownload")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.toDownload}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricInBoth")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.inBoth}
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="text-[11.5px] text-text-tertiary">
-                  {t("settings.librarySync.preview.metricInBoth")}
-                </p>
-                <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
-                  {stage.preview.counts.inBoth}
-                </p>
+            ) : (
+              <div className="dawn-inset rounded-[6px] p-4 grid grid-cols-2 sm:grid-cols-3 gap-4">
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricTotalAfter")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.totalBooksAfter}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricOnMac")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.localBooks}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricInIcloud")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.remoteOrSourceBooks}
+                  </p>
+                </div>
+                {stage.preview.scenario !== "legacy_local_copy_back" && (
+                  <div>
+                    <p className="text-[11.5px] text-text-tertiary">
+                      {t("settings.librarySync.preview.metricToUpload")}
+                    </p>
+                    <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                      {stage.preview.counts.toUpload}
+                    </p>
+                  </div>
+                )}
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricToDownload")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.toDownload}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11.5px] text-text-tertiary">
+                    {t("settings.librarySync.preview.metricInBoth")}
+                  </p>
+                  <p className="text-[19px] font-semibold text-text-primary tabular-nums mt-0.5">
+                    {stage.preview.counts.inBoth}
+                  </p>
+                </div>
               </div>
-            </div>
+            )}
 
             {(stage.preview.counts.staleDeletedBooksSuppressed > 0 ||
               stage.preview.counts.provenLocalUnpublishedEdits > 0 ||
@@ -1488,7 +1571,6 @@ export default function LibrarySyncSettings({
                       void handleRequestPreview({
                         scenario: stage.preview.scenario as SyncPreviewScenario,
                         inspectionHandle: stage.inspectionHandle,
-                        targetLibraryId: retryTargetLibraryId(stage.preview),
                         accountSwitchApproved: stage.accountSwitchApproved,
                         materializeEvicted: true,
                       })
@@ -1547,14 +1629,13 @@ export default function LibrarySyncSettings({
                                   void handleRequestPreview({
                                     scenario: stage.preview.scenario as SyncPreviewScenario,
                                     inspectionHandle: stage.inspectionHandle,
-                                    targetLibraryId: retryTargetLibraryId(stage.preview),
                                     explicitBaselineId: cid,
                                     accountSwitchApproved: stage.accountSwitchApproved,
                                   });
                                 }}
                               >
-                                {t("settings.librarySync.libraryCode", {
-                                  code: `${cIdx + 1} · ${cid.slice(-6).toUpperCase()}`,
+                                {t("settings.librarySync.baselineOption", {
+                                  index: cIdx + 1,
                                 })}
                               </Button>
                             ))}
@@ -1576,7 +1657,6 @@ export default function LibrarySyncSettings({
                         void handleRequestPreview({
                           scenario: stage.preview.scenario as SyncPreviewScenario,
                           inspectionHandle: stage.inspectionHandle,
-                          targetLibraryId: retryTargetLibraryId(stage.preview),
                           accountSwitchApproved: stage.accountSwitchApproved,
                           materializeEvicted: stage.preview.hasRetryableEvictedItems,
                         })
@@ -1974,12 +2054,13 @@ export default function LibrarySyncSettings({
                 <SettingsGroup>
                   <SettingsRow
                     title={t("settings.librarySync.icloudDriveRow")}
-                    hint={t("settings.librarySync.libraryCode", {
-                      code:
-                        status.connectedLibrary?.displayCode ??
-                        status.pausedAccountInfo?.displayCode ??
-                        "",
-                    })}
+                    hint={
+                      status.state === "up_to_date" ||
+                      status.state === "syncing" ||
+                      status.state === "pending_confirmation"
+                        ? t("settings.librarySync.icloudDriveConnectedHint")
+                        : undefined
+                    }
                   >
                     {badge && (
                       <StatusBadge
@@ -2104,30 +2185,6 @@ export default function LibrarySyncSettings({
                           >
                             {t("settings.librarySync.actions.switchAccount")}
                           </Button>
-                        </div>
-                      )}
-
-                    {status.connectedLibrary &&
-                      status.connectedLibrary.siblingLibraries.length > 0 && (
-                        <div className="pl-6 flex flex-col gap-1.5 pt-1">
-                          {status.connectedLibrary.siblingLibraries.map((sib) => (
-                            <div
-                              key={sib.libraryId}
-                              className="flex items-center justify-between gap-2 text-[12.5px] bg-surface-solid/80 rounded-[6px] px-3 py-2 border border-border-subtle"
-                            >
-                              <span className="font-medium text-text-primary">
-                                {t("settings.librarySync.libraryCode", {
-                                  code: sib.displayCode,
-                                })}
-                              </span>
-                              {sib.isConnected && (
-                                <StatusBadge
-                                  tone="accent"
-                                  label={t("settings.librarySync.connectedTag")}
-                                />
-                              )}
-                            </div>
-                          ))}
                         </div>
                       )}
                   </div>
@@ -2303,9 +2360,7 @@ export default function LibrarySyncSettings({
         open={confirmModal === "switch_account"}
         testId="library-sync-switch-account-dialog"
         title={t("settings.librarySync.switchAccountDialog.title")}
-        body={t("settings.librarySync.switchAccountDialog.body", {
-          code: status?.pausedAccountInfo?.displayCode ?? "",
-        })}
+        body={t("settings.librarySync.switchAccountDialog.body")}
         warning={
           status?.pausedAccountInfo?.hasUnresolvedStage
             ? t("settings.librarySync.switchAccountDialog.unresolvedWarning")

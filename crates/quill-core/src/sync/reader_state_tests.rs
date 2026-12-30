@@ -239,10 +239,11 @@ async fn connect_create_new_library(core: &Arc<Core>) -> LibraryId {
     .await
     .expect("confirm empty_destination");
     let confirm: ConfirmSyncResult = serde_json::from_value(confirm_val).unwrap();
-    assert!(confirm.library_id.is_some());
+    assert_eq!(confirm.scenario, "empty_destination");
     let dest = load_active_destination(&core.db)
         .unwrap()
         .expect("active destination after create");
+    assert_eq!(dest.destination.library_id.as_str(), "default");
     dest.destination.library_id
 }
 
@@ -252,7 +253,6 @@ async fn connect_join_existing_library(core: &Arc<Core>, library_id: &LibraryId)
         "library_sync_check_icloud",
         &json!({
             "mode": "auto",
-            "targetLibraryId": library_id.as_str(),
         })
         .to_string(),
     )
@@ -265,7 +265,6 @@ async fn connect_join_existing_library(core: &Arc<Core>, library_id: &LibraryId)
         &json!({
             "scenario": "join_existing_v2",
             "inspectionHandle": check.inspection_handle,
-            "targetLibraryId": library_id.as_str(),
         })
         .to_string(),
     )
@@ -285,7 +284,11 @@ async fn connect_join_existing_library(core: &Arc<Core>, library_id: &LibraryId)
     .await
     .expect("confirm join_existing_v2");
     let confirm: ConfirmSyncResult = serde_json::from_value(confirm_val).unwrap();
-    assert_eq!(confirm.library_id.as_deref(), Some(library_id.as_str()));
+    assert_eq!(confirm.scenario, "join_existing_v2");
+    let joined_dest = load_active_destination(&core.db)
+        .unwrap()
+        .expect("active destination after join");
+    assert_eq!(&joined_dest.destination.library_id, library_id);
 }
 
 struct PairedLibraries {
@@ -2036,7 +2039,6 @@ async fn low_space_offline_states_and_account_isolation_preserved() {
         &json!({
             "scenario": "join_existing_v2",
             "inspectionHandle": check_other.inspection_handle,
-            "targetLibraryId": pair.library_id.as_str(),
             "accountSwitchApproved": true,
         })
         .to_string(),

@@ -266,6 +266,10 @@ impl SyncObjectProvider for DynWorkerProviderRef<'_> {
         self.0.has_unresolved_placeholders(library_prefix)
     }
 
+    fn has_unconfirmed_objects(&self, library_prefix: &str) -> bool {
+        self.0.has_unconfirmed_objects(library_prefix)
+    }
+
     fn unresolved_discovery_reason(&self, library_prefix: &str) -> Option<String> {
         self.0.unresolved_discovery_reason(library_prefix)
     }
@@ -319,6 +323,33 @@ impl Default for SyncWorkerStatus {
             has_unresolved_placeholders: false,
             completed_passes: 0,
             last_error_code: None,
+        }
+    }
+}
+
+/// Strictly redacted IPC signal emitted by `SyncWorker` on
+/// `sync:status-changed` (never leaks library IDs, sibling IDs, paths, or
+/// tokens over IPC).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RedactedWorkerStatusSignal {
+    state: WorkerState,
+    verified_complete: bool,
+    last_verified_sync_at: Option<i64>,
+    has_siblings: bool,
+    has_unresolved_placeholders: bool,
+    has_error: bool,
+}
+
+impl From<&SyncWorkerStatus> for RedactedWorkerStatusSignal {
+    fn from(s: &SyncWorkerStatus) -> Self {
+        Self {
+            state: s.state,
+            verified_complete: s.verified_complete,
+            last_verified_sync_at: s.last_verified_sync_at,
+            has_siblings: !s.sibling_library_ids.is_empty(),
+            has_unresolved_placeholders: s.has_unresolved_placeholders,
+            has_error: s.last_error_code.is_some(),
         }
     }
 }
@@ -1185,7 +1216,7 @@ impl SyncWorker {
             st.last_error_code = Some(code.to_string());
             st.clone()
         };
-        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+        self.emit_redacted_status(&snapshot);
     }
 
     /// Trigger an immediate non-blocking manual sync (bypasses local-edit
@@ -2141,7 +2172,7 @@ impl SyncWorker {
                     && !session_aborted.load(Ordering::Acquire)
                     && self.is_binding_still_active(token)
                 {
-                    self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+                    self.emit_redacted_status(&snapshot);
                 }
                 (true, placeholder_recheck_after)
             }
@@ -2163,7 +2194,7 @@ impl SyncWorker {
                         st.last_error_code = Some("remote_format_unsupported".to_string());
                         st.clone()
                     };
-                    self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+                    self.emit_redacted_status(&snapshot);
                 }
                 (false, None)
             }
@@ -2271,7 +2302,7 @@ impl SyncWorker {
             st.last_error_code = Some("account_mismatch".to_string());
             st.clone()
         };
-        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+        self.emit_redacted_status(&snapshot);
     }
 
     fn update_error_status(&self, session_gen: u64, stop_flag: &AtomicBool, code: &str) {
@@ -2280,14 +2311,18 @@ impl SyncWorker {
         }
         let snapshot = {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            st.state = WorkerState::Error;
+            st.state = if code == "ambiguous_sibling_libraries" {
+                WorkerState::AmbiguousSiblings
+            } else {
+                WorkerState::Error
+            };
             st.verified_complete = false;
             st.completed_passes = st.completed_passes.saturating_add(1);
             st.last_error_code = Some(code.to_string());
             st.clone()
         };
         if self.is_session_current(session_gen, stop_flag) {
-            self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+            self.emit_redacted_status(&snapshot);
         }
     }
 
@@ -2302,15 +2337,26 @@ impl SyncWorker {
             })
     }
 
+    fn emit_redacted_status(&self, snapshot: &SyncWorkerStatus) {
+        let signal = RedactedWorkerStatusSignal::from(snapshot);
+        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &signal);
+    }
+
     fn emit_status_snapshot(&self) {
         let snapshot = self.status();
-        self.host.emit_json(SYNC_STATUS_CHANGED_EVENT, &snapshot);
+        self.emit_redacted_status(&snapshot);
     }
 }
 
 fn classify_raw_error_str(raw: &str) -> Option<&'static str> {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("quota_exceeded") {
+    if lower.contains("ambiguous_sibling_libraries") {
+        Some("ambiguous_sibling_libraries")
+    } else if lower.contains("remote_library_missing") {
+        Some("remote_library_missing")
+    } else if lower.contains("incomplete_discovery") {
+        Some("incomplete_discovery")
+    } else if lower.contains("quota_exceeded") {
         Some("quota_exceeded")
     } else if lower.contains("offline") {
         Some("offline")
