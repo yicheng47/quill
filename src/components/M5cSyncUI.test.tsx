@@ -614,7 +614,8 @@ describe("M5c sync reader and library UI", () => {
       );
     });
     expect(container.textContent).toContain("Note from Mac A");
-    expect(container.textContent).toContain("Note cleared on another device");
+    expect(container.textContent).toContain("Note cleared");
+    expect(container.textContent).not.toContain("Note cleared on another device");
 
     const textarea = container.querySelector<HTMLTextAreaElement>("textarea")!;
     await act(async () => {
@@ -673,6 +674,54 @@ describe("M5c sync reader and library UI", () => {
       expectedStateToken: "st1.note-v2",
     });
     expect(onResolved).toHaveBeenCalledWith("My combined draft note");
+
+    // Locally cleared and unknown-origin cleared variants use neutral cleared copy (no false "another device" claim) in EN and ZH.
+    const localAndUnknownClearedState: HighlightSyncStateView = {
+      highlightId: "hl-2",
+      bookId: "book-1",
+      noteStateToken: "st1.note-cleared",
+      hasNoteConflict: true,
+      noteVariants: [
+        { value: null, versionTokens: ["v1.local-clear"], origin: "this_device" },
+        { value: null, versionTokens: ["v1.unk-clear"], origin: "unknown" },
+        { value: "Remote note text", versionTokens: ["v1.rem"], origin: "other_device" },
+      ],
+      allNoteVersionTokens: ["v1.local-clear", "v1.unk-clear", "v1.rem"],
+      color: "yellow",
+      survival: null,
+    };
+    await act(async () => {
+      root.render(
+        <HighlightNoteConflictEditor
+          key="hl-2"
+          syncState={localAndUnknownClearedState}
+          expanded={true}
+          onExpand={onExpand}
+          onCancel={onCancel}
+          onResolved={onResolved}
+        />,
+      );
+    });
+    const variantRows = Array.from(
+      container.querySelectorAll('[data-testid="highlight-note-conflict-editor"] .divide-y > div'),
+    );
+    expect(variantRows).toHaveLength(3);
+    expect(variantRows[0].textContent).toContain("Saved on this Mac");
+    expect(variantRows[0].textContent).toContain("Note cleared");
+    expect(variantRows[0].textContent).not.toContain("another device");
+    expect(variantRows[1].textContent).toContain("Version 2");
+    expect(variantRows[1].textContent).toContain("Note cleared");
+    expect(variantRows[1].textContent).not.toContain("another device");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(variantRows[0].textContent).toContain("保存于此 Mac");
+    expect(variantRows[0].textContent).toContain("笔记已清空");
+    expect(variantRows[0].textContent).not.toContain("其他设备");
+    expect(variantRows[1].textContent).toContain("版本 2");
+    expect(variantRows[1].textContent).toContain("笔记已清空");
+    expect(variantRows[1].textContent).not.toContain("其他设备");
   });
 
   it("handles Keep, two-step Delete with descendant consequences, and stale rejection in SurvivalReview", async () => {
@@ -785,6 +834,96 @@ describe("M5c sync reader and library UI", () => {
     });
     await flush();
     expect(onUpdated).toHaveBeenCalledTimes(1);
+
+    // Membership-only book survival surfaces collection link consequences in Step 1 and Step 2 (EN & ZH).
+    const membershipBookSurvival = makeSurvival({
+      entityKind: "book",
+      entityId: "book-mem",
+      bookId: "book-mem",
+      causes: [
+        {
+          kind: "surviving_descendant",
+          field: null,
+          descendantKind: "collection_membership",
+          descendantId: "col-1:book-mem",
+          reviewCount: null,
+        },
+      ],
+      highlightCount: 0,
+      bookmarkCount: 0,
+      vocabCount: 0,
+      chatCount: 0,
+      collectionMembershipCount: 1,
+    });
+    await act(async () => {
+      root.render(
+        <BookSurvivalReviewModal
+          open={true}
+          book={makeBook({ id: "book-mem", title: "Collected Book" })}
+          survival={membershipBookSurvival}
+          onClose={onClose}
+          onResolved={onResolved}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Affects 1 collection link");
+    const bookMemDeleteStep1 = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Delete…"),
+    )!;
+    await act(async () => {
+      bookMemDeleteStep1.click();
+    });
+    expect(container.textContent).toContain("This also removes 1 collection link.");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(container.textContent).toContain("同时还会移除 1 个书单关联。");
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    // Membership-only collection survival banner surfaces collection link consequences on delete confirmation (EN & ZH).
+    const membershipCollectionSurvival = makeSurvival({
+      entityKind: "collection",
+      entityId: "col-1",
+      bookId: null,
+      causes: [
+        {
+          kind: "surviving_descendant",
+          field: null,
+          descendantKind: "collection_membership",
+          descendantId: "col-1:book-1",
+          reviewCount: null,
+        },
+      ],
+      highlightCount: 0,
+      bookmarkCount: 0,
+      vocabCount: 0,
+      chatCount: 0,
+      collectionMembershipCount: 2,
+    });
+    await act(async () => {
+      root.render(
+        <EntitySurvivalBanner
+          survival={membershipCollectionSurvival}
+          itemLabel="Favorites"
+          onUpdated={onUpdated}
+        />,
+      );
+    });
+    const colDeleteStep1 = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Delete…"),
+    )!;
+    await act(async () => {
+      colDeleteStep1.click();
+    });
+    expect(container.textContent).toContain("This also removes 2 collection links.");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(container.textContent).toContain("同时还会移除 2 个书单关联。");
   });
 
   it("surfaces availability states and retry independently across BookGrid, BookList, HomeView, and BookWaitingView while omitting sync affordances for ready books", async () => {
@@ -922,9 +1061,31 @@ describe("M5c sync reader and library UI", () => {
     await flush();
     expect(container.textContent).toContain("Retry download");
 
-    // BookWaitingView handles verification_failed, offline, low_space, and disconnected states
+    // BookWaitingView shows an indeterminate progressbar (with zero fake byte percentage) ONLY while downloading
     const onBack = vi.fn();
     const onOpenSync = vi.fn();
+    await act(async () => {
+      root.render(
+        <BookWaitingView
+          book={downloadingBook}
+          availability="downloading"
+          syncControlsEnabled={true}
+          onBackToLibrary={onBack}
+          onRetryDownload={() => onRetryBook(downloadingBook.id)}
+          onOpenLibrarySync={onOpenSync}
+        />,
+      );
+    });
+    const indeterminateBar = container.querySelector(
+      '[data-testid="book-waiting-indeterminate-progress"]',
+    );
+    expect(indeterminateBar).not.toBeNull();
+    expect(indeterminateBar?.getAttribute("role")).toBe("progressbar");
+    expect(indeterminateBar?.getAttribute("aria-valuenow")).toBeNull();
+    expect(container.textContent).toContain("Downloading this book");
+    expect(container.textContent).not.toMatch(/\b\d+%\b/);
+
+    // BookWaitingView handles verification_failed, offline, low_space, and disconnected states without progressbar
     await act(async () => {
       root.render(
         <BookWaitingView
@@ -938,6 +1099,7 @@ describe("M5c sync reader and library UI", () => {
         />,
       );
     });
+    expect(container.querySelector('[data-testid="book-waiting-indeterminate-progress"]')).toBeNull();
     expect(container.textContent).toContain("Couldn't verify this book file");
     expect(container.textContent).toContain("Retry download");
 

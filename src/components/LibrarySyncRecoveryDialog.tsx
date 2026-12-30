@@ -137,6 +137,11 @@ export default function LibrarySyncRecoveryDialog({
             >
               {body}
             </p>
+            {!hasIncompleteRun && (
+              <p className="text-[12px] text-text-tertiary leading-[1.45]">
+                {t("settings.librarySync.recovery.launchLaterNote")}
+              </p>
+            )}
           </div>
           <button
             type="button"

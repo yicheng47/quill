@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Check, GitBranch, Loader2 } from "lucide-react";
+import { AlertCircle, Check, GitBranch, Loader2, X } from "lucide-react";
 import type {
   ReadingPositionOptionView,
   ReadingPositionsStateView,
@@ -228,13 +228,30 @@ export default function ReadingPositionPicker({
       }`}
     >
       <div className="flex flex-col gap-1">
-        <div className="flex items-center gap-2">
-          <GitBranch size={14} className="text-accent-fg shrink-0" />
-          <h2 id={titleId} className="text-[14px] font-semibold leading-snug">
-            {positions.options.length === 2
-              ? t("syncConflict.positions.twoTitle")
-              : t("syncConflict.positions.manyTitle", { count: positions.options.length })}
-          </h2>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <GitBranch size={14} className="text-accent-fg shrink-0" />
+            <h2 id={titleId} className="text-[14px] font-semibold leading-snug truncate">
+              {positions.options.length === 2
+                ? t("syncConflict.positions.twoTitle")
+                : t("syncConflict.positions.manyTitle", { count: positions.options.length })}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              triggerRef.current?.focus();
+            }}
+            aria-label={t("common.dismiss")}
+            className={`size-6 rounded-control flex items-center justify-center shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-focus-ring ${
+              isDarkPaper
+                ? "text-[#A39A8E] hover:text-[#F0EAE1] hover:bg-white/10"
+                : "text-text-tertiary hover:text-text-primary hover:bg-surface-hover"
+            }`}
+          >
+            <X size={13.5} />
+          </button>
         </div>
         <p
           id={descId}

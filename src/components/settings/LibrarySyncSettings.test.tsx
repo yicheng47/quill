@@ -141,8 +141,13 @@ describe("LibrarySyncSettings", () => {
 
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
     expect(mocks.invoke).toHaveBeenCalledWith("library_sync_get_status");
-    expect(container.textContent).toContain("Off");
+    expect(container.textContent).toContain("Off · 2 books on this Mac");
     expect(container.textContent).toContain("Check iCloud…");
+    const howItWorks = container.querySelector('[data-testid="library-sync-how-it-works"]')!;
+    expect(howItWorks).not.toBeNull();
+    expect(howItWorks.textContent).toContain("One library across your devices");
+    expect(howItWorks.textContent).toContain("Always readable offline");
+    expect(howItWorks.textContent).toContain("Review before anything uploads");
 
     const checkBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="library-sync-check-btn"]',
@@ -383,17 +388,28 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
+    // One-pane legacy mode auto-previews Merge first; switching to Copy to this Mac only
+    // re-previews using the saved inspectionHandle without upload disclosure.
     expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
-    const previewCopyBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Preview copy…"),
+    const copyRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-copy-btn"]',
     )!;
     await act(async () => {
-      previewCopyBtn.click();
+      copyRadio.click();
     });
     await flush();
 
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_preview", {
+      scenario: "legacy_local_copy_back",
+      inspectionHandle: "insp-legacy",
+      explicitBaselineId: null,
+      accountSwitchApproved: false,
+      materializeEvicted: false,
+    });
+
     // NO upload disclosure shown on local copy-back!
     expect(container.querySelector('[data-testid="library-sync-disclosure"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-auto-keep-both-note"]')).toBeNull();
     const copyBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="library-sync-confirm-btn"]',
     )!;
@@ -427,7 +443,7 @@ describe("LibrarySyncSettings", () => {
     expect(container.textContent).toContain("Newer changes are on this Mac");
   });
 
-  it("renders only engine-allowed conflict choices and blocks confirmation until resolved", async () => {
+  it("auto-keeps reading-position and highlight-note conflicts on v2 sync while requiring explicit choices for metadata, color, and deleted-vs-edited exceptions", async () => {
     mocks.invoke.mockImplementation(async (cmd) => {
       if (cmd === "library_sync_get_status") return baseStatus();
       if (cmd === "library_sync_check_icloud") {
@@ -442,7 +458,7 @@ describe("LibrarySyncSettings", () => {
             scenario: "legacy_migrate_to_v2",
             counts: {
               ...basePreview().counts,
-              conflictsRequiringDecision: 1,
+              conflictsRequiringDecision: 4,
             },
             conflicts: [
               {
@@ -468,6 +484,70 @@ describe("LibrarySyncSettings", () => {
                   "keep_local_as_new_edit",
                   "keep_both_as_conflict",
                 ],
+              },
+              {
+                conflictId: "highlight:hl-note:note",
+                kind: "concurrent_local_and_remote_edit",
+                domain: "highlights",
+                entityId: "hl-note",
+                bookTitle: "Dune",
+                bookAuthor: "Frank Herbert",
+                itemLabel: "Fear is the mind-killer",
+                field: "note",
+                localSummary: "Local note",
+                remoteSummary: "Remote note",
+                localValueKind: "literal",
+                remoteValueKind: "literal",
+                localStatus: null,
+                remoteStatus: null,
+                localProgress: null,
+                remoteProgress: null,
+                requiresDecision: true,
+                allowedChoices: [
+                  "keep_remote_or_baseline",
+                  "keep_local_as_new_edit",
+                  "keep_both_as_conflict",
+                ],
+              },
+              {
+                conflictId: "highlight:hl-color:color",
+                kind: "ambiguous_field_difference",
+                domain: "highlights",
+                entityId: "hl-color",
+                bookTitle: "Dune",
+                bookAuthor: "Frank Herbert",
+                itemLabel: "Fear is the mind-killer",
+                field: "color",
+                localSummary: "yellow",
+                remoteSummary: "blue",
+                localValueKind: "literal",
+                remoteValueKind: "literal",
+                localStatus: null,
+                remoteStatus: null,
+                localProgress: null,
+                remoteProgress: null,
+                requiresDecision: true,
+                allowedChoices: ["keep_remote_or_baseline", "keep_local_as_new_edit"],
+              },
+              {
+                conflictId: "book:dune:title",
+                kind: "ambiguous_field_difference",
+                domain: "books",
+                entityId: "dune",
+                bookTitle: "Dune",
+                bookAuthor: "Frank Herbert",
+                itemLabel: null,
+                field: "title",
+                localSummary: "Dune (Local)",
+                remoteSummary: "Dune (iCloud)",
+                localValueKind: "literal",
+                remoteValueKind: "literal",
+                localStatus: null,
+                remoteStatus: null,
+                localProgress: null,
+                remoteProgress: null,
+                requiresDecision: true,
+                allowedChoices: ["keep_remote_or_baseline", "keep_local_as_new_edit"],
               },
             ],
           }),
@@ -499,19 +579,21 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
+    // Calm auto keep-both reassurance card is shown without claiming "nothing will be overwritten".
+    const autoNote = container.querySelector('[data-testid="library-sync-auto-keep-both-note"]')!;
+    expect(autoNote).not.toBeNull();
+    expect(autoNote.textContent).toContain("Reading positions and notes keep both versions");
+    expect(autoNote.textContent).not.toContain("nothing will be overwritten");
+
+    // Inline conflict section renders ONLY the 2 exceptional conflicts (color + title), NOT reading position or note!
     const conflictBox = container.querySelector('[data-testid="library-sync-conflicts"]')!;
-    expect(conflictBox.textContent).toContain("Dune");
-    expect(conflictBox.textContent).toContain("Frank Herbert");
-    expect(conflictBox.textContent).toContain("Reading (65%)");
-    expect(conflictBox.textContent).toContain("Reading (80%)");
-    const radios = Array.from(conflictBox.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
-    expect(radios.map((r) => r.value)).toEqual([
-      "keep_remote_or_baseline",
-      "keep_local_as_new_edit",
-      "keep_both_as_conflict",
+    const fieldsets = Array.from(conflictBox.querySelectorAll("fieldset"));
+    expect(fieldsets.map((f) => f.getAttribute("data-conflict-id"))).toEqual([
+      "highlight:hl-color:color",
+      "book:dune:title",
     ]);
 
-    // Checking disclosure alone is NOT enough while conflict is unresolved!
+    // Checking disclosure alone is NOT enough while exceptional conflicts are unresolved!
     await act(async () => {
       container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!.click();
     });
@@ -520,9 +602,12 @@ describe("LibrarySyncSettings", () => {
     )!;
     expect(confirmBtn.disabled).toBe(true);
 
-    // Selecting "Keep both" enables confirmation and submits the validated decision.
+    // Resolving both explicit conflicts enables confirmation and submits BOTH auto keep-both + explicit decisions!
+    const colorRadios = fieldsets[0].querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    const titleRadios = fieldsets[1].querySelectorAll<HTMLInputElement>('input[type="radio"]');
     await act(async () => {
-      radios[2].click();
+      colorRadios[1].click();
+      titleRadios[0].click();
     });
     expect(confirmBtn.disabled).toBe(false);
 
@@ -533,7 +618,12 @@ describe("LibrarySyncSettings", () => {
 
     expect(mocks.invoke).toHaveBeenCalledWith("library_sync_confirm", {
       previewHandle: "prev-conflict",
-      decisions: { "book:dune:reading_state": "keep_both_as_conflict" },
+      decisions: {
+        "book:dune:reading_state": "keep_both_as_conflict",
+        "highlight:hl-note:note": "keep_both_as_conflict",
+        "highlight:hl-color:color": "keep_local_as_new_edit",
+        "book:dune:title": "keep_remote_or_baseline",
+      },
       acknowledgedDisclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
       accountSwitchConfirmed: false,
     });
@@ -596,8 +686,9 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
     const dialog = document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')!;
-    expect(dialog.textContent).toContain("1 uploads waiting");
-    expect(dialog.textContent).toContain("2 books still downloading");
+    expect(dialog.textContent).toContain("3 downloaded books");
+    expect(dialog.textContent).toContain("1 pending upload item");
+    expect(dialog.textContent).toContain("remaining 2 books won't download");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -718,7 +809,7 @@ describe("LibrarySyncSettings", () => {
       document.body
         .querySelector('[data-testid="library-sync-switch-account-dialog"]')!
         .querySelectorAll("button"),
-    ).find((b) => b.textContent?.includes("Check current account…"))!;
+    ).find((b) => b.textContent?.includes("Check current account"))!;
     await act(async () => {
       confirmSwitchBtn.click();
     });
@@ -1269,7 +1360,7 @@ describe("LibrarySyncSettings", () => {
     expect(attention.textContent).toContain("上传与清理已安全暂停");
     expect(attention.textContent).toContain("保持所有书库与本地修改原样未动");
     expect(attention.textContent).not.toContain("仅保留一个");
-    expect(attention.textContent).toContain("重试");
+    expect(attention.textContent).toContain("再次检查");
   });
 
   it("renders Pencil-aligned first-sync, empty-Mac join, populated-Mac join, and remote_library_missing attention copy in EN and ZH without library IDs", async () => {
@@ -1476,7 +1567,7 @@ describe("LibrarySyncSettings", () => {
     await flush();
 
     // Mount refresh updates Pending transfers and attention banner without needing a backend push event.
-    expect(container.textContent).toContain("1 upload waiting");
+    expect(container.textContent).toContain("1 pending upload item");
     expect(onStatusChange).toHaveBeenCalledWith(
       expect.objectContaining({
         connectedLibrary: expect.objectContaining({ pendingUploads: 1 }),
@@ -1489,7 +1580,7 @@ describe("LibrarySyncSettings", () => {
       window.dispatchEvent(new Event("focus"));
     });
     await flush();
-    expect(container.textContent).toContain("2 uploads waiting");
+    expect(container.textContent).toContain("2 pending upload items");
 
     // Another edit occurs before clicking Disconnect…; awaiting local refresh before opening dialog shows fresh warning.
     livePending = 3;
@@ -1501,7 +1592,7 @@ describe("LibrarySyncSettings", () => {
     await flush();
     const dialog = document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')!;
     expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain("Uploads haven't finished yet (3 waiting)");
+    expect(dialog.textContent).toContain("3 pending upload items will stay on this Mac");
 
     // Close dialog, test the primary `requiresFreshSetup` Disconnect button with fresh pending work
     // and with a rejected local status read (must fail closed to error banner, never open dialog with stale counts).
@@ -1556,7 +1647,7 @@ describe("LibrarySyncSettings", () => {
       '[data-testid="library-sync-disconnect-dialog"]',
     )!;
     expect(reapprovalDialog).not.toBeNull();
-    expect(reapprovalDialog.textContent).toContain("Uploads haven't finished yet (5 waiting)");
+    expect(reapprovalDialog.textContent).toContain("5 pending upload items will stay on this Mac");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -1573,5 +1664,878 @@ describe("LibrarySyncSettings", () => {
     await flush();
     expect(document.body.querySelector('[data-testid="library-sync-disconnect-dialog"]')).toBeNull();
     expect(container.querySelector('[data-testid="library-sync-error-banner"]')).not.toBeNull();
+  });
+
+  it("auto-submits keep_both_as_conflict on join_existing_v2 with zero manual conflict wizard when only reading-position and note diffs exist", async () => {
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "preview_ready",
+          inspectionHandle: "insp-join-auto",
+          hasLegacyFiles: false,
+          legacyBookCount: 0,
+          missingLocalBookCount: 0,
+          preview: basePreview({
+            previewHandle: "prev-join-auto",
+            scenario: "join_existing_v2",
+            counts: {
+              ...basePreview().counts,
+              conflictsRequiringDecision: 2,
+            },
+            conflicts: [
+              {
+                conflictId: "book:b1:reading_state",
+                kind: "ambiguous_field_difference",
+                domain: "reading_state",
+                entityId: "b1",
+                bookTitle: "Dune",
+                bookAuthor: "Frank Herbert",
+                itemLabel: null,
+                field: "position",
+                localSummary: "reading 25%",
+                remoteSummary: "reading 70%",
+                localValueKind: "reading_state",
+                remoteValueKind: "reading_state",
+                localStatus: "reading",
+                remoteStatus: "reading",
+                localProgress: 25,
+                remoteProgress: 70,
+                requiresDecision: true,
+                allowedChoices: [
+                  "keep_remote_or_baseline",
+                  "keep_local_as_new_edit",
+                  "keep_both_as_conflict",
+                ],
+              },
+              {
+                conflictId: "highlight:h1:note",
+                kind: "ambiguous_field_difference",
+                domain: "highlights",
+                entityId: "h1",
+                bookTitle: "Dune",
+                bookAuthor: "Frank Herbert",
+                itemLabel: "Passage",
+                field: "note",
+                localSummary: "Note A",
+                remoteSummary: "Note B",
+                localValueKind: "literal",
+                remoteValueKind: "literal",
+                localStatus: null,
+                remoteStatus: null,
+                localProgress: null,
+                remoteProgress: null,
+                requiresDecision: true,
+                allowedChoices: [
+                  "keep_remote_or_baseline",
+                  "keep_local_as_new_edit",
+                  "keep_both_as_conflict",
+                ],
+              },
+            ],
+          }),
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_confirm") {
+        return {
+          runId: "run-join-auto",
+          scenario: "join_existing_v2",
+          phase: "publishing",
+          booksCopiedLocally: 0,
+          totalLocalBooks: 5,
+          awaitingRemoteConfirmation: true,
+          hasVerifiedBackup: true,
+        };
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+
+    // No manual conflict wizard shown; calm reassurance card is visible.
+    expect(container.querySelector('[data-testid="library-sync-conflicts"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-auto-keep-both-note"]')).not.toBeNull();
+
+    // Disclosure checkbox alone enables confirm and submits auto keep_both_as_conflict decisions.
+    const confirmBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-confirm-btn"]',
+    )!;
+    expect(confirmBtn.disabled).toBe(true);
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!.click();
+    });
+    expect(confirmBtn.disabled).toBe(false);
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush();
+
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_confirm", {
+      previewHandle: "prev-join-auto",
+      decisions: {
+        "book:b1:reading_state": "keep_both_as_conflict",
+        "highlight:h1:note": "keep_both_as_conflict",
+      },
+      acknowledgedDisclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+      accountSwitchConfirmed: false,
+    });
+  });
+
+  it("requires explicit choices for ALL conflicts on legacy_local_copy_back with zero upload disclosure, resets state on mode switch, and recovers from stale inspectionHandle", async () => {
+    let checkSeq = 0;
+    let expireNextSwitchPreview = true;
+    const positionConflict = {
+      conflictId: "book:b1:reading_state",
+      kind: "ambiguous_field_difference",
+      domain: "reading_state",
+      entityId: "b1",
+      bookTitle: "Dune",
+      bookAuthor: "Frank Herbert",
+      itemLabel: null,
+      field: "position",
+      localSummary: "reading 30%",
+      remoteSummary: "reading 60%",
+      localValueKind: "reading_state",
+      remoteValueKind: "reading_state",
+      localStatus: "reading",
+      remoteStatus: "reading",
+      localProgress: 30,
+      remoteProgress: 60,
+      requiresDecision: true,
+      allowedChoices: [
+        "keep_remote_or_baseline" as const,
+        "keep_local_as_new_edit" as const,
+        "keep_both_as_conflict" as const,
+      ],
+    };
+
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        checkSeq += 1;
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: `insp-leg-${checkSeq}`,
+          hasLegacyFiles: true,
+          legacyBookCount: 3,
+          missingLocalBookCount: 1,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview") {
+        const scenario = String(args?.scenario ?? "");
+        const handle = String(args?.inspectionHandle ?? "");
+        if (scenario === "legacy_local_copy_back" && handle === "insp-leg-1" && expireNextSwitchPreview) {
+          expireNextSwitchPreview = false;
+          throw "sync_error:stale_preview";
+        }
+        if (scenario === "legacy_local_copy_back") {
+          return basePreview({
+            previewHandle: `prev-copy-${checkSeq}`,
+            scenario: "legacy_local_copy_back",
+            requiresUploadConsent: false,
+            disclosureId: null,
+            counts: {
+              ...basePreview().counts,
+              toUpload: 0,
+              conflictsRequiringDecision: 1,
+            },
+            conflicts: [
+              {
+                ...positionConflict,
+                // Even if keep_both_as_conflict were present, local copy-back MUST require explicit choice!
+                allowedChoices: ["keep_remote_or_baseline", "keep_local_as_new_edit"],
+              },
+            ],
+          });
+        }
+        return basePreview({
+          previewHandle: `prev-mig-${checkSeq}`,
+          scenario: "legacy_migrate_to_v2",
+          requiresUploadConsent: true,
+          disclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+          counts: {
+            ...basePreview().counts,
+            conflictsRequiringDecision: 1,
+          },
+          conflicts: [positionConflict],
+        });
+      }
+      if (cmd === "library_sync_confirm") {
+        return {
+          runId: "run-copy-explicit",
+          scenario: "legacy_local_copy_back",
+          phase: "completed",
+          booksCopiedLocally: 3,
+          totalLocalBooks: 3,
+          awaitingRemoteConfirmation: false,
+          hasVerifiedBackup: true,
+        };
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    // 1. Check iCloud -> immediately lands in one-pane legacy view defaulted to Merge & turn on iCloud Sync!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+
+    const migrateRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-migrate-btn"]',
+    )!;
+    const copyRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-copy-btn"]',
+    )!;
+    expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
+    expect(copyRadio.getAttribute("aria-checked")).toBe("false");
+
+    // In Merge mode: position diff is auto-kept and disclosure is shown unchecked.
+    expect(container.querySelector('[data-testid="library-sync-conflicts"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-auto-keep-both-note"]')).not.toBeNull();
+    const disclosureCheckbox = container.querySelector<HTMLInputElement>(
+      "#library-sync-disclosure-checkbox",
+    )!;
+    await act(async () => {
+      disclosureCheckbox.click();
+    });
+    expect(disclosureCheckbox.checked).toBe(true);
+
+    // 2. Switch to Copy to this Mac only -> stale handle triggers fresh check fallback -> disclosure hidden + explicit choice required!
+    await act(async () => {
+      copyRadio.click();
+    });
+    await flush();
+
+    expect(checkSeq).toBe(2);
+    expect(copyRadio.getAttribute("aria-checked")).toBe("true");
+    expect(container.querySelector('[data-testid="library-sync-disclosure"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-auto-keep-both-note"]')).toBeNull();
+
+    const conflictBox = container.querySelector('[data-testid="library-sync-conflicts"]')!;
+    expect(conflictBox).not.toBeNull();
+    expect(conflictBox.textContent).toContain("Dune");
+
+    const confirmBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-confirm-btn"]',
+    )!;
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Switch back to Merge -> disclosure MUST start unchecked again (prior consent cleared on switch)!
+    await act(async () => {
+      migrateRadio.click();
+    });
+    await flush();
+    expect(
+      container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!.checked,
+    ).toBe(false);
+
+    // Switch back to Copy, choose local position, and confirm -> sends explicit decision + null disclosure!
+    await act(async () => {
+      copyRadio.click();
+    });
+    await flush();
+    const copyRadios = container
+      .querySelector('[data-testid="library-sync-conflicts"]')!
+      .querySelectorAll<HTMLInputElement>('input[type="radio"]');
+    await act(async () => {
+      copyRadios[1].click();
+    });
+    const confirmCopyBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-confirm-btn"]',
+    )!;
+    expect(confirmCopyBtn.disabled).toBe(false);
+    await act(async () => {
+      confirmCopyBtn.click();
+    });
+    await flush();
+
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_confirm", {
+      previewHandle: "prev-copy-2",
+      decisions: { "book:b1:reading_state": "keep_local_as_new_edit" },
+      acknowledgedDisclosureId: null,
+      accountSwitchConfirmed: false,
+    });
+  });
+
+  it("refreshes local status on any failed confirm and exits preview when a local incomplete recovery run was created", async () => {
+    let confirmFailedWithLocalRun = false;
+    let statusCalls = 0;
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") {
+        statusCalls += 1;
+        return baseStatus({
+          recovery: {
+            ...baseStatus().recovery,
+            needsAttention: confirmFailedWithLocalRun,
+            incompleteRun: confirmFailedWithLocalRun
+              ? {
+                  runId: "rec-interrupted-1",
+                  scenario: "join_existing_v2",
+                  phase: "publishing",
+                  canResume: true,
+                  canRollback: true,
+                  canCancel: false,
+                }
+              : null,
+          },
+        });
+      }
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "preview_ready",
+          inspectionHandle: "insp-fail-refresh",
+          hasLegacyFiles: false,
+          legacyBookCount: 0,
+          missingLocalBookCount: 0,
+          preview: basePreview({ previewHandle: "prev-fail-refresh" }),
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_confirm") {
+        confirmFailedWithLocalRun = true;
+        throw "sync_error:offline";
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!.click();
+    });
+
+    const callsBeforeConfirm = statusCalls;
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-btn"]')!
+        .click();
+    });
+    await flush();
+
+    // Failed confirm refreshed status and surfaced the newly created interrupted recovery card with gated buttons.
+    expect(statusCalls).toBeGreaterThan(callsBeforeConfirm);
+    const incompleteCard = container.querySelector('[data-testid="library-sync-incomplete-recovery"]')!;
+    expect(incompleteCard).not.toBeNull();
+    const btns = Array.from(incompleteCard.querySelectorAll("button")).map((b) => b.textContent);
+    expect(btns).toContain("Resume");
+    expect(btns).toContain("Restore");
+    expect(btns).not.toContain("Cancel");
+  });
+
+  it("keeps healthy Up to date separate from failed downloads, distinguishes pending_confirmation Retry from Sync now, renders paused_unsupported, and disables Switch Account on unresolved staging", async () => {
+    let current = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_735_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 5,
+      },
+    });
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return current;
+      if (cmd === "library_sync_retry") return current;
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    // 1. Healthy Up to date card
+    expect(container.querySelector('[data-testid="library-sync-up-to-date-card"]')).not.toBeNull();
+    expect(container.textContent).toContain("Up to date");
+    expect(container.textContent).toContain("5 of 5 books available offline");
+    expect(container.textContent).toContain("No pending uploads");
+
+    // 2. Up to date with failed book download must NOT show the green Up to date card
+    current = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_735_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [
+          { bookId: "b-fail", title: "Far from the Madding Crowd", errorCode: "verification_failed" },
+        ],
+        totalBooks: 5,
+        availableOfflineBooks: 4,
+      },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-up-to-date-card"]')).toBeNull();
+    expect(container.textContent).toContain("Some downloads need attention");
+    expect(container.querySelector('[data-testid="library-sync-failed-books"]')!.textContent).toContain(
+      "Far from the Madding Crowd",
+    );
+
+    // 3. pending_confirmation shows neutral waiting copy + Retry (distinct from Sync now),
+    // including when download-only (zero pending uploads).
+    current = baseStatus({
+      state: "pending_confirmation",
+      connectedLibrary: {
+        lastVerifiedSyncAt: null,
+        pendingUploads: 0,
+        pendingDownloads: 2,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 3,
+      },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    const pendingCard = container.querySelector('[data-testid="library-sync-pending-confirmation-card"]')!;
+    expect(pendingCard).not.toBeNull();
+    expect(pendingCard.textContent).toContain("Waiting for iCloud confirmation");
+    expect(pendingCard.textContent).not.toContain("confirm the upload");
+    expect(pendingCard.textContent).not.toContain("Sync now");
+    expect(container.querySelector('[data-testid="library-sync-last-verified"]')!.textContent).toBe(
+      "Not yet verified",
+    );
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    await flush();
+    expect(pendingCard.textContent).toContain("等待 iCloud 确认同步");
+    expect(pendingCard.textContent).not.toContain("确认上传");
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    await flush();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-retry-btn"]')!.click();
+    });
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_retry");
+
+    // 4. paused_unsupported renders separate Update required card
+    current = baseStatus({
+      state: "paused_unsupported",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_735_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 5,
+      },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-attention"]')!.textContent).toContain(
+      "Update Quill to continue syncing",
+    );
+
+    // 5. Switch Apple Account disables confirmation when hasUnresolvedStage is true
+    current = baseStatus({
+      state: "paused_account_mismatch",
+      pausedAccountInfo: {
+        pendingUploadCount: 2,
+        hasUnresolvedStage: true,
+        reason: "signed_out",
+        requiresFreshSetup: false,
+      },
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_735_000_000_000,
+        pendingUploads: 2,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 5,
+      },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flush();
+    expect(container.textContent).toContain("Sync paused — signed out of iCloud");
+    const switchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Switch Apple Account…"),
+    )!;
+    await act(async () => {
+      switchBtn.click();
+    });
+    await flush();
+    const switchDialog = document.body.querySelector(
+      '[data-testid="library-sync-switch-account-dialog"]',
+    )!;
+    expect(switchDialog.textContent).toContain("Check the current account to preview its library");
+    expect(switchDialog.textContent).toContain("Unresolved staged work blocks switching");
+    const confirmSwitch = Array.from(switchDialog.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Check current account"),
+    )!;
+    expect(confirmSwitch.disabled).toBe(true);
+  });
+
+  it("keeps legacy mode selector usable when default Merge preview fails with remote_library_missing, supports Retry and Copy with null disclosure, and enforces account/cancel guards", async () => {
+    let migrateAttempts = 0;
+    let failCopyWithAccountMismatch = false;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: "insp-missing-v2",
+          hasLegacyFiles: true,
+          legacyBookCount: 2,
+          missingLocalBookCount: 1,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview") {
+        if (args?.scenario === "legacy_migrate_to_v2") {
+          migrateAttempts += 1;
+          throw "sync_error:remote_library_missing";
+        }
+        if (args?.scenario === "legacy_local_copy_back") {
+          if (failCopyWithAccountMismatch) {
+            throw "sync_error:account_mismatch";
+          }
+          return basePreview({
+            previewHandle: "prev-copy-fallback",
+            scenario: "legacy_local_copy_back",
+            requiresUploadConsent: false,
+            disclosureId: null,
+            counts: {
+              ...basePreview().counts,
+              toUpload: 0,
+              toDownload: 2,
+            },
+          });
+        }
+      }
+      if (cmd === "library_sync_confirm") {
+        return {
+          runId: "run-copy-after-missing-v2",
+          scenario: "legacy_local_copy_back",
+          phase: "completed",
+          booksCopiedLocally: 2,
+          totalLocalBooks: 2,
+          awaitingRemoteConfirmation: false,
+          hasVerifiedBackup: true,
+        };
+      }
+      if (cmd === "library_sync_cancel_preview") return null;
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    // 1. Check iCloud -> default Merge fails with remote_library_missing,
+    // but legacy mode selector stays mounted & usable with no confirmable preview or disclosure.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+
+    expect(migrateAttempts).toBe(1);
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
+    const previewErr = container.querySelector('[data-testid="library-sync-legacy-preview-error"]')!;
+    expect(previewErr).not.toBeNull();
+    expect(previewErr.textContent).toContain("previously connected Quill library could not be found");
+    expect(container.querySelector('[data-testid="library-sync-disclosure"]')).toBeNull();
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-btn"]')!
+        .disabled,
+    ).toBe(true);
+
+    // 2. Retry re-runs Merge using the active inspectionHandle.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-legacy-preview-retry-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(migrateAttempts).toBe(2);
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
+
+    // 3. Selecting Copy succeeds with zero upload disclosure and confirms with null disclosure.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-choose-copy-btn"]')!
+        .click();
+    });
+    await flush();
+
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_preview", {
+      scenario: "legacy_local_copy_back",
+      inspectionHandle: "insp-missing-v2",
+      explicitBaselineId: null,
+      accountSwitchApproved: false,
+      materializeEvicted: false,
+    });
+    expect(container.querySelector('[data-testid="library-sync-legacy-preview-error"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-disclosure"]')).toBeNull();
+    const confirmBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-confirm-btn"]',
+    )!;
+    expect(confirmBtn.disabled).toBe(false);
+
+    await act(async () => {
+      confirmBtn.click();
+    });
+    await flush();
+
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_confirm", {
+      previewHandle: "prev-copy-fallback",
+      decisions: {},
+      acknowledgedDisclosureId: null,
+      accountSwitchConfirmed: false,
+    });
+    expect(container.querySelector('[data-testid="library-sync-copy-complete"]')).not.toBeNull();
+
+    // 4. Account guard: account_mismatch during mode switch drops the legacy selector back to idle.
+    failCopyWithAccountMismatch = true;
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-choose-copy-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-error-banner"]')!.textContent).toContain(
+      "Apple Account changed",
+    );
+
+    // 5. Cancel guard: cancelling from a rejected Merge exits cleanly back to idle.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
+    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Cancel",
+    )!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-off"]')).not.toBeNull();
+  });
+
+  it("keeps keyboard focus on the newly checked legacy mode radio across deferred previews and guards repeated requests in both arrow directions", async () => {
+    const pendingPreviews: Array<{
+      scenario: string;
+      resolve: (preview: SyncPreviewView) => void;
+    }> = [];
+
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: "insp-kbd-legacy",
+          hasLegacyFiles: true,
+          legacyBookCount: 2,
+          missingLocalBookCount: 0,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview") {
+        const scenario = String(args?.scenario ?? "");
+        return new Promise<SyncPreviewView>((resolve) => {
+          pendingPreviews.push({ scenario, resolve });
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    // Open one-pane legacy selector and resolve the initial Merge preview.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    expect(pendingPreviews).toHaveLength(1);
+    expect(pendingPreviews[0].scenario).toBe("legacy_migrate_to_v2");
+
+    await act(async () => {
+      pendingPreviews[0].resolve(
+        basePreview({
+          previewHandle: "prev-kbd-mig-1",
+          scenario: "legacy_migrate_to_v2",
+        }),
+      );
+    });
+    await flush();
+
+    const migrateRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-migrate-btn"]',
+    )!;
+    const copyRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-copy-btn"]',
+    )!;
+
+    // Focus Merge radio and press ArrowDown -> moves focus immediately to Copy and starts deferred Copy preview.
+    await act(async () => {
+      migrateRadio.focus();
+    });
+    expect(document.activeElement).toBe(migrateRadio);
+
+    await act(async () => {
+      migrateRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await flush();
+
+    expect(pendingPreviews).toHaveLength(2);
+    expect(pendingPreviews[1].scenario).toBe("legacy_local_copy_back");
+    expect(copyRadio.getAttribute("aria-checked")).toBe("true");
+    expect(copyRadio.getAttribute("aria-disabled")).toBe("true");
+    expect(copyRadio.disabled).toBe(false);
+    expect(document.activeElement).toBe(copyRadio);
+
+    // Pressing ArrowUp or clicking while Copy preview is still pending MUST NOT fire a repeated request or drop focus.
+    await act(async () => {
+      copyRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      migrateRadio.click();
+    });
+    await flush();
+    expect(pendingPreviews).toHaveLength(2);
+    expect(document.activeElement).toBe(copyRadio);
+
+    // Resolve deferred Copy preview -> Copy radio remains focused.
+    await act(async () => {
+      pendingPreviews[1].resolve(
+        basePreview({
+          previewHandle: "prev-kbd-copy-1",
+          scenario: "legacy_local_copy_back",
+          requiresUploadConsent: false,
+          disclosureId: null,
+        }),
+      );
+    });
+    await flush();
+    expect(document.activeElement).toBe(copyRadio);
+    expect(copyRadio.getAttribute("aria-checked")).toBe("true");
+
+    // Press ArrowUp on focused Copy radio -> moves focus back to Merge and starts deferred Merge preview.
+    await act(async () => {
+      copyRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    await flush();
+
+    expect(pendingPreviews).toHaveLength(3);
+    expect(pendingPreviews[2].scenario).toBe("legacy_migrate_to_v2");
+    expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
+    expect(migrateRadio.disabled).toBe(false);
+    expect(document.activeElement).toBe(migrateRadio);
+
+    // Repeated ArrowDown during pending Merge preview is guarded and keeps focus on Merge.
+    await act(async () => {
+      migrateRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await flush();
+    expect(pendingPreviews).toHaveLength(3);
+    expect(document.activeElement).toBe(migrateRadio);
+
+    // Resolve deferred Merge preview -> focus stays on Merge radio.
+    await act(async () => {
+      pendingPreviews[2].resolve(
+        basePreview({
+          previewHandle: "prev-kbd-mig-2",
+          scenario: "legacy_migrate_to_v2",
+        }),
+      );
+    });
+    await flush();
+    expect(document.activeElement).toBe(migrateRadio);
+    expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("uses neutral interrupted recovery copy and hides Restore when canRollback is false", async () => {
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") {
+        return baseStatus({
+          recovery: {
+            needsAttention: true,
+            missingBookCount: 0,
+            invalidBookCount: 0,
+            totalLocalBooks: 2,
+            readableLocalBooks: 2,
+            hasLegacyEvidence: true,
+            incompleteRun: {
+              runId: "rec-staging-1",
+              scenario: "legacy_local_copy_back",
+              phase: "staging",
+              canResume: true,
+              canRollback: false,
+              canCancel: true,
+            },
+            lastCompletedRecovery: null,
+          },
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    const card = container.querySelector('[data-testid="library-sync-incomplete-recovery"]')!;
+    expect(card).not.toBeNull();
+    expect(card.textContent).not.toContain("Backup verified");
+    expect(card.textContent).not.toContain("restore, or cancel");
+    const btns = Array.from(card.querySelectorAll("button")).map((b) => b.textContent);
+    expect(btns).toContain("Resume");
+    expect(btns).toContain("Cancel");
+    expect(btns).not.toContain("Restore");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    await flush();
+    expect(card.textContent).not.toContain("备份已校验");
+    expect(card.textContent).not.toContain("继续、还原或取消");
   });
 });

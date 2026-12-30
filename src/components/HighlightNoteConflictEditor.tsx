@@ -171,6 +171,23 @@ export default function HighlightNoteConflictEditor({
 
   const variants = displayedState.noteVariants;
 
+  const formatVariantLabel = (variant: NoteVariantView, idx: number): string => {
+    const duplicateOrigin =
+      variant.origin !== "unknown" &&
+      variants.filter((v) => v.origin === variant.origin).length > 1;
+    if (variant.origin === "this_device") {
+      return duplicateOrigin
+        ? `${t("syncConflict.notes.savedOnThisMac")} · ${t("syncConflict.notes.versionLabel", { index: idx + 1 })}`
+        : t("syncConflict.notes.savedOnThisMac");
+    }
+    if (variant.origin === "other_device") {
+      return duplicateOrigin
+        ? `${t("syncConflict.notes.savedOnAnotherDevice")} · ${t("syncConflict.notes.versionLabel", { index: idx + 1 })}`
+        : t("syncConflict.notes.savedOnAnotherDevice");
+    }
+    return t("syncConflict.notes.versionLabel", { index: idx + 1 });
+  };
+
   return (
     <div
       data-testid="highlight-note-conflict-editor"
@@ -232,7 +249,7 @@ export default function HighlightNoteConflictEditor({
           <div key={idx} className="p-2.5 flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-text-tertiary">
-                {t("syncConflict.notes.versionLabel", { index: idx + 1 })}
+                {formatVariantLabel(variant, idx)}
               </span>
               <button
                 type="button"
