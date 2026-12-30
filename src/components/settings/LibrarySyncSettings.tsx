@@ -3542,6 +3542,8 @@ export default function LibrarySyncSettings({
             <div data-testid="library-sync-connected" className="flex flex-col gap-6">
               {/* #395 Frame 05 · Uploading & verifying fresh start (never shows Review reset…) */}
               {status.state !== "paused_account_mismatch" &&
+              status.state !== "paused_verification" &&
+              status.state !== "paused_siblings" &&
               status.legacyReset?.status === "verifying_upload" ? (
                 <>
                   <div

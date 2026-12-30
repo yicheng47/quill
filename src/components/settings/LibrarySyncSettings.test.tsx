@@ -1329,6 +1329,20 @@ describe("LibrarySyncSettings", () => {
             incompleteRun: null,
             lastCompletedRecovery: null,
           },
+          legacyReset: {
+            status: "verifying_upload",
+            uploadedBooks: 3,
+            totalBooks: 3,
+            totalFiles: 7,
+            bookFiles: 2,
+            coverFiles: 1,
+            recordFiles: 4,
+            unreadableFiles: 6,
+            deletedFiles: 0,
+            remainingFiles: 7,
+            remainingDirectories: 4,
+            errorCode: "ambiguous_sibling_libraries",
+          },
         });
       }
       return null;
@@ -1341,6 +1355,7 @@ describe("LibrarySyncSettings", () => {
     await flush();
 
     expect(container.querySelector('[data-testid="library-sync-incomplete-recovery"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-fresh-verifying-card"]')).toBeNull();
     const attention = container.querySelector('[data-testid="library-sync-attention"]')!;
     expect(attention).not.toBeNull();
     expect(attention.textContent).toContain("Outbound syncing and cleanup are paused safely");
