@@ -2923,9 +2923,31 @@ impl LibrarySyncController {
                 )
             };
 
+            let can_offer_legacy_reset_action = matches!(
+                state,
+                "up_to_date" | "syncing" | "paused_low_space"
+            );
+
             let legacy_reset = self
                 .recover_or_load_legacy_reset_origin(dest)
                 .filter(|origin| !origin.is_terminal_hidden())
+                .filter(|origin| {
+                    let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire)
+                    {
+                        "deleting"
+                    } else {
+                        origin.status.as_str()
+                    };
+                    match effective_status {
+                        "deleting" | "completed" => true,
+                        "verifying_upload" => state != "paused_verification",
+                        // Hide ready/changed/incomplete reset eligibility whenever
+                        // verification is lost or iCloud sync is paused/broken;
+                        // persisted origin remains intact and reappears once
+                        // sync recovers to a healthy verified state.
+                        _ => can_offer_legacy_reset_action,
+                    }
+                })
                 .map(|origin| {
                     let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire)
                     {
@@ -6020,7 +6042,29 @@ impl LibrarySyncController {
         let resolved =
             self.resolve_container_for_legacy_reset(&backend, &dest, &ro_consent, &cancel)?;
 
-        self.verify_remote_v2_upload_confirmed(&backend, &resolved, &bound_token, &dest, &cancel)?;
+        if let Err(err) = self.verify_remote_v2_upload_confirmed(
+            &backend,
+            &resolved,
+            &bound_token,
+            &dest,
+            &cancel,
+        ) {
+            if matches!(
+                err.to_string().as_str(),
+                "sync_error:remote_library_missing" | "sync_error:ambiguous_sibling_libraries"
+            ) {
+                self.legacy_reset_previews
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                drop(op_guard);
+                if self.sync_worker.is_active() {
+                    let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+                }
+                self.emit_status_changed();
+            }
+            return Err(err);
+        }
 
         let inventory = scan_legacy_reset_inventory(
             backend.as_ref(),
@@ -6231,13 +6275,34 @@ impl LibrarySyncController {
             .map(|e| e.total_local_books)
             .unwrap_or(0);
 
-        let verified_v2 = self.verify_remote_v2_upload_confirmed(
+        let verified_v2 = match self.verify_remote_v2_upload_confirmed(
             &backend,
             &resolved,
             &bound_token,
             &dest,
             &cancel,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if matches!(
+                    err.to_string().as_str(),
+                    "sync_error:remote_library_missing"
+                        | "sync_error:ambiguous_sibling_libraries"
+                ) {
+                    self.legacy_reset_previews
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    drop(op_guard);
+                    drop(_in_progress_guard);
+                    if self.sync_worker.is_active() {
+                        let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+                    }
+                    self.emit_status_changed();
+                }
+                return Err(err);
+            }
+        };
 
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -6616,10 +6681,10 @@ impl LibrarySyncController {
         if discovery.v2_libraries.len() > 1 {
             return Err(sync_err("ambiguous_sibling_libraries"));
         }
-        if discovery.v2_libraries.len() != 1
+        if discovery.v2_libraries.is_empty()
             || discovery.v2_libraries[0].library_id != dest.library_id
         {
-            return Err(sync_err("upload_not_verified"));
+            return Err(sync_err("remote_library_missing"));
         }
 
         let ro_provider = inspector.read_only_provider(dest.library_id.clone(), false);

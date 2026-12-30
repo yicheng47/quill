@@ -14671,3 +14671,132 @@ async fn fresh_start_disappearing_verified_v2_during_final_scan_and_mid_delete_s
     assert_eq!(done.remaining_files, 0);
     core.shutdown();
 }
+
+#[tokio::test]
+async fn fresh_start_missing_v2_refuses_reset_with_remote_library_missing_and_hides_ready_reset_until_recovered()
+{
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c395-syn09")).unwrap();
+    seed_unreadable_legacy_container(&container);
+    let acct = SimulatedAccountToken::new("acct-395-syn09", 1);
+    let epub = make_valid_epub_bytes("SYN09 Book");
+
+    let (_h, core) = boot_disposable_core(&tmp.path().join("mac-syn09"));
+    let backend = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&backend), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    insert_local_book(
+        &core,
+        "b-syn09",
+        "SYN09 Book",
+        "Author",
+        "books/b-syn09.epub",
+        "epub",
+        "reading",
+        20,
+        None,
+        Some(&epub),
+        "migration",
+    );
+
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev: SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview",
+            &json!({
+                "scenario": "fresh_start_from_mac",
+                "inspectionHandle": chk.inspection_handle,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": prev.preview_handle,
+            "decisions": {},
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let st_ready = sync_now_settled(Arc::clone(&core)).await;
+    assert_eq!(st_ready.state, "up_to_date");
+    assert_eq!(
+        st_ready.legacy_reset.as_ref().map(|l| l.status.as_str()),
+        Some("available")
+    );
+
+    // Mint a valid reset handle, then move `Documents/v2` out of the container!
+    let reset_prev: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let docs = container.container_root().join("Documents");
+    let v2_dir = docs.join("v2");
+    let v2_backup = tmp.path().join("v2-moved-out");
+    fs::rename(&v2_dir, &v2_backup).unwrap();
+
+    // Clicking Delete on the stale handle MUST fail closed with `remote_library_missing`
+    // (NOT generic `upload_not_verified`), preserve all 7 legacy files, create NO
+    // replacement v2, transition status to `paused_verification` (`remote_library_missing`),
+    // and HIDE `legacy_reset` (`None`) so the ready reset UI disappears!
+    let err = dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm_legacy_reset",
+        &json!({ "resetHandle": reset_prev.reset_handle }).to_string(),
+    )
+    .await
+    .expect_err("missing v2 must refuse legacy reset");
+    assert_eq!(err.to_string(), "sync_error:remote_library_missing");
+    assert!(!v2_dir.exists(), "must not recreate Documents/v2");
+    assert!(docs.join("books/corrupt-old.epub").is_file());
+    assert!(docs.join("quill.db").is_file());
+
+    let st_missing: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_missing.state, "paused_verification");
+    assert_eq!(
+        st_missing.error_code.as_deref(),
+        Some("remote_library_missing")
+    );
+    assert!(
+        st_missing.legacy_reset.is_none(),
+        "ready reset UI must disappear when verification is lost (remote_library_missing)"
+    );
+
+    // Restoring `Documents/v2` and retrying sync recovers `up_to_date` AND
+    // restores `legacy_reset` (`available`) from durable secrets provenance!
+    fs::rename(&v2_backup, &v2_dir).unwrap();
+    let st_recovered = sync_now_settled(Arc::clone(&core)).await;
+    assert_eq!(st_recovered.state, "up_to_date");
+    assert_eq!(
+        st_recovered.legacy_reset.as_ref().map(|l| l.status.as_str()),
+        Some("available")
+    );
+    core.shutdown();
+}

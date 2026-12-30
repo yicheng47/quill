@@ -1401,10 +1401,15 @@ export default function LibrarySyncSettings({
       setConfirmModal("legacy_reset");
       await refreshStatus();
     } catch (err) {
+      const refreshed = await refreshStatus();
       if (mountedRef.current) {
-        setErrorBanner(localizedError(err, t));
+        const coveredByPausedCard =
+          refreshed !== null &&
+          (refreshed.state === "paused_verification" ||
+            refreshed.state === "paused_account_mismatch" ||
+            refreshed.state === "paused_siblings");
+        setErrorBanner(coveredByPausedCard ? null : localizedError(err, t));
       }
-      await refreshStatus();
     } finally {
       if (mountedRef.current) {
         setResetPreviewLoading(false);
@@ -1433,10 +1438,15 @@ export default function LibrarySyncSettings({
       await confirmLegacyLibraryReset(handle);
       await refreshStatus();
     } catch (err) {
+      const refreshed = await refreshStatus();
       if (mountedRef.current) {
-        setErrorBanner(localizedError(err, t));
+        const coveredByPausedCard =
+          refreshed !== null &&
+          (refreshed.state === "paused_verification" ||
+            refreshed.state === "paused_account_mismatch" ||
+            refreshed.state === "paused_siblings");
+        setErrorBanner(coveredByPausedCard ? null : localizedError(err, t));
       }
-      await refreshStatus();
     } finally {
       resetDeletingRef.current = false;
       if (mountedRef.current) {
@@ -2042,6 +2052,17 @@ export default function LibrarySyncSettings({
     const lr = status?.legacyReset;
     if (!lr || lr.status === "verifying_upload") return null;
     const effectiveStatus = resetDeleting ? "deleting" : lr.status;
+    const canOfferResetAction =
+      status?.state === "up_to_date" ||
+      status?.state === "syncing" ||
+      status?.state === "paused_low_space";
+    if (
+      effectiveStatus !== "deleting" &&
+      effectiveStatus !== "completed" &&
+      !canOfferResetAction
+    ) {
+      return null;
+    }
     const localBooks = status?.connectedLibrary?.totalBooks ?? lr.totalBooks;
 
     if (effectiveStatus === "deleting") {
@@ -2582,9 +2603,15 @@ export default function LibrarySyncSettings({
                       <div className="min-w-0">
                         <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
                           {t("settings.librarySync.freshStart.verifiedTitle", {
-                            books: stage.preview.counts.readableLocalBooks,
-                            highlights: stage.preview.counts.localHighlights ?? 0,
-                            notes: stage.preview.counts.localNotes ?? 0,
+                            books: t("settings.librarySync.freshStart.verifiedBooks", {
+                              count: stage.preview.counts.readableLocalBooks,
+                            }),
+                            highlights: t("settings.librarySync.freshStart.verifiedHighlights", {
+                              count: stage.preview.counts.localHighlights ?? 0,
+                            }),
+                            notes: t("settings.librarySync.freshStart.verifiedNotes", {
+                              count: stage.preview.counts.localNotes ?? 0,
+                            }),
                           })}
                         </p>
                         <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
@@ -4040,9 +4067,15 @@ export default function LibrarySyncSettings({
                           count: Math.max(resetPreview.legacyDirCount, 1),
                         })
                       : t("settings.librarySync.legacyReset.dialogDeleteBreakdown", {
-                          books: resetPreview.bookFiles,
-                          covers: resetPreview.coverFiles,
-                          records: resetPreview.recordFiles,
+                          books: t("settings.librarySync.legacyReset.breakdownBooks", {
+                            count: resetPreview.bookFiles,
+                          }),
+                          covers: t("settings.librarySync.legacyReset.breakdownCovers", {
+                            count: resetPreview.coverFiles,
+                          }),
+                          records: t("settings.librarySync.legacyReset.breakdownRecords", {
+                            count: resetPreview.recordFiles,
+                          }),
                         })}
                   </p>
                 </div>

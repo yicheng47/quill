@@ -3245,4 +3245,159 @@ describe("LibrarySyncSettings", () => {
     expect(verifyCard.textContent).toContain("check iCloud again");
     expect(verifyCard.textContent).not.toContain("empty folders remain");
   });
+
+  it("#395: hides ready reset UI when verification is lost (paused_verification / remote_library_missing) and uses proper singular English copy in Frames 02 & 07", async () => {
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    // 1. SYN-09 reset gate: when confirm fails with `remote_library_missing` and status
+    //    transitions to `paused_verification`, the ready reset section disappears and no
+    //    misleading "still verifying" error banner is shown!
+    let currentStatus: LibrarySyncStatusSnapshot = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_700_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 2,
+        availableOfflineBooks: 2,
+      },
+      legacyReset: {
+        status: "available",
+        uploadedBooks: 2,
+        totalBooks: 2,
+        totalFiles: 7,
+        bookFiles: 2,
+        coverFiles: 1,
+        recordFiles: 4,
+        unreadableFiles: 6,
+        deletedFiles: 0,
+        remainingFiles: 7,
+        remainingDirectories: 4,
+        errorCode: null,
+      },
+    });
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return currentStatus;
+      if (cmd === "library_sync_preview_legacy_reset") {
+        return {
+          resetHandle: "reset-syn09",
+          totalFiles: 7,
+          bookFiles: 2,
+          coverFiles: 1,
+          recordFiles: 4,
+          unreadableFiles: 6,
+          legacyDirCount: 4,
+          localBooksCount: 2,
+          alreadyEmpty: false,
+        };
+      }
+      if (cmd === "library_sync_confirm_legacy_reset") {
+        currentStatus = baseStatus({
+          state: "paused_verification",
+          errorCode: "remote_library_missing",
+          connectedLibrary: currentStatus.connectedLibrary,
+          // Even if a stale snapshot still carried legacyReset, defensive UI guard hides it!
+          legacyReset: currentStatus.legacyReset,
+        });
+        throw "sync_error:remote_library_missing";
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings initialStatus={currentStatus} />);
+    });
+    await flush();
+
+    // Open Frame 07 -> check singular "1 cover" copy!
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-review-reset-btn"]')!
+        .click();
+    });
+    await flush();
+    const dlg = document.querySelector('[data-testid="library-sync-legacy-reset-dialog"]')!;
+    expect(dlg.textContent).toContain("2 book files, 1 cover, and 4 library records");
+    expect(dlg.textContent).not.toContain("1 covers");
+
+    // Click Delete -> backend rejects with remote_library_missing & status becomes paused_verification!
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-reset-btn"]')!
+        .click();
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-section"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-review-reset-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-error-banner"]')).toBeNull();
+    expect(container.textContent).not.toContain("still verifying");
+    expect(container.textContent).toContain("iCloud library not found");
+
+    // 2. Frame 02 singular highlights/notes copy ("2 books verified on this Mac · 1 highlight · 1 note")
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: "insp-sing",
+          hasLegacyFiles: true,
+          legacyBookCount: 0,
+          missingLocalBookCount: 0,
+          canStartFresh: true,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview" && args?.scenario === "fresh_start_from_mac") {
+        return basePreview({
+          previewHandle: "prev-sing",
+          scenario: "fresh_start_from_mac",
+          canCommit: true,
+          counts: {
+            totalBooksAfter: 2,
+            localBooks: 2,
+            readableLocalBooks: 2,
+            remoteOrSourceBooks: 0,
+            toUpload: 2,
+            toDownload: 0,
+            inBoth: 0,
+            missingLocalBooks: 0,
+            unavailableOriginals: 0,
+            conflictsRequiringDecision: 0,
+            staleDeletedBooksSuppressed: 0,
+            provenLocalUnpublishedEdits: 0,
+            localHighlights: 1,
+            localNotes: 1,
+          },
+        });
+      }
+      return basePreview({ scenario: "legacy_migrate_to_v2", canCommit: false });
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings initialStatus={baseStatus()} />);
+    });
+    await flush();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-choose-fresh-btn"]')!
+        .click();
+    });
+    await flush();
+
+    const verifiedCard = container.querySelector('[data-testid="library-sync-fresh-verified-card"]')!;
+    expect(verifiedCard.textContent).toContain(
+      "2 books verified on this Mac · 1 highlight · 1 note",
+    );
+    expect(verifiedCard.textContent).not.toContain("1 highlights");
+    expect(verifiedCard.textContent).not.toContain("1 notes");
+  });
 });
