@@ -582,6 +582,48 @@ impl SyncWorker {
         )
     }
 
+    /// Snapshot the active worker `session_gen` when attached to the exact
+    /// `(dest, binding_epoch)` and neither paused nor aborted.
+    pub fn active_binding_session_gen(
+        &self,
+        dest: &DestinationKey,
+        binding_epoch: u64,
+    ) -> Option<u64> {
+        let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let RuntimeSlot::Active(ref rt) = *rt_guard else {
+            return None;
+        };
+        if rt.token.destination != *dest
+            || rt.token.binding_epoch != binding_epoch
+            || rt.session_aborted.load(Ordering::Acquire)
+            || rt.stop_flag.load(Ordering::Acquire)
+            || self.session_counter.load(Ordering::Acquire) != rt.session_gen
+        {
+            return None;
+        }
+        let sig = self.signals.0.lock().unwrap_or_else(|e| e.into_inner());
+        if sig.paused_for_account || sig.stop_requested {
+            return None;
+        }
+        Some(rt.session_gen)
+    }
+
+    /// True when the worker is paused for an account sign-out or mismatch.
+    pub fn is_paused_for_account(&self) -> bool {
+        self.signals
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused_for_account
+    }
+
+    /// Fast check that a snapshotted `session_gen` has not been invalidated by
+    /// an account change, pause, disconnect, or shutdown.
+    pub fn is_session_gen_still_valid(&self, expected_session_gen: u64) -> bool {
+        self.session_counter.load(Ordering::Acquire) == expected_session_gen
+            && !self.is_paused_for_account()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_stopping(&self) -> bool {
         matches!(

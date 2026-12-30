@@ -47,10 +47,10 @@ use crate::sync::icloud::{
     resolve_icloud_container, resume_icloud_if_same_account, save_bound_account_token,
     scan_legacy_reset_inventory, verify_or_pause_exact_binding, AccountSwitchConfirmation,
     AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError, IcloudObserverHandle,
-    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, LegacyResetExecutionOutcome,
-    LegacyResetInventory, ListingResult, OpaqueAccountToken, ReadOnlyIcloudInspector,
-    ResolvedIcloudContainer, UbiquitousItemState, DEFAULT_MIN_FREE_SPACE_BYTES,
-    ICLOUD_PROVIDER_NAME,
+    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, LegacyResetError,
+    LegacyResetExecutionOutcome, LegacyResetInventory, ListingResult, OpaqueAccountToken,
+    ReadOnlyIcloudInspector, RequiredV2Presence, ResolvedIcloudContainer, UbiquitousItemState,
+    DEFAULT_MIN_FREE_SPACE_BYTES, ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::icloud_probe::DEFAULT_PROBE_TIMEOUT;
 use crate::sync::identity::load_local_state_opt_on;
@@ -953,6 +953,7 @@ struct StoredPreview {
 struct StoredLegacyResetPreview {
     destination: DestinationKey,
     binding_epoch: u64,
+    worker_session_gen: Option<u64>,
     origin_run_id: String,
     observed_token: Arc<dyn OpaqueAccountToken>,
     inventory: LegacyResetInventory,
@@ -5988,7 +5989,13 @@ impl LibrarySyncController {
                     && d.is_active
             })
             .ok_or_else(|| sync_err("destination_not_bound"))?;
+        if self.sync_worker.is_paused_for_account() {
+            return Err(sync_err("account_mismatch"));
+        }
         let dest = active.destination.clone();
+        let worker_session_gen = self
+            .sync_worker
+            .active_binding_session_gen(&dest, active.binding_epoch);
 
         let mut origin = self
             .recover_or_load_legacy_reset_origin(&dest)
@@ -6080,6 +6087,7 @@ impl LibrarySyncController {
             StoredLegacyResetPreview {
                 destination: dest.clone(),
                 binding_epoch: active.binding_epoch,
+                worker_session_gen,
                 origin_run_id: origin.origin_run_id.clone(),
                 observed_token: bound_token,
                 inventory: inventory.clone(),
@@ -6161,10 +6169,19 @@ impl LibrarySyncController {
                     && d.is_active
             })
             .ok_or_else(|| sync_err("destination_not_bound"))?;
-        if active.binding_epoch != stored.binding_epoch {
+        if active.binding_epoch != stored.binding_epoch
+            || self.sync_worker.is_paused_for_account()
+            || stored
+                .worker_session_gen
+                .is_some_and(|g| !self.sync_worker.is_session_gen_still_valid(g))
+        {
             return Err(sync_err("invalid_reset_handle"));
         }
         let dest = active.destination.clone();
+        let expected_worker_session_gen = stored.worker_session_gen.or_else(|| {
+            self.sync_worker
+                .active_binding_session_gen(&dest, active.binding_epoch)
+        });
 
         let mut origin = self
             .recover_or_load_legacy_reset_origin(&dest)
@@ -6195,10 +6212,10 @@ impl LibrarySyncController {
         let resolved =
             self.resolve_container_for_legacy_reset(&backend, &dest, &upload_consent, &cancel)?;
 
-        self.verify_remote_v2_upload_confirmed(&backend, &resolved, &bound_token, &dest, &cancel)?;
-
-        // Re-scan strictly read-only right before deletion; any change since
-        // review stops with ZERO deletions and requires a fresh review!
+        // Re-scan strictly read-only FIRST, then run confirm-time v2
+        // verification right before fingerprint check & the first mutation so a
+        // verified library/writer disappearing during the expensive legacy scan
+        // fails closed with ZERO deletions!
         let fresh_inventory = scan_legacy_reset_inventory(
             backend.as_ref(),
             &resolved,
@@ -6213,6 +6230,15 @@ impl LibrarySyncController {
             .get_local_evidence_cached(true)
             .map(|e| e.total_local_books)
             .unwrap_or(0);
+
+        let verified_v2 = self.verify_remote_v2_upload_confirmed(
+            &backend,
+            &resolved,
+            &bound_token,
+            &dest,
+            &cancel,
+        )?;
+
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         if fresh_inventory.inventory_fingerprint != stored.inventory.inventory_fingerprint {
@@ -6242,6 +6268,35 @@ impl LibrarySyncController {
                 error_code: Some("legacy_files_changed".to_string()),
             });
         }
+
+        // Narrow live-binding/session guard passed into every deletion step AND
+        // every coordinated delete accessor so an account pause / epoch bump
+        // mid-deletion stops immediately before unlinking even if the token is
+        // restored before the accessor returns.
+        let binding_guard = || -> Result<(), LegacyResetError> {
+            if self.shutting_down.load(Ordering::Acquire)
+                || self.sync_worker.is_paused_for_account()
+            {
+                return Err(LegacyResetError::BindingInvalidated);
+            }
+            if let Some(expected_gen) = expected_worker_session_gen {
+                if !self.sync_worker.is_session_gen_still_valid(expected_gen) {
+                    return Err(LegacyResetError::BindingInvalidated);
+                }
+            }
+            let cur = load_active_destination(&self.db)
+                .map_err(|_| LegacyResetError::BindingInvalidated)?
+                .ok_or(LegacyResetError::BindingInvalidated)?;
+            if cur.destination != dest
+                || cur.status != DestinationStatus::Active
+                || !cur.is_active
+                || cur.binding_epoch != stored.binding_epoch
+            {
+                return Err(LegacyResetError::BindingInvalidated);
+            }
+            Ok(())
+        };
+        binding_guard().map_err(|e| sync_err(e.error_code()))?;
 
         // Persist a durable `incomplete` crash-recovery marker BEFORE the very
         // first unlink so a process crash mid-deletion restores `incomplete`
@@ -6278,13 +6333,20 @@ impl LibrarySyncController {
             Some(&self.local_dir),
             &cancel,
             &stored.inventory,
+            Some(&verified_v2),
+            Some(&binding_guard),
             DEFAULT_PROBE_TIMEOUT,
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
-                // `Err` is only returned BEFORE the first unlink is attempted
-                // (e.g., consent/account/container preflight failure), so restore
-                // the pre-deletion state instead of leaving an interrupted marker.
+                // `Err` is only returned when ZERO unlinks were executed
+                // (preflight failure, binding/session invalidation before 1st
+                // unlink, or verified v2 disappearing before 1st unlink), so
+                // restore pre-deletion state and clear any cached reset handles.
+                self.legacy_reset_previews
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 let _ = save_persisted_legacy_reset_origin(&self.secrets, &dest, &previous_origin);
                 drop(_in_progress_guard);
                 self.emit_status_changed();
@@ -6464,7 +6526,7 @@ impl LibrarySyncController {
         bound_token: &Arc<dyn OpaqueAccountToken>,
         dest: &DestinationKey,
         cancel: &AtomicBool,
-    ) -> AppResult<()> {
+    ) -> AppResult<RequiredV2Presence> {
         if cancel.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
             return Err(sync_err("cancelled"));
         }
@@ -6666,7 +6728,10 @@ impl LibrarySyncController {
             }
         }
 
-        Ok(())
+        Ok(RequiredV2Presence {
+            library_id: dest.library_id.as_str().to_string(),
+            manifest_rel_path: format!("Documents/{}", expected_manifest_key.as_str()),
+        })
     }
 
     fn promote_legacy_reset_if_upload_verified(

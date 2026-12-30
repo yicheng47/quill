@@ -127,10 +127,25 @@ impl LegacyResetInventory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredV2Presence {
+    /// Bound v2 library ID under `Documents/v2/libraries/<library_id>`.
+    pub library_id: String,
+    /// Exact container-relative path to this Mac's verified manifest file
+    /// (e.g., `"Documents/v2/libraries/default/writers/<wid>/manifests/<gen>.json"`).
+    pub manifest_rel_path: String,
+}
+
+/// Narrow live-binding validity callback invoked before each deletion step and
+/// inside every coordinated delete accessor before unlinking.
+pub type LegacyResetBindingGuard<'a> = &'a (dyn Fn() -> Result<(), LegacyResetError> + Sync);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyResetError {
     Icloud(IcloudError),
     IncompleteDiscovery,
     DriftDetected,
+    BindingInvalidated,
+    VerifiedLibraryMissing,
     UncertainOwnership(&'static str),
     UnsafePath(&'static str),
 }
@@ -141,6 +156,7 @@ impl LegacyResetError {
             Self::Icloud(e) => match e {
                 IcloudError::AccountSignedOut => "account_signed_out",
                 IcloudError::AccountMismatch => "account_mismatch",
+                IcloudError::AmbiguousSiblingLibraries => "ambiguous_sibling_libraries",
                 IcloudError::Cancelled => "cancelled",
                 IcloudError::ContainerUnavailable | IcloudError::ContainerTimedOut => {
                     "container_unavailable"
@@ -159,11 +175,19 @@ impl LegacyResetError {
                 {
                     "legacy_files_changed"
                 }
+                IcloudError::Io { code } if code == "legacy_reset_binding_invalidated" => {
+                    "invalid_reset_handle"
+                }
+                IcloudError::Io { code } if code == "legacy_reset_v2_missing" => {
+                    "upload_not_verified"
+                }
                 IcloudError::MainThreadForbidden => "internal_error",
                 _ => "legacy_reset_failed",
             },
             Self::IncompleteDiscovery => "incomplete_discovery",
             Self::DriftDetected => "legacy_files_changed",
+            Self::BindingInvalidated => "invalid_reset_handle",
+            Self::VerifiedLibraryMissing => "upload_not_verified",
             Self::UncertainOwnership(_) => "uncertain_legacy_ownership",
             Self::UnsafePath(_) => "unsafe_legacy_path",
         }
@@ -587,6 +611,7 @@ pub fn scan_legacy_reset_inventory<B: IcloudSystemBackend>(
         &canonical_container,
         observed_token,
         cancel,
+        None,
     )?;
     if post_hash_membership != expected_membership {
         return Err(LegacyResetError::DriftDetected);
@@ -628,17 +653,19 @@ fn build_membership_map(
 
 /// Fast, zero-content-hashing membership & `FileIdentity` snapshot of the
 /// entire legacy scope under `<container>/Documents/` used to catch delayed
-/// additions, vanished targets, or identity changes both at scan completion
-/// and between every deletion step.
+/// additions, vanished targets, identity changes, or a disappeared verified v2
+/// library/manifest both at scan completion and between every deletion step.
 fn snapshot_legacy_membership<B: IcloudSystemBackend>(
     backend: &B,
     container_root: &Path,
     canonical_container: &Path,
     observed_token: &dyn OpaqueAccountToken,
     cancel: &AtomicBool,
+    required_v2: Option<&RequiredV2Presence>,
 ) -> Result<BTreeMap<String, Option<FileIdentity>>, LegacyResetError> {
     check_operational(backend, observed_token, cancel)?;
     let docs_dir = container_root.join(ICLOUD_DOCUMENTS_SUBDIR);
+    verify_no_symlinks_under_root(container_root, canonical_container, &docs_dir)?;
     let listing = backend.list_tree(container_root, &docs_dir)?;
     check_operational(backend, observed_token, cancel)?;
     if !listing.listing_complete {
@@ -646,6 +673,9 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
     }
 
     let mut out = BTreeMap::new();
+    let mut verified_legacy_dirs: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_required_manifest = false;
+
     for entry in &listing.entries {
         let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
             continue;
@@ -658,6 +688,23 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
                 }
                 if entry.is_placeholder || doc_rel != logical_top {
                     return Err(LegacyResetError::IncompleteDiscovery);
+                }
+            }
+            if let Some(req) = required_v2 {
+                if let Some(after_libs) = logical_top.strip_prefix("v2/libraries/") {
+                    let lib_seg = after_libs.split('/').next().unwrap_or("");
+                    if !lib_seg.is_empty() && lib_seg != ".DS_Store" && lib_seg != req.library_id {
+                        return Err(LegacyResetError::Icloud(
+                            IcloudError::AmbiguousSiblingLibraries,
+                        ));
+                    }
+                }
+                if entry.relative_path == req.manifest_rel_path
+                    && !entry.is_symlink
+                    && !entry.is_directory
+                    && !entry.is_placeholder
+                {
+                    saw_required_manifest = true;
                 }
             }
             continue;
@@ -689,7 +736,9 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
                         ));
                     }
                     let abs = container_root.join(&entry.relative_path);
-                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
+                    if verified_legacy_dirs.insert(logical) {
+                        verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
+                    }
                     let meta = fs::symlink_metadata(&abs)
                         .map_err(|e| LegacyResetError::Icloud(sanitize_io_error(&e)))?;
                     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -705,8 +754,8 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
                             "legacy_db_is_directory",
                         ));
                     }
+                    // `Documents` is already symlink-verified above; lstat the leaf only.
                     let abs = container_root.join(&entry.relative_path);
-                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
                     let meta = fs::symlink_metadata(&abs)
                         .map_err(|_| LegacyResetError::DriftDetected)?;
                     if meta.file_type().is_symlink() {
@@ -732,13 +781,21 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
                         "nested_legacy_directory",
                     ));
                 }
+                // Verify each present legacy parent directory at most once per snapshot.
+                if verified_legacy_dirs.insert(dir_name) {
+                    let parent_abs = docs_dir.join(dir_name);
+                    verify_no_symlinks_under_root(
+                        container_root,
+                        canonical_container,
+                        &parent_abs,
+                    )?;
+                }
                 if *child == ".DS_Store" {
                     validate_finder_metadata_rel_path(&entry.relative_path)?;
                     out.insert(format!("M:{}", entry.relative_path), None);
                 } else {
                     let _ = validate_legacy_reset_file_rel_path(&entry.relative_path)?;
                     let abs = container_root.join(&entry.relative_path);
-                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
                     let meta = fs::symlink_metadata(&abs)
                         .map_err(|_| LegacyResetError::DriftDetected)?;
                     if meta.file_type().is_symlink() {
@@ -763,6 +820,11 @@ fn snapshot_legacy_membership<B: IcloudSystemBackend>(
             _ => {}
         }
     }
+
+    if required_v2.is_some() && !saw_required_manifest {
+        return Err(LegacyResetError::VerifiedLibraryMissing);
+    }
+
     Ok(out)
 }
 
@@ -1023,13 +1085,62 @@ fn assert_exact_coordinated_legacy_dir_path(
     Ok(())
 }
 
+fn check_binding_guard_in_coord(
+    binding_guard: Option<LegacyResetBindingGuard<'_>>,
+) -> Result<(), IcloudError> {
+    if let Some(guard) = binding_guard {
+        guard().map_err(|e| match e {
+            LegacyResetError::Icloud(ie) => ie,
+            LegacyResetError::BindingInvalidated => IcloudError::Io {
+                code: "legacy_reset_binding_invalidated".to_string(),
+            },
+            LegacyResetError::VerifiedLibraryMissing => IcloudError::Io {
+                code: "legacy_reset_v2_missing".to_string(),
+            },
+            _ => IcloudError::PathAliasingRejected,
+        })?;
+    }
+    Ok(())
+}
+
+fn check_required_v2_in_coord(
+    container_root: &Path,
+    required_v2: Option<&RequiredV2Presence>,
+) -> Result<(), IcloudError> {
+    if let Some(req) = required_v2 {
+        let manifest_abs = container_root.join(&req.manifest_rel_path);
+        match fs::symlink_metadata(&manifest_abs) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+            _ => {
+                return Err(IcloudError::Io {
+                    code: "legacy_reset_v2_missing".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_coord_err_to_reset_err(err: IcloudError) -> LegacyResetError {
+    match &err {
+        IcloudError::Io { code } if code == "legacy_reset_binding_invalidated" => {
+            LegacyResetError::BindingInvalidated
+        }
+        IcloudError::Io { code } if code == "legacy_reset_v2_missing" => {
+            LegacyResetError::VerifiedLibraryMissing
+        }
+        _ => LegacyResetError::Icloud(err),
+    }
+}
+
 /// Execute coordinated deletion of an already-revalidated `LegacyResetInventory`
 /// and ALWAYS recheck the container afterward before reporting completion.
 ///
 /// Never deletes anything outside the four legacy directories and `quill.db*`.
-/// Stops immediately on cancellation, account change, file identity drift,
-/// symlink detection, or coordinator/I/O error, then performs a read-only
-/// post-scan so the caller sees exact remaining counts.
+/// Stops immediately on cancellation, account change, binding/session pause,
+/// verified v2 library disappearance, file identity drift, symlink detection,
+/// or coordinator/I/O error, then performs a read-only post-scan so the caller
+/// sees exact remaining counts.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
     backend: &B,
@@ -1038,6 +1149,8 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
     local_dir: Option<&Path>,
     cancel: &AtomicBool,
     expected_inventory: &LegacyResetInventory,
+    required_v2: Option<&RequiredV2Presence>,
+    binding_guard: Option<LegacyResetBindingGuard<'_>>,
     timeout: Duration,
 ) -> Result<LegacyResetExecutionOutcome, LegacyResetError> {
     if resolved.is_native() != backend.is_native_production_backend() {
@@ -1047,6 +1160,9 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
         return Err(LegacyResetError::Icloud(IcloudError::ConsentRequired));
     }
     check_operational(backend, observed_token, cancel)?;
+    if let Some(guard) = binding_guard {
+        guard()?;
+    }
     let container_root = resolved.root();
     let canonical_container = validate_container_and_local_separation(container_root, local_dir)?;
 
@@ -1061,12 +1177,18 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
     );
 
     // 1. Delete every validated legacy file via `coordinate_write(..., for_deleting=true)`.
-    //    Re-verify whole-scope lightweight membership & FileIdentity before EVERY
-    //    step so a newly arrived sibling or vanished target stops immediately!
+    //    Re-verify whole-scope lightweight membership, FileIdentity, active
+    //    binding/session, and verified v2 manifest presence before EVERY step!
     for entry in &expected_inventory.files {
         if let Err(err) = check_operational(backend, observed_token, cancel) {
             stop_error = Some(err);
             break;
+        }
+        if let Some(guard) = binding_guard {
+            if let Err(err) = guard() {
+                stop_error = Some(err);
+                break;
+            }
         }
         match snapshot_legacy_membership(
             backend,
@@ -1074,6 +1196,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
             &canonical_container,
             observed_token,
             cancel,
+            required_v2,
         ) {
             Ok(live) if live == remaining_expected => {}
             Ok(_) => {
@@ -1090,7 +1213,9 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
             break;
         }
         let target_path = container_root.join(&entry.on_disk_rel_path);
-        if let Err(err) = verify_no_symlinks_under_root(container_root, &canonical_container, &target_path) {
+        if let Err(err) =
+            verify_no_symlinks_under_root(container_root, &canonical_container, &target_path)
+        {
             stop_error = Some(LegacyResetError::Icloud(err));
             break;
         }
@@ -1101,6 +1226,8 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 LegacyResetError::Icloud(ie) => ie,
                 _ => IcloudError::PathAliasingRejected,
             })?;
+            check_binding_guard_in_coord(binding_guard)?;
+            check_required_v2_in_coord(container_root, required_v2)?;
             assert_exact_coordinated_legacy_file_path(
                 container_root,
                 &canonical_container,
@@ -1143,7 +1270,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 }
             }
             Err(err) => {
-                stop_error = Some(LegacyResetError::Icloud(err));
+                stop_error = Some(map_coord_err_to_reset_err(err));
                 break;
             }
         }
@@ -1157,12 +1284,19 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 stop_error = Some(err);
                 break;
             }
+            if let Some(guard) = binding_guard {
+                if let Err(err) = guard() {
+                    stop_error = Some(err);
+                    break;
+                }
+            }
             match snapshot_legacy_membership(
                 backend,
                 container_root,
                 &canonical_container,
                 observed_token,
                 cancel,
+                required_v2,
             ) {
                 Ok(live) if live == remaining_expected => {}
                 Ok(_) => {
@@ -1184,6 +1318,8 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                     LegacyResetError::Icloud(ie) => ie,
                     _ => IcloudError::PathAliasingRejected,
                 })?;
+                check_binding_guard_in_coord(binding_guard)?;
+                check_required_v2_in_coord(container_root, required_v2)?;
                 assert_exact_coordinated_legacy_file_path(
                     container_root,
                     &canonical_container,
@@ -1204,7 +1340,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 }
             });
             if let Err(err) = coord_res {
-                stop_error = Some(LegacyResetError::Icloud(err));
+                stop_error = Some(map_coord_err_to_reset_err(err));
                 break;
             }
             remaining_expected.remove(&format!("M:{meta_rel}"));
@@ -1217,12 +1353,19 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 stop_error = Some(err);
                 break;
             }
+            if let Some(guard) = binding_guard {
+                if let Err(err) = guard() {
+                    stop_error = Some(err);
+                    break;
+                }
+            }
             match snapshot_legacy_membership(
                 backend,
                 container_root,
                 &canonical_container,
                 observed_token,
                 cancel,
+                required_v2,
             ) {
                 Ok(live) if live == remaining_expected => {}
                 Ok(_) => {
@@ -1251,6 +1394,8 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                     LegacyResetError::Icloud(ie) => ie,
                     _ => IcloudError::PathAliasingRejected,
                 })?;
+                check_binding_guard_in_coord(binding_guard)?;
+                check_required_v2_in_coord(container_root, required_v2)?;
                 assert_exact_coordinated_legacy_dir_path(
                     container_root,
                     &canonical_container,
@@ -1286,11 +1431,25 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                     }
                 }
                 Err(err) => {
-                    stop_error = Some(LegacyResetError::Icloud(err));
+                    stop_error = Some(map_coord_err_to_reset_err(err));
                     break;
                 }
             }
         }
+    }
+
+    // If the binding paused/epoch changed or verified v2 disappeared BEFORE a
+    // single file or directory was removed, surface the error directly so the
+    // controller restores pre-delete state instead of falsely recording partial
+    // deletion.
+    if removed_files == 0
+        && removed_directories == 0
+        && matches!(
+            stop_error,
+            Some(LegacyResetError::BindingInvalidated | LegacyResetError::VerifiedLibraryMissing)
+        )
+    {
+        return Err(stop_error.unwrap());
     }
 
     // 3. Mandatory post-deletion recheck before ever claiming success!
@@ -1526,6 +1685,8 @@ mod tests {
             Some(&local_dir),
             &cancel,
             &inv,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .expect_err("read-only consent must be rejected for deletion");
@@ -1540,6 +1701,8 @@ mod tests {
             Some(&local_dir),
             &cancel,
             &inv,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1729,6 +1892,8 @@ mod tests {
             None,
             &cancel,
             &inv,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1777,6 +1942,8 @@ mod tests {
             None,
             &cancel,
             &inv2,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1814,6 +1981,8 @@ mod tests {
             None,
             &cancel,
             &inv3,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap_err();
@@ -1895,6 +2064,8 @@ mod tests {
             None,
             &cancel,
             &inv,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1944,6 +2115,8 @@ mod tests {
             None,
             &cancel,
             &inv_vanish,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -1988,6 +2161,8 @@ mod tests {
             None,
             &cancel,
             &inv_ds,
+            None,
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -2030,5 +2205,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(libs_ph_err, LegacyResetError::IncompleteDiscovery);
+        fs::remove_file(docs.join("v2/.libraries.icloud")).unwrap();
+
+        // 6. RequiredV2Presence checked during per-step `snapshot_legacy_membership`:
+        //    removing the verified v2 manifest between step 1 and step 2 stops BEFORE step 2!
+        let v2_manifest_rel =
+            "Documents/v2/libraries/default/writers/w1/manifests/gen-0000000000000001.json";
+        let v2_manifest_abs = container_root.join(v2_manifest_rel);
+        fs::create_dir_all(v2_manifest_abs.parent().unwrap()).unwrap();
+        fs::write(&v2_manifest_abs, b"{}").unwrap();
+        let req_v2 = RequiredV2Presence {
+            library_id: "default".to_string(),
+            manifest_rel_path: v2_manifest_rel.to_string(),
+        };
+        // Re-seed two clean legacy files.
+        fs::write(docs.join("books/v2check-1.epub"), b"one").unwrap();
+        fs::write(docs.join("books/v2check-2.epub"), b"two").unwrap();
+        let inv_v2 = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(inv_v2.total_files() >= 2);
+        // Remove the v2 manifest right BEFORE file #1 -> zero unlinks, returns Err(VerifiedLibraryMissing)!
+        fs::remove_file(&v2_manifest_abs).unwrap();
+        let pre_v2_err = execute_scoped_legacy_reset(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            &inv_v2,
+            Some(&req_v2),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(pre_v2_err, LegacyResetError::VerifiedLibraryMissing);
+        assert!(docs.join("books/v2check-1.epub").is_file());
+        assert!(docs.join("books/v2check-2.epub").is_file());
     }
 }

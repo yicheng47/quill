@@ -3208,5 +3208,41 @@ describe("LibrarySyncSettings", () => {
       });
     });
     await flush();
+
+    // 3. Zero files AND zero directories incomplete state (e.g. post-delete verification failed)
+    //    uses neutral recheck copy instead of claiming empty folders remain.
+    const unverifiedIncomplete = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_700_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 4,
+        availableOfflineBooks: 4,
+      },
+      legacyReset: {
+        status: "incomplete",
+        uploadedBooks: 4,
+        totalBooks: 4,
+        totalFiles: 5,
+        bookFiles: 0,
+        coverFiles: 0,
+        recordFiles: 0,
+        unreadableFiles: 0,
+        deletedFiles: 5,
+        remainingFiles: 0,
+        remainingDirectories: 0,
+        errorCode: "offline",
+      },
+    });
+    await act(async () => {
+      root.render(<LibrarySyncSettings initialStatus={unverifiedIncomplete} />);
+    });
+    await flush();
+    const verifyCard = container.querySelector('[data-testid="library-sync-legacy-reset-incomplete"]')!;
+    expect(verifyCard.textContent).toContain("check iCloud again");
+    expect(verifyCard.textContent).not.toContain("empty folders remain");
   });
 });

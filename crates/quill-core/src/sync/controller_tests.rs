@@ -14289,3 +14289,385 @@ async fn fresh_start_crash_boundaries_recover_verifying_origin_never_resurrect_a
         core.shutdown();
     }
 }
+
+#[tokio::test]
+async fn fresh_start_pause_inside_first_delete_hook_restored_token_deletes_zero_and_requires_fresh_review()
+{
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c395-delta1")).unwrap();
+    seed_unreadable_legacy_container(&container);
+    let acct = SimulatedAccountToken::new("acct-395-delta1", 1);
+    let epub = make_valid_epub_bytes("Delta One Book");
+
+    let (_h, core) = boot_disposable_core(&tmp.path().join("mac-delta1"));
+    let backend = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&backend), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    insert_local_book(
+        &core,
+        "b-d1",
+        "Delta One Book",
+        "Author",
+        "books/b-d1.epub",
+        "epub",
+        "reading",
+        15,
+        None,
+        Some(&epub),
+        "migration",
+    );
+
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev: SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview",
+            &json!({
+                "scenario": "fresh_start_from_mac",
+                "inspectionHandle": chk.inspection_handle,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": prev.preview_handle,
+            "decisions": {},
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let st_ready = sync_now_settled(Arc::clone(&core)).await;
+    assert!(core.sync_worker.is_active());
+    assert_eq!(
+        st_ready.legacy_reset.as_ref().map(|l| l.status.as_str()),
+        Some("available")
+    );
+
+    // Mint a valid reset handle while active.
+    let reset_prev: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reset_prev.total_files, 7);
+
+    // In the FIRST legacy `coordinate_write` hook, sign out, fire account
+    // change (which pauses the binding & bumps worker session/epoch), then
+    // IMMEDIATELY restore the exact same account token before returning!
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_c = Arc::clone(&fired);
+    let backend_h = Arc::clone(&backend);
+    let acct_h = acct.clone();
+    backend.set_coord_write_hook(Some(Arc::new(move |_path| {
+        if !fired_c.swap(true, Ordering::SeqCst) {
+            backend_h.set_account(None);
+            backend_h.fire_account_change();
+            backend_h.set_account(Some(acct_h.clone()));
+        }
+        None
+    })));
+
+    let err = dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm_legacy_reset",
+        &json!({ "resetHandle": reset_prev.reset_handle }).to_string(),
+    )
+    .await
+    .expect_err("pause inside first delete hook must fail closed even when token is restored");
+    backend.set_coord_write_hook(None);
+    assert!(fired.load(Ordering::Acquire));
+    assert_eq!(err.to_string(), "sync_error:invalid_reset_handle");
+
+    // ZERO legacy files may be deleted!
+    let docs = container.container_root().join("Documents");
+    assert!(docs.join("books/corrupt-old.epub").is_file());
+    assert!(docs.join("books/.evicted-old.epub.icloud").is_file());
+    assert!(docs.join("covers/old-cover.png").is_file());
+    assert!(docs.join("logs/corrupt-device.jsonl").is_file());
+    assert!(docs.join("logs/future.snapshot.json").is_file());
+    assert!(docs.join("devices/old-mac.json").is_file());
+    assert!(docs.join("quill.db").is_file());
+
+    // Wait for durable pause, then resume same account -> old handle MUST stay
+    // rejected and a fresh preview + confirm completes cleanly!
+    let mut paused = false;
+    for _ in 0..80 {
+        let st: LibrarySyncStatusSnapshot = serde_json::from_value(
+            dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if st.state == "paused_account_mismatch" {
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(paused, "binding must be paused after account change");
+
+    let resumed: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_resume_same_account", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(resumed.state, "paused_account_mismatch");
+
+    let replay_err = dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm_legacy_reset",
+        &json!({ "resetHandle": reset_prev.reset_handle }).to_string(),
+    )
+    .await
+    .expect_err("old reset handle must remain rejected after resume");
+    assert_eq!(replay_err.to_string(), "sync_error:invalid_reset_handle");
+
+    let fresh_prev: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fresh_prev.total_files, 7);
+    let done: LegacyResetConfirmResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm_legacy_reset",
+            &json!({ "resetHandle": fresh_prev.reset_handle }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.deleted_files, 7);
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn fresh_start_disappearing_verified_v2_during_final_scan_and_mid_delete_stops_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let container = SharedSimulatedIcloudContainer::new(tmp.path().join("c395-delta2")).unwrap();
+    seed_unreadable_legacy_container(&container);
+    let acct = SimulatedAccountToken::new("acct-395-delta2", 1);
+    let epub = make_valid_epub_bytes("Delta Two Book");
+
+    let (_h, core) = boot_disposable_core(&tmp.path().join("mac-delta2"));
+    let backend = container.device_backend(Some(acct.clone()));
+    core.sync_controller
+        .inject_test_backend(Arc::clone(&backend), Some(false));
+    core.sync_controller
+        .set_test_worker_config(Some(fast_worker_config()));
+    insert_local_book(
+        &core,
+        "b-d2",
+        "Delta Two Book",
+        "Author",
+        "books/b-d2.epub",
+        "epub",
+        "reading",
+        30,
+        None,
+        Some(&epub),
+        "migration",
+    );
+
+    let chk: CheckIcloudResult = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_check_icloud", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prev: SyncPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview",
+            &json!({
+                "scenario": "fresh_start_from_mac",
+                "inspectionHandle": chk.inspection_handle,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm",
+        &json!({
+            "previewHandle": prev.preview_handle,
+            "decisions": {},
+            "acknowledgedDisclosureId": PROVIDER_MANAGED_DISCLOSURE_ID,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    container.confirm_all_staged_uploads();
+    let _ = sync_now_settled(Arc::clone(&core)).await;
+
+    let mac_writer_id: String = {
+        let conn = core.db.reader();
+        conn.query_row("SELECT writer_id FROM sync_local_state LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let docs = container.container_root().join("Documents");
+    let writer_dir = docs.join("v2/libraries/default/writers").join(&mac_writer_id);
+    let writer_backup = tmp.path().join("writer-backup-d2");
+
+    // --- Sub-case A: Originating writer disappears DURING `confirm_legacy_reset`'s
+    //     final legacy scan (legacy files unchanged!) -> MUST fail closed with
+    //     `upload_not_verified` and delete ZERO legacy files! ---
+    let prev1: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prev1.total_files, 7);
+
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let scan_calls_c = Arc::clone(&scan_calls);
+    let writer_dir_h = writer_dir.clone();
+    let writer_backup_h = writer_backup.clone();
+    backend.set_account_token_hook(Some(Arc::new(move || {
+        // Call 3 lands right inside `scan_legacy_reset_inventory`'s file hashing loop!
+        if scan_calls_c.fetch_add(1, Ordering::SeqCst) == 2 && writer_dir_h.exists() {
+            fs::rename(&writer_dir_h, &writer_backup_h).unwrap();
+        }
+    })));
+    let scan_vanish_err = dispatch(
+        Arc::clone(&core),
+        "library_sync_confirm_legacy_reset",
+        &json!({ "resetHandle": prev1.reset_handle }).to_string(),
+    )
+    .await
+    .expect_err("disappearing verified writer during final legacy scan MUST fail closed");
+    backend.set_account_token_hook(None);
+    assert_eq!(
+        scan_vanish_err.to_string(),
+        "sync_error:upload_not_verified"
+    );
+    assert!(
+        writer_backup.is_dir(),
+        "hook must have removed writer during scan"
+    );
+    // All 7 earlier legacy files MUST remain untouched!
+    assert!(docs.join("books/corrupt-old.epub").is_file());
+    assert!(docs.join("books/.evicted-old.epub.icloud").is_file());
+    assert!(docs.join("covers/old-cover.png").is_file());
+    assert!(docs.join("logs/corrupt-device.jsonl").is_file());
+    assert!(docs.join("logs/future.snapshot.json").is_file());
+    assert!(docs.join("devices/old-mac.json").is_file());
+    assert!(docs.join("quill.db").is_file());
+
+    // Restore writer directory for Sub-case B!
+    fs::rename(&writer_backup, &writer_dir).unwrap();
+
+    // --- Sub-case B: Bound v2 library disappears MID-DELETE (after file #1 is
+    //     unlinked, right before file #2!) -> MUST stop immediately, leave the
+    //     remaining 6 legacy files intact, and report `incomplete` / `upload_not_verified`! ---
+    let prev2: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prev2.total_files, 7);
+
+    let v2_default = docs.join("v2/libraries/default");
+    let v2_backup = tmp.path().join("v2-default-backup-d2");
+    let write_step = Arc::new(AtomicUsize::new(0));
+    let write_step_c = Arc::clone(&write_step);
+    let v2_default_h = v2_default.clone();
+    let v2_backup_h = v2_backup.clone();
+    backend.set_coord_write_hook(Some(Arc::new(move |_path| {
+        // Step 0 deletes file #1; remove v2/libraries/default right after step 0 starts
+        // (on step 1's hook, or right inside step 1 before unlink) -> step 1 MUST abort!
+        if write_step_c.fetch_add(1, Ordering::SeqCst) == 1 && v2_default_h.exists() {
+            fs::rename(&v2_default_h, &v2_backup_h).unwrap();
+        }
+        None
+    })));
+    let mid_res: LegacyResetConfirmResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm_legacy_reset",
+            &json!({ "resetHandle": prev2.reset_handle }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    backend.set_coord_write_hook(None);
+    assert_eq!(mid_res.status, "incomplete");
+    assert_eq!(mid_res.deleted_files, 1);
+    assert_eq!(mid_res.remaining_files, 6);
+    assert_eq!(mid_res.error_code.as_deref(), Some("upload_not_verified"));
+    assert!(docs.join("quill.db").is_file());
+
+    // Restore v2/libraries/default -> renewed review + confirm finishes cleanly!
+    fs::rename(&v2_backup, &v2_default).unwrap();
+    let prev3: LegacyResetPreviewView = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_preview_legacy_reset",
+            "{}",
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prev3.total_files, 6);
+    let done: LegacyResetConfirmResult = serde_json::from_value(
+        dispatch(
+            Arc::clone(&core),
+            "library_sync_confirm_legacy_reset",
+            &json!({ "resetHandle": prev3.reset_handle }).to_string(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.deleted_files, 7);
+    assert_eq!(done.remaining_files, 0);
+    core.shutdown();
+}

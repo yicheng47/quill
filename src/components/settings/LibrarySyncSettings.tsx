@@ -2187,7 +2187,9 @@ export default function LibrarySyncSettings({
                         count: lr.remainingFiles,
                         remaining: lr.remainingFiles,
                       })
-                    : t("settings.librarySync.legacyReset.incompleteFoldersTitle")}
+                    : (lr.remainingDirectories ?? 0) > 0
+                      ? t("settings.librarySync.legacyReset.incompleteFoldersTitle")
+                      : t("settings.librarySync.legacyReset.incompleteVerifyTitle")}
                 </p>
                 <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
                   {lr.remainingFiles > 0
@@ -2195,7 +2197,9 @@ export default function LibrarySyncSettings({
                         removed: lr.deletedFiles,
                         total: lr.totalFiles,
                       })
-                    : t("settings.librarySync.legacyReset.incompleteFoldersBody")}
+                    : (lr.remainingDirectories ?? 0) > 0
+                      ? t("settings.librarySync.legacyReset.incompleteFoldersBody")
+                      : t("settings.librarySync.legacyReset.incompleteVerifyBody")}
                 </p>
               </div>
             </div>
