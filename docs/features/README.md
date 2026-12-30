@@ -26,3 +26,4 @@ Specs of features in development. A feature is filed as a GitHub issue only; its
 - [358 — Codex Model and Effort per AI Feature](358-per-feature-ai-models.md)
 - [369 — Unified Explain & New Vocab System](369-unify-lookup-explain.md)
 - [370 — Local-first library sync](370-library-sync.md)
+- [395 — Start fresh from this Mac](395-start-fresh-from-mac.md)
