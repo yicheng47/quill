@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use crate::error::AppResult;
 use crate::host::Core;
 use crate::sync::controller::{
-    CheckIcloudResult, ConfirmSyncResult, LibrarySyncStatusSnapshot, RecoveryActionResult,
-    SyncPreviewView,
+    CheckIcloudResult, ConfirmSyncResult, LegacyResetConfirmResult, LegacyResetPreviewView,
+    LibrarySyncStatusSnapshot, RecoveryActionResult, SyncPreviewView,
 };
 use crate::sync::reader_state::{
     BookDeleteStateView, BookSyncStateView, EntitySurvivalActionResult, EntitySurvivalView,
@@ -111,6 +111,28 @@ pub fn library_sync_cancel_recovery(
     run_id: String,
 ) -> AppResult<RecoveryActionResult> {
     core.sync_controller.cancel_recovery(&run_id)
+}
+
+pub fn library_sync_preview_legacy_reset(core: &Core) -> AppResult<LegacyResetPreviewView> {
+    core.sync_controller.preview_legacy_reset()
+}
+
+pub fn library_sync_cancel_legacy_reset(
+    core: &Core,
+    reset_handle: Option<String>,
+) -> AppResult<()> {
+    core.sync_controller.cancel_legacy_reset_preview(reset_handle)
+}
+
+pub fn library_sync_confirm_legacy_reset(
+    core: &Core,
+    reset_handle: String,
+) -> AppResult<LegacyResetConfirmResult> {
+    core.sync_controller.confirm_legacy_reset(&reset_handle)
+}
+
+pub fn library_sync_dismiss_legacy_reset(core: &Core) -> AppResult<LibrarySyncStatusSnapshot> {
+    core.sync_controller.dismiss_legacy_reset()
 }
 
 // -----------------------------------------------------------------------------

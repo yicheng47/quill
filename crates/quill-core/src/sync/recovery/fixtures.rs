@@ -574,6 +574,7 @@ mod tests {
             RecoveryBlocker::CrossDestinationHistoryConflict { .. } => {
                 "cross_destination_history_conflict"
             }
+            RecoveryBlocker::EmptyLocalLibrary => "empty_local_library",
         }
     }
 

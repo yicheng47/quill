@@ -39,21 +39,24 @@ use crate::host::ShellHost;
 use crate::secrets::Secrets;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::format::{
-    LibraryId, ProtectionMode, Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
+    LibraryId, ObjectKey, ProtectionMode, Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
 };
 use crate::sync::icloud::{
-    default_icloud_library_id, load_bound_account_token, resolve_icloud_container,
-    resume_icloud_if_same_account, save_bound_account_token, verify_or_pause_exact_binding,
-    AccountSwitchConfirmation, AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError,
-    IcloudObserverHandle, IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, ListingResult,
-    OpaqueAccountToken, ReadOnlyIcloudInspector, ResolvedIcloudContainer, UbiquitousItemState,
-    DEFAULT_MIN_FREE_SPACE_BYTES, ICLOUD_PROVIDER_NAME,
+    default_icloud_library_id, execute_scoped_legacy_reset, load_bound_account_token,
+    resolve_icloud_container, resume_icloud_if_same_account, save_bound_account_token,
+    scan_legacy_reset_inventory, verify_or_pause_exact_binding, AccountSwitchConfirmation,
+    AccountVerification, DiscoveredLibrary, IcloudConsent, IcloudError, IcloudObserverHandle,
+    IcloudProvider, IcloudProviderConfig, IcloudSystemBackend, LegacyResetExecutionOutcome,
+    LegacyResetInventory, ListingResult, OpaqueAccountToken, ReadOnlyIcloudInspector,
+    ResolvedIcloudContainer, UbiquitousItemState, DEFAULT_MIN_FREE_SPACE_BYTES,
+    ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::icloud_probe::DEFAULT_PROBE_TIMEOUT;
 use crate::sync::merge::SyncDomain;
 use crate::sync::publish::{
-    disconnect_destination, load_active_destination, BindingToken, DestinationKey,
-    DestinationRecord, DestinationStatus, PublicationRuntimeMode,
+    disconnect_destination, load_active_destination, reconstruct_library_view_with_mode,
+    BindingToken, ConfirmationStatus, DestinationKey, DestinationRecord, DestinationStatus,
+    PublicationRuntimeMode, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     load_download_queue, retry_all_downloads, retry_download, AssetKind, DownloadStatus,
@@ -81,6 +84,7 @@ pub const MAC_REAL_ICLOUD_QUALIFIED: bool = false;
 
 const SECRET_CONSENT_PREFIX: &str = "sync:consent:";
 const SECRET_ACCOUNT_TOKEN_PREFIX: &str = "sync:icloud:account_token:";
+const SECRET_LEGACY_RESET_PREFIX: &str = "sync:legacy_reset:";
 const MAX_CACHED_HANDLES: usize = 8;
 
 /// Sanitized sync error helper: ALWAYS returns `"sync_error:<code>"` so no
@@ -547,6 +551,78 @@ fn delete_account_token_secret(secrets: &Secrets, account_id: &str) {
     }
 }
 
+/// Strictly local originating-Mac provenance and state for post-fresh-start
+/// earlier-library reset (#395). Persisted in `secrets.db` (never synced to
+/// iCloud) and bound to `(device_uuid, provider, account_id, library_id, origin_run_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedLegacyResetOrigin {
+    pub device_uuid: String,
+    pub provider: String,
+    pub account_id: String,
+    pub library_id: String,
+    pub origin_run_id: String,
+    /// `"verifying_upload"` | `"available"` | `"changed"` | `"incomplete"` | `"completed"` | `"dismissed"`
+    pub status: String,
+    pub total_files: usize,
+    pub book_files: usize,
+    pub cover_files: usize,
+    pub record_files: usize,
+    pub unreadable_files: usize,
+    pub deleted_files: usize,
+    pub remaining_files: usize,
+    pub error_code: Option<String>,
+    pub updated_at: i64,
+}
+
+fn legacy_reset_secret_key(dest: &DestinationKey) -> String {
+    format!(
+        "{SECRET_LEGACY_RESET_PREFIX}{}:{}:{}",
+        dest.provider,
+        dest.account_id,
+        dest.library_id.as_str()
+    )
+}
+
+fn save_persisted_legacy_reset_origin(
+    secrets: &Secrets,
+    dest: &DestinationKey,
+    record: &PersistedLegacyResetOrigin,
+) -> AppResult<()> {
+    let json = serde_json::to_string(record).map_err(|_| sync_err("secrets_write_failed"))?;
+    secrets
+        .set(&legacy_reset_secret_key(dest), &json)
+        .map_err(|_| sync_err("secrets_write_failed"))
+}
+
+fn load_verified_legacy_reset_origin(
+    secrets: &Secrets,
+    device_uuid: &str,
+    dest: &DestinationKey,
+) -> Option<PersistedLegacyResetOrigin> {
+    let raw = secrets.get(&legacy_reset_secret_key(dest))?;
+    let record: PersistedLegacyResetOrigin = serde_json::from_str(&raw).ok()?;
+    if record.device_uuid != device_uuid
+        || record.provider != dest.provider
+        || record.account_id != dest.account_id
+        || record.library_id != dest.library_id.as_str()
+    {
+        return None;
+    }
+    Some(record)
+}
+
+fn delete_persisted_legacy_reset_origin(secrets: &Secrets, dest: &DestinationKey) -> AppResult<()> {
+    let key = legacy_reset_secret_key(dest);
+    let conn = secrets
+        .conn
+        .lock()
+        .map_err(|_| sync_err("secrets_lock_failed"))?;
+    conn.execute("DELETE FROM secrets WHERE key = ?1", params![key])
+        .map_err(|_| sync_err("secrets_write_failed"))?;
+    Ok(())
+}
+
 /// Strictly redacted broadcast signal emitted on `sync:status-changed`.
 /// Contains ZERO book titles, paths, library/account IDs, tokens, or raw errors.
 #[derive(Debug, Clone, Serialize)]
@@ -574,8 +650,53 @@ pub struct LibrarySyncStatusSnapshot {
     pub connected_library: Option<ConnectedLibrarySummary>,
     pub paused_account_info: Option<PausedAccountSummary>,
     pub recovery: LocalRecoverySummary,
+    #[serde(default)]
+    pub legacy_reset: Option<LegacyResetSummary>,
     pub error_code: Option<String>,
     pub disclosure_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyResetSummary {
+    /// `"verifying_upload"` | `"available"` | `"changed"` | `"deleting"` | `"incomplete"` | `"completed"`
+    pub status: String,
+    pub uploaded_books: usize,
+    pub total_books: usize,
+    pub total_files: usize,
+    pub book_files: usize,
+    pub cover_files: usize,
+    pub record_files: usize,
+    pub unreadable_files: usize,
+    pub deleted_files: usize,
+    pub remaining_files: usize,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyResetPreviewView {
+    pub reset_handle: String,
+    pub total_files: usize,
+    pub book_files: usize,
+    pub cover_files: usize,
+    pub record_files: usize,
+    pub unreadable_files: usize,
+    pub legacy_dir_count: usize,
+    pub local_books_count: usize,
+    pub already_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyResetConfirmResult {
+    /// `"completed"` | `"changed"` | `"incomplete"`
+    pub status: String,
+    pub total_files: usize,
+    pub deleted_files: usize,
+    pub remaining_files: usize,
+    pub local_books_count: usize,
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,6 +771,8 @@ pub struct CheckIcloudResult {
     pub has_legacy_files: bool,
     pub legacy_book_count: usize,
     pub missing_local_book_count: usize,
+    #[serde(default)]
+    pub can_start_fresh: bool,
     pub preview: Option<SyncPreviewView>,
 }
 
@@ -687,6 +810,10 @@ pub struct PreviewCountsView {
     pub conflicts_requiring_decision: usize,
     pub stale_deleted_books_suppressed: usize,
     pub proven_local_unpublished_edits: usize,
+    #[serde(default)]
+    pub local_highlights: usize,
+    #[serde(default)]
+    pub local_notes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,7 +918,25 @@ struct StoredPreview {
     audit_legacy_source: bool,
     discovered_v2_library_ids: BTreeSet<String>,
     discovered_has_legacy_files: bool,
+    fresh_start_legacy_fingerprint: Option<Sha256Digest>,
     blocked_unverified_existing_v2: bool,
+}
+
+struct StoredLegacyResetPreview {
+    destination: DestinationKey,
+    origin_run_id: String,
+    observed_token: Arc<dyn OpaqueAccountToken>,
+    inventory: LegacyResetInventory,
+}
+
+struct LegacyResetInProgressGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for LegacyResetInProgressGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -901,6 +1046,9 @@ pub struct LibrarySyncController {
     pending_pub_pause_error: Mutex<Option<String>>,
     inspections: Mutex<HashMap<String, StoredInspection>>,
     previews: Mutex<HashMap<String, StoredPreview>>,
+    legacy_reset_previews: Mutex<HashMap<String, StoredLegacyResetPreview>>,
+    active_resolved_container: Mutex<Option<(DestinationKey, ResolvedIcloudContainer)>>,
+    legacy_reset_in_progress: Arc<AtomicBool>,
     cached_evidence: Mutex<Option<(Instant, Option<SystemTime>, LocalRecoveryEvidence)>>,
     startup_error_code: Mutex<Option<String>>,
     boot_resume_started: AtomicBool,
@@ -942,6 +1090,9 @@ impl LibrarySyncController {
             pending_pub_pause_error: Mutex::new(None),
             inspections: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
+            legacy_reset_previews: Mutex::new(HashMap::new()),
+            active_resolved_container: Mutex::new(None),
+            legacy_reset_in_progress: Arc::new(AtomicBool::new(false)),
             cached_evidence: Mutex::new(None),
             startup_error_code: Mutex::new(None),
             boot_resume_started: AtomicBool::new(false),
@@ -1266,6 +1417,10 @@ impl LibrarySyncController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         prev_count
     }
 
@@ -1338,7 +1493,26 @@ impl LibrarySyncController {
     pub fn shutdown_signals(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.cancel_pending_pub_followup();
+        self.clear_active_resolved_container();
         self.invalidate_all_handles();
+    }
+
+    fn set_active_resolved_container(
+        &self,
+        dest: DestinationKey,
+        resolved: ResolvedIcloudContainer,
+    ) {
+        *self
+            .active_resolved_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((dest, resolved));
+    }
+
+    fn clear_active_resolved_container(&self) {
+        *self
+            .active_resolved_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Signal shutdown, cancel any pending follow-up and in-flight controller
@@ -1892,11 +2066,12 @@ impl LibrarySyncController {
             }
         }
 
+        let resolved_for_verify = resolved.clone();
         let mut provider = IcloudProvider::new(
             Arc::clone(backend),
             resolved,
             active_dest.destination.library_id.clone(),
-            bound_token,
+            Arc::clone(&bound_token),
             self.staging_dir(),
             IcloudProviderConfig::default(),
         )
@@ -1924,6 +2099,13 @@ impl LibrarySyncController {
 
         if rep.final_phase == RecoveryRunPhase::Completed {
             self.clear_pending_pub_pause_state();
+            let _ = self.promote_legacy_reset_if_upload_verified(
+                backend,
+                &resolved_for_verify,
+                &bound_token,
+                &active_dest.destination,
+                &op_guard.cancel_flag,
+            );
             return Ok(FinalizationOutcome::Completed);
         }
 
@@ -2409,6 +2591,9 @@ impl LibrarySyncController {
             }
         };
 
+        let resolved_for_cache = resolved.clone();
+        let bound_for_verify = Arc::clone(&bound_token);
+        let dest_for_cache = token.destination.clone();
         let provider = match IcloudProvider::new(
             Arc::clone(&backend),
             resolved,
@@ -2445,6 +2630,17 @@ impl LibrarySyncController {
             cfg,
         ) {
             Ok(_) => {
+                self.set_active_resolved_container(
+                    dest_for_cache.clone(),
+                    resolved_for_cache.clone(),
+                );
+                let _ = self.promote_legacy_reset_if_upload_verified(
+                    &backend,
+                    &resolved_for_cache,
+                    &bound_for_verify,
+                    &dest_for_cache,
+                    &op_guard.cancel_flag,
+                );
                 self.clear_pending_pub_pause_state();
                 *self
                     .startup_error_code
@@ -2499,6 +2695,7 @@ impl LibrarySyncController {
                     incomplete_run: None,
                     last_completed_recovery: None,
                 },
+                legacy_reset: None,
                 error_code: None,
                 disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
             });
@@ -2682,6 +2879,42 @@ impl LibrarySyncController {
                 )
             };
 
+            let legacy_reset = load_verified_legacy_reset_origin(
+                &self.secrets,
+                &self.device.device_uuid,
+                dest,
+            )
+            .filter(|origin| origin.status != "dismissed")
+            .map(|origin| {
+                let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire) {
+                    "deleting".to_string()
+                } else {
+                    origin.status.clone()
+                };
+                let uploaded_books = if effective_status == "verifying_upload" {
+                    self.count_confirmed_local_books_on_dest(
+                        dest,
+                        evidence.total_local_books,
+                        last_verified_sync_at.is_some() && !has_pending_pub_run,
+                    )
+                } else {
+                    evidence.total_local_books
+                };
+                LegacyResetSummary {
+                    status: effective_status,
+                    uploaded_books,
+                    total_books: evidence.total_local_books,
+                    total_files: origin.total_files,
+                    book_files: origin.book_files,
+                    cover_files: origin.cover_files,
+                    record_files: origin.record_files,
+                    unreadable_files: origin.unreadable_files,
+                    deleted_files: origin.deleted_files,
+                    remaining_files: origin.remaining_files,
+                    error_code: origin.error_code,
+                }
+            });
+
             return Ok(LibrarySyncStatusSnapshot {
                 platform_supported,
                 controls_enabled: true,
@@ -2698,6 +2931,7 @@ impl LibrarySyncController {
                 }),
                 paused_account_info: None,
                 recovery,
+                legacy_reset,
                 error_code: effective_err,
                 disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
             });
@@ -2782,6 +3016,7 @@ impl LibrarySyncController {
                 }),
                 paused_account_info: paused_info,
                 recovery,
+                legacy_reset: None,
                 error_code: err_code,
                 disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
             });
@@ -2799,6 +3034,7 @@ impl LibrarySyncController {
             connected_library: None,
             paused_account_info: None,
             recovery,
+            legacy_reset: None,
             error_code: inventory_err.or(startup_err),
             disclosure_id: PROVIDER_MANAGED_DISCLOSURE_ID.to_string(),
         })
@@ -3249,6 +3485,7 @@ impl LibrarySyncController {
                             has_legacy_files: discovery.has_legacy_files,
                             legacy_book_count: discovery.legacy_book_count,
                             missing_local_book_count: evidence.missing_local_book_ids.len(),
+                            can_start_fresh: false,
                             preview: None,
                         });
                     }
@@ -3267,6 +3504,7 @@ impl LibrarySyncController {
                             has_legacy_files: discovery.has_legacy_files,
                             legacy_book_count: discovery.legacy_book_count,
                             missing_local_book_count: 0,
+                            can_start_fresh: false,
                             preview: None,
                         });
                     }
@@ -3296,6 +3534,7 @@ impl LibrarySyncController {
                         has_legacy_files: false,
                         legacy_book_count: 0,
                         missing_local_book_count: 0,
+                        can_start_fresh: false,
                         preview: None,
                     });
                 } else if mode_str != "account_switch" {
@@ -3321,6 +3560,7 @@ impl LibrarySyncController {
                         has_legacy_files: false,
                         legacy_book_count: 0,
                         missing_local_book_count: 0,
+                        can_start_fresh: false,
                         preview: None,
                     });
                 } else {
@@ -3365,6 +3605,7 @@ impl LibrarySyncController {
                 has_legacy_files: discovery.has_legacy_files,
                 legacy_book_count: discovery.legacy_book_count,
                 missing_local_book_count: evidence.missing_local_book_ids.len(),
+                can_start_fresh: false,
                 preview: None,
             });
         }
@@ -3389,12 +3630,16 @@ impl LibrarySyncController {
         // clean Mac with zero local books!), offer recovery mode explicitly instead
         // of silently falling into EmptyDestination!
         if discovery.has_legacy_files && discovery.v2_libraries.is_empty() {
+            let can_start_fresh = self
+                .resolve_empty_discovery_library_id(&opaque_account_id)
+                .is_ok();
             return Ok(CheckIcloudResult {
                 outcome: "choose_recovery_mode".to_string(),
                 inspection_handle,
                 has_legacy_files: discovery.has_legacy_files,
                 legacy_book_count: discovery.legacy_book_count,
                 missing_local_book_count: evidence.missing_local_book_ids.len(),
+                can_start_fresh,
                 preview: None,
             });
         }
@@ -3408,6 +3653,7 @@ impl LibrarySyncController {
                 has_legacy_files: discovery.has_legacy_files,
                 legacy_book_count: discovery.legacy_book_count,
                 missing_local_book_count: evidence.missing_local_book_ids.len(),
+                can_start_fresh: false,
                 preview: None,
             });
         }
@@ -3444,6 +3690,7 @@ impl LibrarySyncController {
             has_legacy_files: discovery.has_legacy_files,
             legacy_book_count: discovery.legacy_book_count,
             missing_local_book_count: evidence.missing_local_book_ids.len(),
+            can_start_fresh: false,
             preview: Some(preview),
         })
     }
@@ -3580,6 +3827,15 @@ impl LibrarySyncController {
             RecoveryScenario::EmptyDestination => {
                 if !discovery.v2_libraries.is_empty() || discovery.has_legacy_files {
                     return Err(sync_err("destination_not_empty"));
+                }
+                Some(self.resolve_empty_discovery_library_id(&opaque_account_id)?)
+            }
+            RecoveryScenario::FreshStartFromMac => {
+                if !discovery.v2_libraries.is_empty() {
+                    return Err(sync_err("destination_not_empty"));
+                }
+                if !discovery.has_legacy_files {
+                    return Err(sync_err("stale_preview"));
                 }
                 Some(self.resolve_empty_discovery_library_id(&opaque_account_id)?)
             }
@@ -3731,6 +3987,12 @@ impl LibrarySyncController {
             }
         }
 
+        let fresh_start_legacy_fingerprint = if scenario == RecoveryScenario::FreshStartFromMac {
+            Some(compute_legacy_listing_fingerprint(inspector)?)
+        } else {
+            None
+        };
+
         self.store_preview(
             op_guard,
             preview_handle,
@@ -3744,6 +4006,7 @@ impl LibrarySyncController {
                 audit_legacy_source,
                 discovered_v2_library_ids,
                 discovered_has_legacy_files,
+                fresh_start_legacy_fingerprint,
                 blocked_unverified_existing_v2: unverified_existing_v2,
             },
         )?;
@@ -3783,10 +4046,14 @@ impl LibrarySyncController {
             }
             union.len()
         };
-        let readable_local_books = evidence
-            .as_ref()
-            .map(|e| e.readable_local_books)
-            .unwrap_or(0);
+        let readable_local_books = if preview.scenario == RecoveryScenario::FreshStartFromMac {
+            preview.counts.verified_local_books
+        } else {
+            evidence
+                .as_ref()
+                .map(|e| e.readable_local_books)
+                .unwrap_or(0)
+        };
         let missing_local_books = evidence
             .as_ref()
             .map(|e| e.missing_local_book_ids.len())
@@ -3958,6 +4225,8 @@ impl LibrarySyncController {
                 conflicts_requiring_decision: preview.counts.conflicts_requiring_decision,
                 stale_deleted_books_suppressed: preview.counts.stale_deleted_books_suppressed,
                 proven_local_unpublished_edits: preview.counts.proven_local_unpublished_edits,
+                local_highlights: preview.counts.local_highlights,
+                local_notes: preview.counts.local_notes,
             },
             can_commit: preview.can_commit,
             already_migrated_repeat_join: preview.already_migrated_repeat_join,
@@ -4146,9 +4415,11 @@ impl LibrarySyncController {
 
             if self.sync_worker.is_active()
                 && self.sync_worker.status().state == WorkerState::PausedAccountMismatch
-                && self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut
             {
-                return Err(sync_err("worker_stop_timeout"));
+                if self.sync_worker.shutdown(DEFAULT_SHUTDOWN_TIMEOUT) == ShutdownOutcome::TimedOut {
+                    return Err(sync_err("worker_stop_timeout"));
+                }
+                self.clear_active_resolved_container();
             }
         }
 
@@ -4208,6 +4479,19 @@ impl LibrarySyncController {
                     || self.resolve_empty_discovery_library_id(&dest.account_id)?
                         != dest.library_id
                 {
+                    return Err(sync_err("stale_preview"));
+                }
+            }
+            RecoveryScenario::FreshStartFromMac => {
+                if !current_v2_ids.is_empty()
+                    || !recheck_discovery.has_legacy_files
+                    || self.resolve_empty_discovery_library_id(&dest.account_id)?
+                        != dest.library_id
+                {
+                    return Err(sync_err("stale_preview"));
+                }
+                let live_legacy_fp = compute_legacy_listing_fingerprint(&recheck_inspector)?;
+                if stored.fresh_start_legacy_fingerprint.as_ref() != Some(&live_legacy_fp) {
                     return Err(sync_err("stale_preview"));
                 }
             }
@@ -4288,6 +4572,8 @@ impl LibrarySyncController {
             None
         };
 
+        let is_fresh_start = stored.request.scenario == RecoveryScenario::FreshStartFromMac;
+        let resolved_for_verify = resolved.clone();
         let mut provider = IcloudProvider::new(
             Arc::clone(&backend),
             resolved,
@@ -4384,6 +4670,15 @@ impl LibrarySyncController {
                         delete_account_token_secret(&self.secrets, &dest.account_id);
                     }
                 } else {
+                    if is_fresh_start {
+                        if let Ok(Some(pending)) = self.find_pending_publication_run(&dest) {
+                            let _ = self.record_fresh_start_origin(
+                                &dest,
+                                &pending.run_id,
+                                Some(err_code.to_string()),
+                            );
+                        }
+                    }
                     *self
                         .startup_error_code
                         .lock()
@@ -4403,6 +4698,10 @@ impl LibrarySyncController {
             }
         };
 
+        if is_fresh_start {
+            self.record_fresh_start_origin(&dest, &report.run_id, None)?;
+        }
+
         // Keep ONE publication owner through pending recovery:
         // Attach `SyncWorker` ONLY when M5a's run reached `Completed` AND this
         // operation was NOT cancelled/disconnected concurrently! When `phase ==
@@ -4416,6 +4715,15 @@ impl LibrarySyncController {
             && !self.shutting_down.load(Ordering::Acquire)
         {
             self.clear_pending_pub_pause_state();
+            if is_fresh_start {
+                let _ = self.promote_legacy_reset_if_upload_verified(
+                    &backend,
+                    &resolved_for_verify,
+                    &stored.observed_token,
+                    &dest,
+                    &op_guard.cancel_flag,
+                );
+            }
             if let Some(binding_token) = report.binding_token.clone() {
                 if !self.sync_worker.is_active() {
                     if let Err(err) = self.sync_worker.attach(
@@ -4431,6 +4739,7 @@ impl LibrarySyncController {
                             .unwrap_or_else(|e| e.into_inner()) =
                             Some(map_icloud_err_code(&err).to_string());
                     } else {
+                        self.set_active_resolved_container(dest.clone(), resolved_for_verify);
                         *self
                             .startup_error_code
                             .lock()
@@ -4508,6 +4817,13 @@ impl LibrarySyncController {
                 self.sync_worker.trigger_manual_sync();
                 let _ = self.sync_worker.flush_now(Duration::from_secs(5), false);
             }
+            if let Ok(Some(active)) = load_active_destination(&self.db) {
+                let _ = self.try_promote_verifying_legacy_reset(
+                    &_backend,
+                    &active.destination,
+                    &_op_guard.cancel_flag,
+                );
+            }
             self.invalidate_evidence_cache();
             return self.get_status();
         }
@@ -4545,6 +4861,13 @@ impl LibrarySyncController {
             if self.sync_worker.is_active() {
                 self.sync_worker.trigger_manual_retry();
                 let _ = self.sync_worker.flush_now(Duration::from_secs(5), true);
+            }
+            if let Ok(Some(active)) = load_active_destination(&self.db) {
+                let _ = self.try_promote_verifying_legacy_reset(
+                    &_backend,
+                    &active.destination,
+                    &_op_guard.cancel_flag,
+                );
             }
             self.invalidate_evidence_cache();
             return self.get_status();
@@ -4776,6 +5099,9 @@ impl LibrarySyncController {
         )
         .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
 
+        let resolved_for_cache = resolved_for_worker.clone();
+        let bound_for_verify = Arc::clone(&bound_token);
+        let dest_for_cache = binding_token.destination.clone();
         let provider = IcloudProvider::new(
             Arc::clone(&backend),
             resolved_for_worker,
@@ -4804,6 +5130,15 @@ impl LibrarySyncController {
                 cfg,
             )
             .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        self.set_active_resolved_container(dest_for_cache.clone(), resolved_for_cache.clone());
+        let _ = self.promote_legacy_reset_if_upload_verified(
+            &backend,
+            &resolved_for_cache,
+            &bound_for_verify,
+            &dest_for_cache,
+            &op_guard.cancel_flag,
+        );
 
         self.clear_pending_pub_pause_state();
         *self
@@ -4902,6 +5237,7 @@ impl LibrarySyncController {
         if stop_outcome == ShutdownOutcome::TimedOut || self.sync_worker.has_lingering_runtime() {
             return Err(sync_err("worker_stop_timeout"));
         }
+        self.clear_active_resolved_container();
 
         // Persist SQLite disconnection if the worker hadn't already persisted it,
         // close any in-progress Publishing run for that destination (so restart
@@ -4922,6 +5258,7 @@ impl LibrarySyncController {
             mark_pending_publication_cancelled_on_disconnect(&self.db, &dest.destination)
                 .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
             delete_persisted_sync_consent(&self.secrets, &dest.destination)?;
+            delete_persisted_legacy_reset_origin(&self.secrets, &dest.destination)?;
         }
         if let Some(ref paused) = paused_before {
             let now = chrono::Utc::now().timestamp_millis();
@@ -4958,6 +5295,7 @@ impl LibrarySyncController {
             mark_pending_publication_cancelled_on_disconnect(&self.db, &paused.destination)
                 .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
             delete_persisted_sync_consent(&self.secrets, &paused.destination)?;
+            delete_persisted_legacy_reset_origin(&self.secrets, &paused.destination)?;
         }
 
         self.clear_pending_pub_pause_state();
@@ -4999,6 +5337,7 @@ impl LibrarySyncController {
         if self.sync_worker.has_lingering_runtime() {
             return Err(sync_err("worker_stop_timeout"));
         }
+        self.clear_active_resolved_container();
 
         let rb_report = match rollback_recovery_run(&self.db, run_id) {
             Ok(rep) => rep,
@@ -5016,6 +5355,7 @@ impl LibrarySyncController {
 
         if let Some(ref dest) = target_dest {
             delete_persisted_sync_consent(&self.secrets, dest)?;
+            delete_persisted_legacy_reset_origin(&self.secrets, dest)?;
         }
         self.clear_pending_pub_pause_state();
         self.boot_resume_started.store(false, Ordering::Release);
@@ -5178,11 +5518,12 @@ impl LibrarySyncController {
                 }
             }
 
+            let resolved_for_verify = resolved.clone();
             let mut provider = IcloudProvider::new(
                 Arc::clone(&backend),
                 resolved,
                 dest.library_id.clone(),
-                bound_token,
+                Arc::clone(&bound_token),
                 self.staging_dir(),
                 IcloudProviderConfig::default(),
             )
@@ -5206,19 +5547,32 @@ impl LibrarySyncController {
                 && !self.shutting_down.load(Ordering::Acquire)
             {
                 self.clear_pending_pub_pause_state();
+                let _ = self.promote_legacy_reset_if_upload_verified(
+                    &backend,
+                    &resolved_for_verify,
+                    &bound_token,
+                    &dest,
+                    &op_guard.cancel_flag,
+                );
                 if let Ok(Some(active)) = load_active_destination(&self.db) {
                     if active.destination == dest && !self.sync_worker.is_active() {
                         let tok = BindingToken {
                             destination: active.destination,
                             binding_epoch: active.binding_epoch,
                         };
-                        let _ = self.sync_worker.attach(
-                            tok,
-                            PublicationRuntimeMode::Production,
-                            &consent,
-                            provider,
-                            self.worker_config(),
-                        );
+                        if self
+                            .sync_worker
+                            .attach(
+                                tok,
+                                PublicationRuntimeMode::Production,
+                                &consent,
+                                provider,
+                                self.worker_config(),
+                            )
+                            .is_ok()
+                        {
+                            self.set_active_resolved_container(dest.clone(), resolved_for_verify);
+                        }
                     }
                 }
             } else if rep.final_phase == RecoveryRunPhase::Publishing
@@ -5350,6 +5704,7 @@ impl LibrarySyncController {
         if stop_outcome == ShutdownOutcome::TimedOut || self.sync_worker.has_lingering_runtime() {
             return Err(sync_err("worker_stop_timeout"));
         }
+        self.clear_active_resolved_container();
 
         let detached = {
             let now = chrono::Utc::now().timestamp_millis();
@@ -5386,6 +5741,9 @@ impl LibrarySyncController {
         self.secrets
             .delete_prefix(SECRET_ACCOUNT_TOKEN_PREFIX)
             .map_err(|_| sync_err("reset_prep_failed"))?;
+        self.secrets
+            .delete_prefix(SECRET_LEGACY_RESET_PREFIX)
+            .map_err(|_| sync_err("reset_prep_failed"))?;
         self.clear_pending_pub_pause_state();
         *self
             .startup_error_code
@@ -5404,6 +5762,773 @@ impl LibrarySyncController {
             consent_cleared: true,
             preview_handles_invalidated: invalidated,
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Post-Fresh-Start Scoped Reset of Earlier iCloud Library (#395)
+    // -------------------------------------------------------------------------
+
+    /// Strictly read-only review of the earlier Quill iCloud library after this
+    /// Mac's fresh-start v2 upload has been verified.
+    pub fn preview_legacy_reset(&self) -> AppResult<LegacyResetPreviewView> {
+        let backend = self.require_enabled_backend()?;
+        if self.legacy_reset_in_progress.load(Ordering::Acquire) {
+            return Err(sync_err("legacy_reset_in_progress"));
+        }
+        let op_guard = self.try_begin_exclusive_op()?;
+        let cancel = Arc::clone(&op_guard.cancel_flag);
+
+        let active = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .filter(|d| {
+                d.destination.provider == ICLOUD_PROVIDER_NAME
+                    && d.status == DestinationStatus::Active
+                    && d.is_active
+            })
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        let dest = active.destination.clone();
+
+        let mut origin = load_verified_legacy_reset_origin(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+        )
+        .filter(|o| o.status != "dismissed")
+        .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
+
+        let _consent = verify_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let bound_token = load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &dest.account_id,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let ro_consent = IcloudConsent::read_only_discovery();
+        let resolved =
+            self.resolve_container_for_legacy_reset(&backend, &dest, &ro_consent, &cancel)?;
+
+        self.verify_remote_v2_upload_confirmed(&backend, &resolved, &bound_token, &dest, &cancel)?;
+
+        let inventory = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            bound_token.as_ref(),
+            Some(&self.local_dir),
+            &cancel,
+            DEFAULT_PROBE_TIMEOUT,
+        )
+        .map_err(|e| sync_err(e.error_code()))?;
+
+        let local_books_count = self
+            .get_local_evidence_cached(true)
+            .map(|e| e.total_local_books)
+            .unwrap_or(0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        if inventory.is_empty() {
+            if origin.status != "completed" {
+                origin.status = "completed".to_string();
+                origin.remaining_files = 0;
+                origin.book_files = 0;
+                origin.cover_files = 0;
+                origin.record_files = 0;
+                origin.unreadable_files = 0;
+                origin.error_code = None;
+                origin.updated_at = now_ms;
+                save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+                self.emit_status_changed();
+            }
+            return Ok(LegacyResetPreviewView {
+                reset_handle: String::new(),
+                total_files: 0,
+                book_files: 0,
+                cover_files: 0,
+                record_files: 0,
+                unreadable_files: 0,
+                legacy_dir_count: 0,
+                local_books_count,
+                already_empty: true,
+            });
+        }
+
+        let reset_handle = format!("reset-{}", Uuid::new_v4());
+        let view = LegacyResetPreviewView {
+            reset_handle: reset_handle.clone(),
+            total_files: inventory.total_files(),
+            book_files: inventory.book_files,
+            cover_files: inventory.cover_files,
+            record_files: inventory.record_files,
+            unreadable_files: inventory.unreadable_files,
+            legacy_dir_count: inventory.directory_count(),
+            local_books_count,
+            already_empty: false,
+        };
+
+        self.store_legacy_reset_preview(
+            &op_guard,
+            reset_handle,
+            StoredLegacyResetPreview {
+                destination: dest.clone(),
+                origin_run_id: origin.origin_run_id.clone(),
+                observed_token: bound_token,
+                inventory: inventory.clone(),
+            },
+        )?;
+
+        origin.book_files = inventory.book_files;
+        origin.cover_files = inventory.cover_files;
+        origin.record_files = inventory.record_files;
+        origin.unreadable_files = inventory.unreadable_files;
+        origin.remaining_files = inventory.total_files();
+        if origin.status != "incomplete" {
+            origin.status = "available".to_string();
+            origin.total_files = inventory.total_files();
+            origin.deleted_files = 0;
+            origin.error_code = None;
+        } else {
+            origin.total_files = origin.deleted_files.saturating_add(inventory.total_files());
+        }
+        origin.updated_at = now_ms;
+        save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+        self.emit_status_changed();
+
+        Ok(view)
+    }
+
+    pub fn cancel_legacy_reset_preview(&self, reset_handle: Option<String>) -> AppResult<()> {
+        let mut guard = self
+            .legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = reset_handle {
+            guard.remove(&handle);
+        } else {
+            guard.clear();
+        }
+        Ok(())
+    }
+
+    /// Execute the separately confirmed scoped reset of the earlier Quill
+    /// iCloud library using a single-use `reset_handle` minted by
+    /// `preview_legacy_reset`.
+    pub fn confirm_legacy_reset(&self, reset_handle: &str) -> AppResult<LegacyResetConfirmResult> {
+        let backend = self.require_enabled_backend()?;
+        if self
+            .legacy_reset_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(sync_err("legacy_reset_in_progress"));
+        }
+        let _in_progress_guard = LegacyResetInProgressGuard {
+            flag: Arc::clone(&self.legacy_reset_in_progress),
+        };
+
+        let op_guard = self.try_begin_exclusive_op()?;
+        let cancel = Arc::clone(&op_guard.cancel_flag);
+
+        // Consume the reset handle atomically so a stale or reused handle ALWAYS fails!
+        let stored = {
+            let mut guard = self
+                .legacy_reset_previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .remove(reset_handle)
+                .ok_or_else(|| sync_err("invalid_reset_handle"))?
+        };
+
+        let active = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .filter(|d| {
+                d.destination == stored.destination
+                    && d.status == DestinationStatus::Active
+                    && d.is_active
+            })
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        let dest = active.destination.clone();
+
+        let mut origin = load_verified_legacy_reset_origin(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+        )
+        .filter(|o| {
+            o.origin_run_id == stored.origin_run_id
+                && o.status != "dismissed"
+                && o.status != "verifying_upload"
+        })
+        .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
+
+        let upload_consent = verify_persisted_sync_consent(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let bound_token = load_bound_account_token(
+            &self.secrets,
+            backend.as_ref(),
+            &dest.account_id,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if !bound_token.token_equals(stored.observed_token.as_ref()) {
+            return Err(sync_err("account_mismatch"));
+        }
+
+        let resolved =
+            self.resolve_container_for_legacy_reset(&backend, &dest, &upload_consent, &cancel)?;
+
+        self.verify_remote_v2_upload_confirmed(&backend, &resolved, &bound_token, &dest, &cancel)?;
+
+        // Re-scan strictly read-only right before deletion; any change since
+        // review stops with ZERO deletions and requires a fresh review!
+        let fresh_inventory = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            bound_token.as_ref(),
+            Some(&self.local_dir),
+            &cancel,
+            DEFAULT_PROBE_TIMEOUT,
+        )
+        .map_err(|e| sync_err(e.error_code()))?;
+
+        let local_books_count = self
+            .get_local_evidence_cached(true)
+            .map(|e| e.total_local_books)
+            .unwrap_or(0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        if fresh_inventory.inventory_fingerprint != stored.inventory.inventory_fingerprint {
+            self.legacy_reset_previews
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            origin.status = "changed".to_string();
+            origin.total_files = fresh_inventory.total_files();
+            origin.book_files = fresh_inventory.book_files;
+            origin.cover_files = fresh_inventory.cover_files;
+            origin.record_files = fresh_inventory.record_files;
+            origin.unreadable_files = fresh_inventory.unreadable_files;
+            origin.remaining_files = fresh_inventory.total_files();
+            origin.error_code = Some("legacy_files_changed".to_string());
+            origin.updated_at = now_ms;
+            save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+            drop(_in_progress_guard);
+            self.emit_status_changed();
+            return Ok(LegacyResetConfirmResult {
+                status: "changed".to_string(),
+                total_files: fresh_inventory.total_files(),
+                deleted_files: 0,
+                remaining_files: fresh_inventory.total_files(),
+                local_books_count,
+                error_code: Some("legacy_files_changed".to_string()),
+            });
+        }
+
+        // Notify subscribers that deletion is actively in progress (Frame 10).
+        self.emit_status_changed();
+
+        let outcome = execute_scoped_legacy_reset(
+            backend.as_ref(),
+            &resolved,
+            bound_token.as_ref(),
+            Some(&self.local_dir),
+            &cancel,
+            &stored.inventory,
+            DEFAULT_PROBE_TIMEOUT,
+        )
+        .map_err(|e| sync_err(e.error_code()))?;
+
+        // Any remaining cached reset handles are now stale and must be cleared.
+        self.legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let now_after = chrono::Utc::now().timestamp_millis();
+        let result = match outcome {
+            LegacyResetExecutionOutcome::VerifiedComplete { removed_files, .. } => {
+                let cumulative_deleted = if origin.status == "incomplete" {
+                    origin.deleted_files.saturating_add(removed_files)
+                } else {
+                    removed_files
+                };
+                origin.status = "completed".to_string();
+                origin.total_files = cumulative_deleted;
+                origin.deleted_files = cumulative_deleted;
+                origin.remaining_files = 0;
+                origin.book_files = 0;
+                origin.cover_files = 0;
+                origin.record_files = 0;
+                origin.unreadable_files = 0;
+                origin.error_code = None;
+                origin.updated_at = now_after;
+                save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+                LegacyResetConfirmResult {
+                    status: "completed".to_string(),
+                    total_files: cumulative_deleted,
+                    deleted_files: cumulative_deleted,
+                    remaining_files: 0,
+                    local_books_count,
+                    error_code: None,
+                }
+            }
+            LegacyResetExecutionOutcome::Incomplete {
+                removed_files,
+                remaining_files,
+                post_inventory,
+                error_code,
+                ..
+            } => {
+                let cumulative_deleted = if origin.status == "incomplete" {
+                    origin.deleted_files.saturating_add(removed_files)
+                } else {
+                    removed_files
+                };
+                let effective_total = cumulative_deleted.saturating_add(remaining_files);
+                origin.status = "incomplete".to_string();
+                origin.total_files = effective_total;
+                origin.deleted_files = cumulative_deleted;
+                origin.remaining_files = remaining_files;
+                if let Some(ref post) = post_inventory {
+                    origin.book_files = post.book_files;
+                    origin.cover_files = post.cover_files;
+                    origin.record_files = post.record_files;
+                    origin.unreadable_files = post.unreadable_files;
+                }
+                origin.error_code = Some(error_code.clone());
+                origin.updated_at = now_after;
+                save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+                LegacyResetConfirmResult {
+                    status: "incomplete".to_string(),
+                    total_files: effective_total,
+                    deleted_files: cumulative_deleted,
+                    remaining_files,
+                    local_books_count,
+                    error_code: Some(error_code),
+                }
+            }
+        };
+
+        drop(_in_progress_guard);
+        self.emit_status_changed();
+        Ok(result)
+    }
+
+    pub fn dismiss_legacy_reset(&self) -> AppResult<LibrarySyncStatusSnapshot> {
+        let _backend = self.require_enabled_backend()?;
+        let active = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .filter(|d| {
+                d.destination.provider == ICLOUD_PROVIDER_NAME
+                    && d.status == DestinationStatus::Active
+                    && d.is_active
+            })
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        let dest = active.destination;
+        let mut origin = load_verified_legacy_reset_origin(
+            &self.secrets,
+            &self.device.device_uuid,
+            &dest,
+        )
+        .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
+        if origin.status != "completed" {
+            return Err(sync_err("legacy_reset_not_completed"));
+        }
+        origin.status = "dismissed".to_string();
+        origin.updated_at = chrono::Utc::now().timestamp_millis();
+        save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+        self.emit_status_changed();
+        self.get_status()
+    }
+
+    fn record_fresh_start_origin(
+        &self,
+        dest: &DestinationKey,
+        run_id: &str,
+        error_code: Option<String>,
+    ) -> AppResult<()> {
+        let record = PersistedLegacyResetOrigin {
+            device_uuid: self.device.device_uuid.clone(),
+            provider: dest.provider.clone(),
+            account_id: dest.account_id.clone(),
+            library_id: dest.library_id.as_str().to_string(),
+            origin_run_id: run_id.to_string(),
+            status: "verifying_upload".to_string(),
+            total_files: 0,
+            book_files: 0,
+            cover_files: 0,
+            record_files: 0,
+            unreadable_files: 0,
+            deleted_files: 0,
+            remaining_files: 0,
+            error_code,
+            updated_at: chrono::Utc::now().timestamp_millis(),
+        };
+        save_persisted_legacy_reset_origin(&self.secrets, dest, &record)
+    }
+
+    fn resolve_container_for_legacy_reset(
+        &self,
+        backend: &Arc<SyncBackend>,
+        dest: &DestinationKey,
+        consent: &IcloudConsent,
+        cancel: &AtomicBool,
+    ) -> AppResult<ResolvedIcloudContainer> {
+        if self.sync_worker.is_active() {
+            let cached = self
+                .active_resolved_container
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(d, _)| d == dest)
+                .map(|(_, r)| r.clone());
+            if let Some(resolved) = cached {
+                backend
+                    .ensure_metadata_gathered(resolved.root(), cancel, DEFAULT_PROBE_TIMEOUT)
+                    .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+                return Ok(resolved);
+            }
+        }
+        let is_dev = self.resolve_is_dev_flag(backend);
+        self.resolve_and_gather(backend.as_ref(), is_dev, consent, cancel)
+    }
+
+    fn verify_remote_v2_upload_confirmed(
+        &self,
+        backend: &Arc<SyncBackend>,
+        resolved: &ResolvedIcloudContainer,
+        bound_token: &Arc<dyn OpaqueAccountToken>,
+        dest: &DestinationKey,
+        cancel: &AtomicBool,
+    ) -> AppResult<()> {
+        if cancel.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+            return Err(sync_err("cancelled"));
+        }
+        self.verify_destination_isolation(dest)?;
+        let active = load_active_destination(&self.db)
+            .map_err(|_| sync_err("destination_not_bound"))?
+            .filter(|d| {
+                d.destination == *dest
+                    && d.status == DestinationStatus::Active
+                    && d.is_active
+            })
+            .ok_or_else(|| sync_err("destination_not_bound"))?;
+        let _ = active;
+
+        if self.find_pending_publication_run(dest)?.is_some() {
+            return Err(sync_err("upload_not_verified"));
+        }
+
+        let (unconfirmed_staged, last_verified_sync_at, local_book_ids): (
+            i64,
+            Option<i64>,
+            Vec<String>,
+        ) = {
+            let conn = self.db.reader();
+            let unconfirmed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sync_staged_objects
+                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                       AND upload_state != 'confirmed'",
+                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            let verified_at: Option<i64> = conn
+                .query_row(
+                    "SELECT last_verified_sync_at FROM sync_reconcile_state
+                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
+                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
+            let mut stmt = conn
+                .prepare("SELECT id FROM books ORDER BY id ASC")
+                .map_err(|_| sync_err("upload_not_verified"))?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|_| sync_err("upload_not_verified"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| sync_err("upload_not_verified"))?;
+            (unconfirmed, verified_at, ids)
+        };
+
+        if unconfirmed_staged > 0 || last_verified_sync_at.is_none() || local_book_ids.is_empty() {
+            return Err(sync_err("upload_not_verified"));
+        }
+
+        let live_token = backend
+            .current_account_token()
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?
+            .ok_or_else(|| sync_err("account_signed_out"))?;
+        if !live_token.token_equals(bound_token.as_ref()) {
+            return Err(sync_err("account_mismatch"));
+        }
+
+        let inspector = ReadOnlyIcloudInspector::new(
+            Arc::clone(backend),
+            resolved.clone(),
+            Arc::clone(bound_token),
+            Arc::new(AtomicBool::new(cancel.load(Ordering::Acquire))),
+            DEFAULT_MIN_FREE_SPACE_BYTES,
+        )
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+
+        let discovery = inspector
+            .discover_container(DEFAULT_PROBE_TIMEOUT)
+            .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+        if !discovery.listing_complete {
+            return Err(sync_err("incomplete_discovery"));
+        }
+        if discovery.v2_libraries.len() > 1 {
+            return Err(sync_err("ambiguous_sibling_libraries"));
+        }
+        if discovery.v2_libraries.len() != 1
+            || discovery.v2_libraries[0].library_id != dest.library_id
+        {
+            return Err(sync_err("upload_not_verified"));
+        }
+
+        let ro_provider = inspector.read_only_provider(dest.library_id.clone(), false);
+        let lib_prefix = ObjectKey::library_prefix(&dest.library_id);
+        let (remote_state, scans) = reconstruct_library_view_with_mode(
+            &ro_provider,
+            &dest.library_id,
+            Some(ProtectionMode::ProviderManaged),
+        )
+        .map_err(|_| sync_err("upload_not_verified"))?;
+
+        if scans.is_empty()
+            || ro_provider.unresolved_discovery_reason(&lib_prefix).is_some()
+            || ro_provider.has_unresolved_placeholders(&lib_prefix)
+            || ro_provider.has_unconfirmed_objects(&lib_prefix)
+        {
+            return Err(sync_err("upload_not_verified"));
+        }
+
+        for scan in scans.values() {
+            let Some(ref selected) = scan.selected else {
+                return Err(sync_err("upload_not_verified"));
+            };
+            if !scan.skipped_incomplete.is_empty() {
+                return Err(sync_err("upload_not_verified"));
+            }
+            let manifest_key = selected
+                .manifest
+                .object_key()
+                .map_err(|_| sync_err("upload_not_verified"))?;
+            match ro_provider.confirmation_status(&manifest_key) {
+                Ok(ConfirmationStatus::Confirmed { .. }) => {}
+                _ => return Err(sync_err("upload_not_verified")),
+            }
+        }
+
+        let remote_proj = remote_state.project();
+        if remote_proj.books.is_empty() {
+            return Err(sync_err("upload_not_verified"));
+        }
+        for local_id in &local_book_ids {
+            if !remote_proj.books.contains_key(local_id) {
+                return Err(sync_err("upload_not_verified"));
+            }
+        }
+        for bp in remote_proj.books.values() {
+            let digest = Sha256Digest::parse_canonical(&bp.file_ref.digest)
+                .map_err(|_| sync_err("upload_not_verified"))?;
+            let blob_key = ObjectKey::blob(dest.library_id.clone(), digest.clone());
+            match ro_provider.confirmation_status(&blob_key) {
+                Ok(ConfirmationStatus::Confirmed { meta })
+                    if meta.byte_length == bp.file_ref.byte_length && meta.digest == digest => {}
+                _ => return Err(sync_err("upload_not_verified")),
+            }
+            if let Some(ref cover_ref) = bp.cover_ref {
+                let c_digest = Sha256Digest::parse_canonical(&cover_ref.digest)
+                    .map_err(|_| sync_err("upload_not_verified"))?;
+                let cover_key = ObjectKey::blob(dest.library_id.clone(), c_digest.clone());
+                match ro_provider.confirmation_status(&cover_key) {
+                    Ok(ConfirmationStatus::Confirmed { meta })
+                        if meta.byte_length == cover_ref.byte_length && meta.digest == c_digest =>
+                    {
+                    }
+                    _ => return Err(sync_err("upload_not_verified")),
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn promote_legacy_reset_if_upload_verified(
+        &self,
+        backend: &Arc<SyncBackend>,
+        resolved: &ResolvedIcloudContainer,
+        bound_token: &Arc<dyn OpaqueAccountToken>,
+        dest: &DestinationKey,
+        cancel: &AtomicBool,
+    ) -> AppResult<()> {
+        let Some(mut origin) =
+            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
+        else {
+            return Ok(());
+        };
+        if origin.status != "verifying_upload" {
+            return Ok(());
+        }
+        if self
+            .verify_remote_v2_upload_confirmed(backend, resolved, bound_token, dest, cancel)
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match scan_legacy_reset_inventory(
+            backend.as_ref(),
+            resolved,
+            bound_token.as_ref(),
+            Some(&self.local_dir),
+            cancel,
+            DEFAULT_PROBE_TIMEOUT,
+        ) {
+            Ok(inv) => {
+                if inv.is_empty() {
+                    origin.status = "dismissed".to_string();
+                    origin.total_files = 0;
+                    origin.book_files = 0;
+                    origin.cover_files = 0;
+                    origin.record_files = 0;
+                    origin.unreadable_files = 0;
+                    origin.remaining_files = 0;
+                    origin.error_code = None;
+                } else {
+                    origin.status = "available".to_string();
+                    origin.total_files = inv.total_files();
+                    origin.book_files = inv.book_files;
+                    origin.cover_files = inv.cover_files;
+                    origin.record_files = inv.record_files;
+                    origin.unreadable_files = inv.unreadable_files;
+                    origin.remaining_files = inv.total_files();
+                    origin.deleted_files = 0;
+                    origin.error_code = None;
+                }
+                origin.updated_at = now_ms;
+                save_persisted_legacy_reset_origin(&self.secrets, dest, &origin)?;
+            }
+            Err(err) => {
+                let code = err.error_code();
+                if matches!(code, "unsafe_legacy_path" | "uncertain_legacy_ownership") {
+                    origin.status = "available".to_string();
+                    origin.error_code = Some(code.to_string());
+                    origin.updated_at = now_ms;
+                    save_persisted_legacy_reset_origin(&self.secrets, dest, &origin)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_promote_verifying_legacy_reset(
+        &self,
+        backend: &Arc<SyncBackend>,
+        dest: &DestinationKey,
+        cancel: &AtomicBool,
+    ) -> AppResult<()> {
+        let Some(origin) =
+            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
+        else {
+            return Ok(());
+        };
+        if origin.status != "verifying_upload" {
+            return Ok(());
+        }
+        let Ok(bound_token) =
+            load_bound_account_token(&self.secrets, backend.as_ref(), &dest.account_id)
+        else {
+            return Ok(());
+        };
+        let ro_consent = IcloudConsent::read_only_discovery();
+        let Ok(resolved) =
+            self.resolve_container_for_legacy_reset(backend, dest, &ro_consent, cancel)
+        else {
+            return Ok(());
+        };
+        self.promote_legacy_reset_if_upload_verified(backend, &resolved, &bound_token, dest, cancel)
+    }
+
+    fn count_confirmed_local_books_on_dest(
+        &self,
+        dest: &DestinationKey,
+        total_local_books: usize,
+        upload_completed: bool,
+    ) -> usize {
+        if upload_completed {
+            return total_local_books;
+        }
+        let conn = self.db.reader();
+        let staged_total: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT pinned_rel_path) FROM sync_staged_objects
+                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                   AND object_kind = 'blob' AND pinned_rel_path LIKE 'books/%'",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if staged_total > 0 {
+            let confirmed: i64 = conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT pinned_rel_path) FROM sync_staged_objects
+                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                       AND object_kind = 'blob' AND pinned_rel_path LIKE 'books/%'
+                       AND upload_state = 'confirmed'",
+                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            return usize::try_from(confirmed.max(0))
+                .unwrap_or(0)
+                .min(total_local_books);
+        }
+        0
+    }
+
+    fn store_legacy_reset_preview(
+        &self,
+        op_guard: &ExclusiveOpGuard,
+        reset_handle: String,
+        stored: StoredLegacyResetPreview,
+    ) -> AppResult<()> {
+        let state = self.op_sync.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire)
+            || state.teardown_in_progress
+            || state.generation != op_guard.generation
+            || op_guard.cancel_flag.load(Ordering::Acquire)
+            || op_guard.cancel_token.is_cancelled()
+        {
+            return Err(sync_err("cancelled"));
+        }
+        let mut guard = self
+            .legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_HANDLES {
+            guard.clear();
+        }
+        guard.insert(reset_handle, stored);
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -6217,7 +7342,89 @@ fn format_blocker_item(
             candidate_ids: Vec::new(),
             retryable: false,
         },
+        RecoveryBlocker::EmptyLocalLibrary => PreviewBlockerItem {
+            code: "empty_local_library".to_string(),
+            affected_items: Vec::new(),
+            candidate_ids: Vec::new(),
+            retryable: true,
+        },
     }
+}
+
+fn compute_legacy_listing_fingerprint(
+    inspector: &ReadOnlyIcloudInspector<SyncBackend>,
+) -> AppResult<Sha256Digest> {
+    use sha2::{Digest, Sha256};
+
+    let docs_root = inspector.documents_root();
+    let listing = inspector
+        .backend()
+        .list_tree(inspector.container_root(), &docs_root)
+        .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
+    if !listing.listing_complete {
+        return Err(sync_err("incomplete_discovery"));
+    }
+
+    let mut legacy_entries = Vec::new();
+    for entry in &listing.entries {
+        let Some(doc_rel) = entry
+            .relative_path
+            .strip_prefix("Documents/")
+            .or_else(|| entry.relative_path.strip_prefix("documents/"))
+        else {
+            continue;
+        };
+        if doc_rel.is_empty() || doc_rel == "v2" || doc_rel.starts_with("v2/") {
+            continue;
+        }
+        let top = doc_rel.split('/').next().unwrap_or("");
+        let top_logical = crate::sync::icloud::strip_icloud_placeholder_name(top);
+        let is_legacy = matches!(
+            top_logical,
+            "books"
+                | "covers"
+                | "logs"
+                | "devices"
+                | "quill.db"
+                | "quill.db-wal"
+                | "quill.db-shm"
+                | "quill.db-journal"
+        );
+        if is_legacy {
+            legacy_entries.push(entry);
+        }
+    }
+    legacy_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"quill-fresh-start-legacy-listing-v1:");
+    for e in legacy_entries {
+        hasher.update(e.relative_path.as_bytes());
+        hasher.update(b"|");
+        hasher.update([
+            u8::from(e.is_directory),
+            u8::from(e.is_symlink),
+            u8::from(e.is_placeholder),
+        ]);
+        if !e.is_directory && !e.is_symlink {
+            let abs = inspector.container_root().join(&e.relative_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                if !meta.file_type().is_symlink() {
+                    let id = crate::sync::icloud::file_identity_from_metadata(&meta);
+                    hasher.update(id.dev.to_be_bytes());
+                    hasher.update(id.ino.to_be_bytes());
+                    hasher.update(id.byte_length.to_be_bytes());
+                    hasher.update(id.mtime_sec.to_be_bytes());
+                    hasher.update(id.mtime_nsec.to_be_bytes());
+                }
+            }
+        }
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Sha256Digest::parse_canonical(&format!("sha256:{hex}"))
+        .map_err(|_| sync_err("internal_error"))
 }
 
 fn parse_and_validate_decisions(

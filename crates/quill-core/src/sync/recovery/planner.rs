@@ -61,6 +61,9 @@ pub enum RecoveryScenario {
     /// Migrate from an injected read-only legacy source (or join an already
     /// migrated legacy v2 library) into a v2 sync destination.
     LegacyMigrateToV2,
+    /// Start fresh from this Mac's verified local library when earlier legacy
+    /// Quill files exist in iCloud without any current v2 library (#395).
+    FreshStartFromMac,
 }
 
 impl RecoveryScenario {
@@ -70,6 +73,17 @@ impl RecoveryScenario {
             Self::JoinExistingV2 => "join_existing_v2",
             Self::LegacyLocalCopyBack => "legacy_local_copy_back",
             Self::LegacyMigrateToV2 => "legacy_migrate_to_v2",
+            Self::FreshStartFromMac => "fresh_start_from_mac",
+        }
+    }
+
+    /// Column value persisted in `sync_recovery_runs.scenario` (schema v18
+    /// preserves its original CHECK constraint while `journal.json` retains the
+    /// exact scenario variant).
+    pub fn db_str(&self) -> &'static str {
+        match self {
+            Self::FreshStartFromMac => "empty_destination",
+            other => other.as_str(),
         }
     }
 
@@ -79,6 +93,7 @@ impl RecoveryScenario {
             "join_existing_v2" => Ok(Self::JoinExistingV2),
             "legacy_local_copy_back" => Ok(Self::LegacyLocalCopyBack),
             "legacy_migrate_to_v2" => Ok(Self::LegacyMigrateToV2),
+            "fresh_start_from_mac" => Ok(Self::FreshStartFromMac),
             other => Err(RecoveryError::CorruptState(format!(
                 "invalid recovery scenario {other:?}"
             ))),
@@ -87,6 +102,10 @@ impl RecoveryScenario {
 
     pub fn is_local_only(&self) -> bool {
         matches!(self, Self::LegacyLocalCopyBack)
+    }
+
+    pub fn is_empty_v2_start(&self) -> bool {
+        matches!(self, Self::EmptyDestination | Self::FreshStartFromMac)
     }
 }
 
@@ -225,6 +244,7 @@ pub enum RecoveryBlocker {
         blocking_library_ids: Vec<String>,
         reason: String,
     },
+    EmptyLocalLibrary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +268,12 @@ pub struct PreviewSummaryCounts {
     pub m2_projected_conflicts: usize,
     pub diagnostics: usize,
     pub subsequent_legacy_writes: usize,
+    #[serde(default)]
+    pub verified_local_books: usize,
+    #[serde(default)]
+    pub local_highlights: usize,
+    #[serde(default)]
+    pub local_notes: usize,
 }
 
 /// One asset that must be staged into local storage during commit.
@@ -359,6 +385,11 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
     let local = inventory_local_library(db)?;
     let mut blockers = Vec::new();
     let mut unresolved = local.unresolved.clone();
+    if request.scenario == RecoveryScenario::FreshStartFromMac {
+        // Fresh start uploads only the verified current local library and never
+        // replays retired `_pending_publish` rows from an earlier sync engine.
+        unresolved.retain(|u| !matches!(u, UnresolvedItem::MalformedPendingEvent { .. }));
+    }
     let mut diagnostics = local.diagnostics.clone();
     let mut conflicts = Vec::new();
     let mut subsequent_legacy_writes = Vec::new();
@@ -514,7 +545,9 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
                 }
             }
         }
-        RecoveryScenario::EmptyDestination | RecoveryScenario::JoinExistingV2 => None,
+        RecoveryScenario::EmptyDestination
+        | RecoveryScenario::FreshStartFromMac
+        | RecoveryScenario::JoinExistingV2 => None,
     };
 
     if let Some(ref linv) = legacy_inv {
@@ -667,7 +700,7 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
             blockers.push(RecoveryBlocker::IncompleteRemoteState { detail });
         }
 
-        if request.scenario == RecoveryScenario::EmptyDestination
+        if request.scenario.is_empty_v2_start()
             && (!remote_writer_ids.is_empty()
                 || !matches!(baseline_discovery, RemoteBaselineDiscovery::None))
         {
@@ -687,12 +720,14 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
         }
 
         // Reject unverified/partial remote objects or placeholders under an
-        // EmptyDestination or LegacyMigrateToV2 target when neither a verified
-        // writer nor a verified migration baseline exists yet (prevents writing
-        // a new baseline into an incomplete upload or foreign partial folder).
+        // EmptyDestination, FreshStartFromMac, or LegacyMigrateToV2 target when
+        // neither a verified writer nor a verified migration baseline exists yet
+        // (prevents writing into an incomplete upload or foreign partial folder).
         if matches!(
             request.scenario,
-            RecoveryScenario::EmptyDestination | RecoveryScenario::LegacyMigrateToV2
+            RecoveryScenario::EmptyDestination
+                | RecoveryScenario::FreshStartFromMac
+                | RecoveryScenario::LegacyMigrateToV2
         ) && (!lib_entries.is_empty()
             || prov.has_unresolved_placeholders(&lib_prefix)
             || prov.has_unconfirmed_objects(&lib_prefix))
@@ -960,26 +995,33 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
             }
         }
     }
-    if let Some(ref audit_inv) = audit_legacy_inv {
-        let mut audit_meta_issues = 0usize;
-        for item in &audit_inv.unresolved {
-            if matches!(
-                item,
-                UnresolvedItem::IncompleteSourceListing { .. }
-                    | UnresolvedItem::EvictedLegacyMetadata { .. }
-                    | UnresolvedItem::UnavailableLegacyMetadata { .. }
-                    | UnresolvedItem::MalformedLegacyMetadata { .. }
-                    | UnresolvedItem::MalformedLegacyLogLine { .. }
-                    | UnresolvedItem::MalformedLegacyEvent { .. }
-            ) {
-                audit_meta_issues += 1;
-                unresolved.push(item.clone());
+    // Only block JoinExistingV2 on unreadable/evicted legacy audit metadata when
+    // a shared migration baseline exists. A fresh-started or empty-destination v2
+    // library deliberately ignores earlier unreadable/incompatible legacy files,
+    // so another clean Mac joining that v2 library must stay unblocked while still
+    // recording `subsequent_legacy_writes` and the audit fingerprint.
+    if encoded_baseline.is_some() {
+        if let Some(ref audit_inv) = audit_legacy_inv {
+            let mut audit_meta_issues = 0usize;
+            for item in &audit_inv.unresolved {
+                if matches!(
+                    item,
+                    UnresolvedItem::IncompleteSourceListing { .. }
+                        | UnresolvedItem::EvictedLegacyMetadata { .. }
+                        | UnresolvedItem::UnavailableLegacyMetadata { .. }
+                        | UnresolvedItem::MalformedLegacyMetadata { .. }
+                        | UnresolvedItem::MalformedLegacyLogLine { .. }
+                        | UnresolvedItem::MalformedLegacyEvent { .. }
+                ) {
+                    audit_meta_issues += 1;
+                    unresolved.push(item.clone());
+                }
             }
-        }
-        if audit_meta_issues > 0 {
-            blockers.push(RecoveryBlocker::UnresolvedLegacyMetadata {
-                count: audit_meta_issues,
-            });
+            if audit_meta_issues > 0 {
+                blockers.push(RecoveryBlocker::UnresolvedLegacyMetadata {
+                    count: audit_meta_issues,
+                });
+            }
         }
     }
 
@@ -1067,21 +1109,43 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
         }
     }
 
-    // Check for missing local books when no legacy/remote source provides them
-    // (for EmptyDestination).
-    if request.scenario == RecoveryScenario::EmptyDestination {
-        let mut missing_books = Vec::new();
+    // Check for missing/unreadable local books (and empty local library for
+    // FreshStartFromMac) when no legacy/remote source provides them.
+    if request.scenario.is_empty_v2_start() {
+        if request.scenario == RecoveryScenario::FreshStartFromMac
+            && local.library.books.is_empty()
+        {
+            blockers.push(RecoveryBlocker::EmptyLocalLibrary);
+        }
+        let mut missing_or_unavailable_books = Vec::new();
         for (book_id, b) in &local.library.books {
-            if b.file_asset.content_ref().is_none() {
-                missing_books.push(book_id.clone());
-                unresolved.push(UnresolvedItem::MissingBookOriginal {
-                    book_id: book_id.clone(),
-                });
+            match &b.file_asset {
+                VerifiedAssetState::Verified { .. } => {}
+                VerifiedAssetState::Missing { .. } => {
+                    missing_or_unavailable_books.push(book_id.clone());
+                    unresolved.push(UnresolvedItem::MissingBookOriginal {
+                        book_id: book_id.clone(),
+                    });
+                }
+                VerifiedAssetState::EvictedPlaceholder { .. } => {
+                    missing_or_unavailable_books.push(book_id.clone());
+                    unresolved.push(UnresolvedItem::EvictedBookOriginal {
+                        book_id: book_id.clone(),
+                    });
+                }
+                VerifiedAssetState::Unavailable { reason, .. }
+                | VerifiedAssetState::Invalid { reason, .. } => {
+                    missing_or_unavailable_books.push(book_id.clone());
+                    unresolved.push(UnresolvedItem::UnavailableBookOriginal {
+                        book_id: book_id.clone(),
+                        reason: reason.clone(),
+                    });
+                }
             }
         }
-        if !missing_books.is_empty() {
+        if !missing_or_unavailable_books.is_empty() {
             blockers.push(RecoveryBlocker::UnresolvedBookOriginals {
-                book_ids: missing_books,
+                book_ids: missing_or_unavailable_books,
             });
         }
     }
@@ -1089,7 +1153,22 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
     // 4. Classify local rows against (encoded_baseline, remote_state) and
     //    compute the preview candidate ReplicaState, counts, asset copy plan,
     //    and M2 conflict projection (purely in memory!).
-    let mut counts = PreviewSummaryCounts::default();
+    let mut counts = PreviewSummaryCounts {
+        verified_local_books: local
+            .library
+            .books
+            .values()
+            .filter(|b| b.file_asset.content_ref().is_some())
+            .count(),
+        local_highlights: local.library.highlights.len(),
+        local_notes: local
+            .library
+            .highlights
+            .values()
+            .filter(|h| h.note.as_deref().is_some_and(|n| !n.trim().is_empty()))
+            .count(),
+        ..PreviewSummaryCounts::default()
+    };
     let mut books_to_add_locally = Vec::new();
     let mut books_to_upload_from_local = Vec::new();
     let mut suppressed_deleted_book_ids = Vec::new();
@@ -1134,11 +1213,12 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
         .local_sync_state
         .as_ref()
         .is_some_and(|s| s.capture_state != CaptureState::Inactive);
-    let pending_index = if local_already_v2 {
-        PendingEventIndex::default()
-    } else {
-        index_pending_events(&local.pending_events)
-    };
+    let pending_index =
+        if local_already_v2 || request.scenario == RecoveryScenario::FreshStartFromMac {
+            PendingEventIndex::default()
+        } else {
+            index_pending_events(&local.pending_events)
+        };
     let dirty_index = if destination_isolation_safe {
         index_dirty_revisions(&local.dirty_revisions)
     } else {
@@ -1540,12 +1620,14 @@ pub fn preview_recovery_with_account_switch<P: SyncObjectProvider>(
         } else {
             // Genuine local-only book addition (absent from baseline & remote).
             if local_book.file_asset.content_ref().is_none() {
-                unresolved.push(UnresolvedItem::MissingBookOriginal {
-                    book_id: book_id.clone(),
-                });
-                blockers.push(RecoveryBlocker::UnresolvedBookOriginals {
-                    book_ids: vec![book_id.clone()],
-                });
+                if !request.scenario.is_empty_v2_start() {
+                    unresolved.push(UnresolvedItem::MissingBookOriginal {
+                        book_id: book_id.clone(),
+                    });
+                    blockers.push(RecoveryBlocker::UnresolvedBookOriginals {
+                        book_ids: vec![book_id.clone()],
+                    });
+                }
             } else {
                 counts.books_added_from_local += 1;
                 books_to_upload_from_local.push(book_id.clone());

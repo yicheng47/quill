@@ -77,6 +77,8 @@ pub struct SyntheticHarnessConfig {
     pub uploading_error_paths: BTreeMap<String, String>,
     #[serde(default)]
     pub downloading_error_paths: BTreeMap<String, String>,
+    #[serde(default)]
+    pub delete_error_paths: BTreeMap<String, String>,
 }
 
 fn default_listing_complete() -> bool {
@@ -684,6 +686,33 @@ impl IcloudSystemBackend for SyntheticQaIcloudBackend {
                 outcome: "consent_required",
             });
             return Err(IcloudError::ConsentRequired);
+        }
+        if for_deleting {
+            if let Some(raw_err) = cfg.delete_error_paths.get(&rel) {
+                let (kind, detail) = Self::parse_transfer_error(raw_err);
+                self.record_audit(AuditRecord {
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                    op: "coordinate_write",
+                    rel_path: Some(&rel),
+                    read_only_consent: Some(false),
+                    allow_writes: Some(true),
+                    for_deleting: Some(true),
+                    account_id: cfg.account_id.as_deref(),
+                    outcome: &detail,
+                });
+                let err = match kind {
+                    IcloudTransferErrorKind::Offline => IcloudError::Offline,
+                    IcloudTransferErrorKind::QuotaExceeded => IcloudError::QuotaExceeded,
+                    IcloudTransferErrorKind::LowDiskSpace => IcloudError::LowDiskSpace,
+                    IcloudTransferErrorKind::PermissionDenied => IcloudError::PermissionDenied,
+                    IcloudTransferErrorKind::Cancelled => IcloudError::Cancelled,
+                    IcloudTransferErrorKind::CoordinatorFailed => {
+                        IcloudError::CoordinatorFailed { code: detail }
+                    }
+                    IcloudTransferErrorKind::Transient => IcloudError::Io { code: detail },
+                };
+                return Err(err);
+            }
         }
         let res = accessor(path);
         if res.is_ok() && !for_deleting && cfg.auto_confirm_uploads && !cfg.offline && !cfg.quota_exceeded {
