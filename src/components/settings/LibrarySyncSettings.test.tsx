@@ -3399,5 +3399,66 @@ describe("LibrarySyncSettings", () => {
     );
     expect(verifiedCard.textContent).not.toContain("1 highlights");
     expect(verifiedCard.textContent).not.toContain("1 notes");
+
+    // 3. Stale `up_to_date` + `upload_not_verified` (e.g. missing originating writer while
+    //    default v2 folder still exists) demotes from Frame 06 ready card to Frame 05
+    //    `verifying_upload` with Check again and NO enabled Review reset button!
+    let writerMissingStatus: LibrarySyncStatusSnapshot = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_700_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 2,
+        availableOfflineBooks: 2,
+      },
+      legacyReset: {
+        status: "available",
+        uploadedBooks: 2,
+        totalBooks: 2,
+        totalFiles: 7,
+        bookFiles: 2,
+        coverFiles: 1,
+        recordFiles: 4,
+        unreadableFiles: 6,
+        deletedFiles: 0,
+        remainingFiles: 7,
+        remainingDirectories: 4,
+        errorCode: null,
+      },
+    });
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return writerMissingStatus;
+      if (cmd === "library_sync_preview_legacy_reset") {
+        writerMissingStatus = {
+          ...writerMissingStatus,
+          legacyReset: {
+            ...writerMissingStatus.legacyReset!,
+            status: "verifying_upload",
+            errorCode: "upload_not_verified",
+          },
+        };
+        throw "sync_error:upload_not_verified";
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings key="writer-missing" initialStatus={writerMissingStatus} />);
+    });
+    await flush();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-review-reset-btn"]')!
+        .click();
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-available"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-review-reset-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-fresh-verifying-card"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-recheck-verifying-btn"]')).not.toBeNull();
   });
 });

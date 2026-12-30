@@ -13544,6 +13544,24 @@ async fn fresh_start_rejects_peer_only_writer_or_tampered_local_original_and_inv
         .join("Documents/books/corrupt-old.epub")
         .is_file());
 
+    // Even though `default` folder still exists and worker status is still `up_to_date`,
+    // the failed verification MUST suppress the `available` ready reset action into
+    // `verifying_upload` until a successful recheck!
+    let st_missing_writer: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core_a), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st_missing_writer
+            .legacy_reset
+            .as_ref()
+            .map(|l| l.status.as_str()),
+        Some("verifying_upload"),
+        "missing origin writer must demote ready reset action to verifying_upload even while up_to_date"
+    );
+
     // Restore Mac A's writer directory, then mutate Mac A's local book original bytes ->
     // `verify_remote_v2_upload_confirmed` MUST reject the local/remote digest mismatch!
     fs::rename(&mac_a_writer_backup, &mac_a_writer_dir).unwrap();
@@ -14594,8 +14612,31 @@ async fn fresh_start_disappearing_verified_v2_during_final_scan_and_mid_delete_s
     assert!(docs.join("devices/old-mac.json").is_file());
     assert!(docs.join("quill.db").is_file());
 
+    let st_after_scan_vanish: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st_after_scan_vanish
+            .legacy_reset
+            .as_ref()
+            .map(|l| l.status.as_str()),
+        Some("verifying_upload"),
+        "disappearing writer during final scan must suppress ready reset into verifying_upload"
+    );
+
     // Restore writer directory for Sub-case B!
     fs::rename(&writer_backup, &writer_dir).unwrap();
+    let st_restored_a = sync_now_settled(Arc::clone(&core)).await;
+    assert_eq!(
+        st_restored_a
+            .legacy_reset
+            .as_ref()
+            .map(|l| l.status.as_str()),
+        Some("available")
+    );
 
     // --- Sub-case B: Bound v2 library disappears MID-DELETE (after file #1 is
     //     unlinked, right before file #2!) -> MUST stop immediately, leave the
@@ -14643,8 +14684,35 @@ async fn fresh_start_disappearing_verified_v2_during_final_scan_and_mid_delete_s
     assert_eq!(mid_res.error_code.as_deref(), Some("upload_not_verified"));
     assert!(docs.join("quill.db").is_file());
 
-    // Restore v2/libraries/default -> renewed review + confirm finishes cleanly!
+    // While v2 is missing after partial deletion, ready/review reset UI must stay
+    // suppressed (not offering `incomplete` review yet), while preserving exact
+    // deleted/remaining counts once v2 returns and sync rechecks!
+    let st_mid_blocked: LibrarySyncStatusSnapshot = serde_json::from_value(
+        dispatch(Arc::clone(&core), "library_sync_get_status", "{}")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        st_mid_blocked
+            .legacy_reset
+            .as_ref()
+            .map(|l| l.status.as_str()),
+        Some("incomplete"),
+        "mid-delete missing v2 must suppress incomplete review until re-verified"
+    );
+
+    // Restore v2/libraries/default -> recheck unblocks exact preserved incomplete counts!
     fs::rename(&v2_backup, &v2_default).unwrap();
+    let st_mid_restored = sync_now_settled(Arc::clone(&core)).await;
+    let lr_mid_restored = st_mid_restored
+        .legacy_reset
+        .as_ref()
+        .expect("preserved incomplete origin must return after re-verification");
+    assert_eq!(lr_mid_restored.status, "incomplete");
+    assert_eq!(lr_mid_restored.deleted_files, 1);
+    assert_eq!(lr_mid_restored.remaining_files, 6);
+
     let prev3: LegacyResetPreviewView = serde_json::from_value(
         dispatch(
             Arc::clone(&core),

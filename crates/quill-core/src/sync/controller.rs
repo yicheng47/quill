@@ -1077,6 +1077,7 @@ pub struct LibrarySyncController {
     inspections: Mutex<HashMap<String, StoredInspection>>,
     previews: Mutex<HashMap<String, StoredPreview>>,
     legacy_reset_previews: Mutex<HashMap<String, StoredLegacyResetPreview>>,
+    legacy_reset_verification_blocked: Mutex<Option<DestinationKey>>,
     active_resolved_container: Mutex<Option<(DestinationKey, ResolvedIcloudContainer)>>,
     legacy_reset_in_progress: Arc<AtomicBool>,
     cached_evidence: Mutex<Option<(Instant, Option<SystemTime>, LocalRecoveryEvidence)>>,
@@ -1121,6 +1122,7 @@ impl LibrarySyncController {
             inspections: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             legacy_reset_previews: Mutex::new(HashMap::new()),
+            legacy_reset_verification_blocked: Mutex::new(None),
             active_resolved_container: Mutex::new(None),
             legacy_reset_in_progress: Arc::new(AtomicBool::new(false)),
             cached_evidence: Mutex::new(None),
@@ -1458,6 +1460,10 @@ impl LibrarySyncController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self
+            .legacy_reset_verification_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         prev_count
     }
 
@@ -2927,6 +2933,7 @@ impl LibrarySyncController {
                 state,
                 "up_to_date" | "syncing" | "paused_low_space"
             );
+            let verification_blocked = self.is_legacy_reset_verification_blocked(dest);
 
             let legacy_reset = self
                 .recover_or_load_legacy_reset_origin(dest)
@@ -2935,6 +2942,8 @@ impl LibrarySyncController {
                     let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire)
                     {
                         "deleting"
+                    } else if origin.status == "incomplete" && verification_blocked {
+                        "verifying_upload"
                     } else {
                         origin.status.as_str()
                     };
@@ -2952,6 +2961,8 @@ impl LibrarySyncController {
                     let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire)
                     {
                         "deleting".to_string()
+                    } else if origin.status == "incomplete" && verification_blocked {
+                        "verifying_upload".to_string()
                     } else {
                         origin.status.clone()
                     };
@@ -5971,9 +5982,59 @@ impl LibrarySyncController {
         Some(recovered)
     }
 
+    fn is_legacy_reset_verification_blocked(&self, dest: &DestinationKey) -> bool {
+        self.legacy_reset_verification_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            == Some(dest)
+    }
+
+    fn clear_legacy_reset_verification_block(&self, dest: &DestinationKey) {
+        let mut guard = self
+            .legacy_reset_verification_blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() == Some(dest) {
+            *guard = None;
+        }
+    }
+
+    fn handle_failed_legacy_reset_verification(
+        &self,
+        dest: &DestinationKey,
+        origin: &mut PersistedLegacyResetOrigin,
+        err_code: &str,
+    ) {
+        if !matches!(
+            err_code,
+            "upload_not_verified" | "remote_library_missing" | "ambiguous_sibling_libraries"
+        ) {
+            return;
+        }
+        self.legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if matches!(origin.status.as_str(), "available" | "changed") {
+            origin.status = "verifying_upload".to_string();
+            origin.error_code = Some(err_code.to_string());
+            origin.updated_at = chrono::Utc::now().timestamp_millis();
+            let _ = save_persisted_legacy_reset_origin(&self.secrets, dest, origin);
+        } else if origin.status == "incomplete" {
+            // Preserve durable partial-deletion counts intact in secrets.db,
+            // while suppressing ready/review UI until verification succeeds.
+            *self
+                .legacy_reset_verification_blocked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(dest.clone());
+        }
+    }
+
     /// Invoked on `SyncWorker`'s thread right after a verified reconciliation
     /// pass (before emitting `sync:status-changed`) so a fresh start held in
-    /// `verifying_upload` after a transient failure promotes automatically.
+    /// `verifying_upload` (or an `incomplete` reset blocked on re-verification)
+    /// promotes automatically.
     fn on_worker_verified_pass(&self, dest: &DestinationKey, stop_flag: &AtomicBool) {
         if self.shutting_down.load(Ordering::Acquire)
             || stop_flag.load(Ordering::Acquire)
@@ -5984,7 +6045,9 @@ impl LibrarySyncController {
         let Some(origin) = self.recover_or_load_legacy_reset_origin(dest) else {
             return;
         };
-        if origin.status != "verifying_upload" {
+        let needs_recheck = origin.status == "verifying_upload"
+            || (origin.status == "incomplete" && self.is_legacy_reset_verification_blocked(dest));
+        if !needs_recheck {
             return;
         }
         let Ok(backend) = self.require_enabled_backend() else {
@@ -6049,22 +6112,29 @@ impl LibrarySyncController {
             &dest,
             &cancel,
         ) {
-            if matches!(
-                err.to_string().as_str(),
-                "sync_error:remote_library_missing" | "sync_error:ambiguous_sibling_libraries"
-            ) {
-                self.legacy_reset_previews
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                drop(op_guard);
-                if self.sync_worker.is_active() {
-                    let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+            let err_str = err.to_string();
+            if let Some(code) = err_str.strip_prefix("sync_error:") {
+                if matches!(
+                    code,
+                    "upload_not_verified"
+                        | "remote_library_missing"
+                        | "ambiguous_sibling_libraries"
+                ) {
+                    self.handle_failed_legacy_reset_verification(&dest, &mut origin, code);
+                    drop(op_guard);
+                    if matches!(
+                        code,
+                        "remote_library_missing" | "ambiguous_sibling_libraries"
+                    ) && self.sync_worker.is_active()
+                    {
+                        let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+                    }
+                    self.emit_status_changed();
                 }
-                self.emit_status_changed();
             }
             return Err(err);
         }
+        self.clear_legacy_reset_verification_block(&dest);
 
         let inventory = scan_legacy_reset_inventory(
             backend.as_ref(),
@@ -6284,25 +6354,31 @@ impl LibrarySyncController {
         ) {
             Ok(v) => v,
             Err(err) => {
-                if matches!(
-                    err.to_string().as_str(),
-                    "sync_error:remote_library_missing"
-                        | "sync_error:ambiguous_sibling_libraries"
-                ) {
-                    self.legacy_reset_previews
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    drop(op_guard);
-                    drop(_in_progress_guard);
-                    if self.sync_worker.is_active() {
-                        let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+                let err_str = err.to_string();
+                if let Some(code) = err_str.strip_prefix("sync_error:") {
+                    if matches!(
+                        code,
+                        "upload_not_verified"
+                            | "remote_library_missing"
+                            | "ambiguous_sibling_libraries"
+                    ) {
+                        self.handle_failed_legacy_reset_verification(&dest, &mut origin, code);
+                        drop(op_guard);
+                        drop(_in_progress_guard);
+                        if matches!(
+                            code,
+                            "remote_library_missing" | "ambiguous_sibling_libraries"
+                        ) && self.sync_worker.is_active()
+                        {
+                            let _ = self.sync_worker.flush_now(Duration::from_secs(2), false);
+                        }
+                        self.emit_status_changed();
                     }
-                    self.emit_status_changed();
                 }
                 return Err(err);
             }
         };
+        self.clear_legacy_reset_verification_block(&dest);
 
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -6368,7 +6444,7 @@ impl LibrarySyncController {
         // (never stale `available` and never auto-resuming deletion). While this
         // process is actively deleting, `legacy_reset_in_progress` overlays
         // `"deleting"` in `get_status()` (Frame 10).
-        let previous_origin = origin.clone();
+        let mut previous_origin = origin.clone();
         let was_incomplete_before = origin.status == "incomplete";
         let prior_deleted_files = if was_incomplete_before {
             origin.deleted_files
@@ -6413,6 +6489,13 @@ impl LibrarySyncController {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 let _ = save_persisted_legacy_reset_origin(&self.secrets, &dest, &previous_origin);
+                if matches!(err, LegacyResetError::VerifiedLibraryMissing) {
+                    self.handle_failed_legacy_reset_verification(
+                        &dest,
+                        &mut previous_origin,
+                        err.error_code(),
+                    );
+                }
                 drop(_in_progress_guard);
                 self.emit_status_changed();
                 return Err(sync_err(err.error_code()));
@@ -6474,6 +6557,17 @@ impl LibrarySyncController {
                 origin.error_code = Some(error_code.clone());
                 origin.updated_at = now_after;
                 save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+                if matches!(
+                    error_code.as_str(),
+                    "upload_not_verified"
+                        | "remote_library_missing"
+                        | "ambiguous_sibling_libraries"
+                ) {
+                    *self
+                        .legacy_reset_verification_blocked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(dest.clone());
+                }
                 LegacyResetConfirmResult {
                     status: "incomplete".to_string(),
                     total_files: effective_total,
@@ -6810,13 +6904,19 @@ impl LibrarySyncController {
         let Some(mut origin) = self.recover_or_load_legacy_reset_origin(dest) else {
             return Ok(());
         };
-        if origin.status != "verifying_upload" {
+        let is_blocked_incomplete =
+            origin.status == "incomplete" && self.is_legacy_reset_verification_blocked(dest);
+        if origin.status != "verifying_upload" && !is_blocked_incomplete {
             return Ok(());
         }
         if self
             .verify_remote_v2_upload_confirmed(backend, resolved, bound_token, dest, cancel)
             .is_err()
         {
+            return Ok(());
+        }
+        self.clear_legacy_reset_verification_block(dest);
+        if is_blocked_incomplete {
             return Ok(());
         }
 
@@ -6933,7 +7033,9 @@ impl LibrarySyncController {
         let Some(origin) = self.recover_or_load_legacy_reset_origin(dest) else {
             return Ok(());
         };
-        if origin.status != "verifying_upload" {
+        if origin.status != "verifying_upload"
+            && !(origin.status == "incomplete" && self.is_legacy_reset_verification_blocked(dest))
+        {
             return Ok(());
         }
         let Ok(bound_token) =
