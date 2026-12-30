@@ -2538,4 +2538,543 @@ describe("LibrarySyncSettings", () => {
     expect(card.textContent).not.toContain("备份已校验");
     expect(card.textContent).not.toContain("继续、还原或取消");
   });
+
+  it("#395: offers Start fresh as a 3rd radio alongside blocked Merge, validates disclosure, and opens Cancel-focused upload confirmation modal", async () => {
+    const onInnerDialogChange = vi.fn();
+    const confirmPayloads: Array<Record<string, unknown>> = [];
+
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") {
+        return baseStatus({
+          recovery: {
+            needsAttention: false,
+            missingBookCount: 0,
+            invalidBookCount: 0,
+            totalLocalBooks: 4,
+            readableLocalBooks: 4,
+            hasLegacyEvidence: false,
+            incompleteRun: null,
+            lastCompletedRecovery: null,
+          },
+        });
+      }
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: "insp-395-1",
+          hasLegacyFiles: true,
+          legacyBookCount: 0,
+          missingLocalBookCount: 0,
+          canStartFresh: true,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview") {
+        const scenario = String(args?.scenario ?? "");
+        if (scenario === "legacy_migrate_to_v2") {
+          return basePreview({
+            previewHandle: "prev-merge-blocked",
+            scenario: "legacy_migrate_to_v2",
+            canCommit: false,
+            blockers: [
+              {
+                code: "unresolved_legacy_metadata",
+                affectedItems: [],
+                candidateIds: [],
+                retryable: true,
+              },
+            ],
+          });
+        }
+        if (scenario === "legacy_local_copy_back") {
+          return basePreview({
+            previewHandle: "prev-copy-1",
+            scenario: "legacy_local_copy_back",
+            requiresUploadConsent: false,
+            disclosureId: null,
+            canCommit: false,
+            blockers: [
+              {
+                code: "unresolved_legacy_metadata",
+                affectedItems: [],
+                candidateIds: [],
+                retryable: true,
+              },
+            ],
+          });
+        }
+        return basePreview({
+          previewHandle: "prev-fresh-1",
+          scenario: "fresh_start_from_mac",
+          requiresUploadConsent: true,
+          disclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+          canCommit: true,
+          counts: {
+            totalBooksAfter: 4,
+            localBooks: 4,
+            readableLocalBooks: 4,
+            remoteOrSourceBooks: 0,
+            toUpload: 4,
+            toDownload: 0,
+            inBoth: 0,
+            missingLocalBooks: 0,
+            unavailableOriginals: 0,
+            conflictsRequiringDecision: 0,
+            staleDeletedBooksSuppressed: 0,
+            provenLocalUnpublishedEdits: 4,
+            localHighlights: 12,
+            localNotes: 3,
+          },
+        });
+      }
+      if (cmd === "library_sync_confirm") {
+        confirmPayloads.push((args ?? {}) as Record<string, unknown>);
+        return {
+          runId: "run-fresh-1",
+          scenario: "fresh_start_from_mac",
+          phase: "publishing",
+          booksCopiedLocally: 0,
+          totalLocalBooks: 4,
+          awaitingRemoteConfirmation: true,
+          hasVerifiedBackup: true,
+        };
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings onInnerDialogChange={onInnerDialogChange} />);
+    });
+    await flush();
+
+    // Check iCloud -> 3 radio cards shown with Merge initially selected even though Merge is blocked.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+
+    const migrateRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-migrate-btn"]',
+    )!;
+    const copyRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-copy-btn"]',
+    )!;
+    const freshRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-fresh-btn"]',
+    )!;
+    expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
+    expect(copyRadio).not.toBeNull();
+    expect(freshRadio).not.toBeNull();
+
+    // ArrowUp from Merge wraps to Start fresh from this Mac!
+    await act(async () => {
+      migrateRadio.focus();
+      migrateRadio.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    await flush();
+
+    expect(freshRadio.getAttribute("aria-checked")).toBe("true");
+    const verifiedCard = container.querySelector('[data-testid="library-sync-fresh-verified-card"]')!;
+    expect(verifiedCard).not.toBeNull();
+    expect(verifiedCard.textContent).toContain("4 books verified on this Mac · 12 highlights · 3 notes");
+
+    // Disclosure starts unchecked and Review upload… stays disabled until acknowledged.
+    const checkbox = container.querySelector<HTMLInputElement>("#library-sync-disclosure-checkbox")!;
+    const reviewUploadBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-confirm-btn"]',
+    )!;
+    expect(checkbox.checked).toBe(false);
+    expect(reviewUploadBtn.disabled).toBe(true);
+    expect(reviewUploadBtn.textContent).toContain("Review upload…");
+
+    await act(async () => {
+      checkbox.click();
+    });
+    await flush();
+    expect(reviewUploadBtn.disabled).toBe(false);
+
+    // Clicking Review upload… opens Frame 04 modal with default focus on Cancel (no confirm IPC yet).
+    await act(async () => {
+      reviewUploadBtn.click();
+    });
+    await flush();
+
+    const uploadDialog = document.querySelector('[data-testid="library-sync-fresh-upload-dialog"]')!;
+    expect(uploadDialog).not.toBeNull();
+    expect(onInnerDialogChange).toHaveBeenLastCalledWith(true);
+    expect(confirmPayloads).toHaveLength(0);
+    const cancelBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-fresh-upload-cancel-btn"]',
+    )!;
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Confirming inside Frame 04 sends library_sync_confirm with disclosure ID.
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-fresh-upload-confirm-btn"]')!
+        .click();
+    });
+    await flush();
+
+    expect(confirmPayloads).toHaveLength(1);
+    expect(confirmPayloads[0]).toEqual({
+      previewHandle: "prev-fresh-1",
+      decisions: {},
+      acknowledgedDisclosureId: PROVIDER_MANAGED_DISCLOSURE_ID,
+      accountSwitchConfirmed: false,
+    });
+    expect(onInnerDialogChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("#395: renders Frame 03 blocked Start Fresh for missing local originals, hides disclosure, and supports Check again", async () => {
+    let previewCalls = 0;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "library_sync_get_status") return baseStatus();
+      if (cmd === "library_sync_check_icloud") {
+        return {
+          outcome: "choose_recovery_mode",
+          inspectionHandle: "insp-395-blocked",
+          hasLegacyFiles: true,
+          legacyBookCount: 0,
+          missingLocalBookCount: 1,
+          canStartFresh: true,
+          preview: null,
+        } satisfies CheckIcloudResult;
+      }
+      if (cmd === "library_sync_preview") {
+        if (args?.scenario === "fresh_start_from_mac") {
+          previewCalls += 1;
+          return basePreview({
+            previewHandle: `prev-fresh-blocked-${previewCalls}`,
+            scenario: "fresh_start_from_mac",
+            canCommit: false,
+            counts: {
+              totalBooksAfter: 3,
+              localBooks: 3,
+              readableLocalBooks: 2,
+              remoteOrSourceBooks: 0,
+              toUpload: 2,
+              toDownload: 0,
+              inBoth: 0,
+              missingLocalBooks: 1,
+              unavailableOriginals: 1,
+              conflictsRequiringDecision: 0,
+              staleDeletedBooksSuppressed: 0,
+              provenLocalUnpublishedEdits: 0,
+            },
+            missingOriginals: [
+              {
+                bookId: "b-miss",
+                title: "Dune",
+                author: "Frank Herbert",
+                status: "missing",
+              },
+            ],
+            blockers: [
+              {
+                code: "unresolved_book_originals",
+                affectedItems: ["Dune"],
+                candidateIds: [],
+                retryable: true,
+              },
+            ],
+          });
+        }
+        return basePreview({
+          previewHandle: "prev-mig-1",
+          scenario: "legacy_migrate_to_v2",
+          canCommit: false,
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings />);
+    });
+    await flush();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
+    });
+    await flush();
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-choose-fresh-btn"]')!
+        .click();
+    });
+    await flush();
+
+    const missingSection = container.querySelector('[data-testid="library-sync-missing-originals"]')!;
+    expect(missingSection).not.toBeNull();
+    expect(missingSection.textContent).toContain("2 of 3 books verified on this Mac");
+    expect(missingSection.textContent).toContain("Dune");
+    expect(missingSection.textContent).toContain("Missing on Mac");
+    expect(missingSection.textContent).toContain("Nothing has been uploaded or deleted");
+    // Disclosure and Review upload… are hidden while blocked; Check again is offered.
+    expect(container.querySelector('[data-testid="library-sync-disclosure"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-confirm-btn"]')).toBeNull();
+    const checkAgainBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-fresh-check-again-btn"]',
+    )!;
+    expect(checkAgainBtn).not.toBeNull();
+    await act(async () => {
+      checkAgainBtn.click();
+    });
+    await flush();
+    expect(previewCalls).toBe(2);
+  });
+
+  it("#395: renders Frame 05 verifying state without reset button, then Frames 06-11 lifecycle with default Cancel focus and ZH localization", async () => {
+    const onInnerDialogChange = vi.fn();
+    let currentStatus: LibrarySyncStatusSnapshot = baseStatus({
+      state: "pending_confirmation",
+      connectedLibrary: {
+        lastVerifiedSyncAt: null,
+        pendingUploads: 2,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 5,
+      },
+      legacyReset: {
+        status: "verifying_upload",
+        uploadedBooks: 3,
+        totalBooks: 5,
+        totalFiles: 0,
+        bookFiles: 0,
+        coverFiles: 0,
+        recordFiles: 0,
+        unreadableFiles: 0,
+        deletedFiles: 0,
+        remainingFiles: 0,
+        errorCode: null,
+      },
+    });
+
+    let resolveConfirmReset: ((value: unknown) => void) | null = null;
+
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return currentStatus;
+      if (cmd === "library_sync_preview_legacy_reset") {
+        return {
+          resetHandle: "reset-handle-1",
+          totalFiles: 9,
+          bookFiles: 3,
+          coverFiles: 2,
+          recordFiles: 4,
+          unreadableFiles: 5,
+          legacyDirCount: 4,
+          localBooksCount: 5,
+          alreadyEmpty: false,
+        };
+      }
+      if (cmd === "library_sync_cancel_legacy_reset") return null;
+      if (cmd === "library_sync_confirm_legacy_reset") {
+        return new Promise((resolve) => {
+          resolveConfirmReset = resolve;
+        });
+      }
+      if (cmd === "library_sync_dismiss_legacy_reset") {
+        currentStatus = baseStatus({
+          state: "up_to_date",
+          connectedLibrary: {
+            lastVerifiedSyncAt: 1700000000000,
+            pendingUploads: 0,
+            pendingDownloads: 0,
+            pendingCoverDownloads: 0,
+            failedDownloads: [],
+            totalBooks: 5,
+            availableOfflineBooks: 5,
+          },
+          legacyReset: null,
+        });
+        return currentStatus;
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={currentStatus}
+          onInnerDialogChange={onInnerDialogChange}
+        />,
+      );
+    });
+    await flush();
+
+    // Frame 05: verifying upload -> shows uploaded counts, checking copy, NEVER Review reset…
+    const verifyingCard = container.querySelector('[data-testid="library-sync-fresh-verifying-card"]')!;
+    expect(verifyingCard).not.toBeNull();
+    expect(container.textContent).toContain("3 of 5 books uploaded");
+    expect(container.textContent).toContain("Checking the iCloud copy");
+    expect(container.querySelector('[data-testid="library-sync-review-reset-btn"]')).toBeNull();
+
+    // Transition to Frame 06 (available)
+    currentStatus = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1700000000000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 5,
+        availableOfflineBooks: 5,
+      },
+      legacyReset: {
+        status: "available",
+        uploadedBooks: 5,
+        totalBooks: 5,
+        totalFiles: 9,
+        bookFiles: 3,
+        coverFiles: 2,
+        recordFiles: 4,
+        unreadableFiles: 5,
+        deletedFiles: 0,
+        remainingFiles: 9,
+        errorCode: null,
+      },
+    });
+    await act(async () => {
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={currentStatus}
+          onInnerDialogChange={onInnerDialogChange}
+        />,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-available"]')).not.toBeNull();
+    expect(container.textContent).toContain("9 files in the earlier library");
+
+    // Click Review reset… -> Frame 07 dialog opens with default focus on Cancel!
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-review-reset-btn"]')!
+        .click();
+    });
+    await flush();
+
+    const resetDialog = document.querySelector('[data-testid="library-sync-legacy-reset-dialog"]')!;
+    expect(resetDialog).not.toBeNull();
+    expect(resetDialog.textContent).toContain("Delete the entire earlier library?");
+    expect(resetDialog.textContent).toContain("including 5 files Quill couldn't read");
+    expect(resetDialog.textContent).toContain("3 book files, 2 covers, and 4 library records");
+    expect(resetDialog.textContent).toContain("Delete all 9 files");
+    const resetCancelBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-legacy-reset-cancel-btn"]',
+    )!;
+    expect(document.activeElement).toBe(resetCancelBtn);
+
+    // Cancel releases preview handle without deleting.
+    await act(async () => {
+      resetCancelBtn.click();
+    });
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_cancel_legacy_reset", {
+      resetHandle: "reset-handle-1",
+    });
+    expect(document.querySelector('[data-testid="library-sync-legacy-reset-dialog"]')).toBeNull();
+
+    // Open Frame 07 again and confirm -> Frame 10 deleting state renders with NO reset button!
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-review-reset-btn"]')!
+        .click();
+    });
+    await flush();
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-reset-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-deleting"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-review-reset-btn"]')).toBeNull();
+
+    // Resolve deletion as Frame 11 (incomplete), then Frame 09 (changed), then Frame 08 (completed) + Done!
+    currentStatus = {
+      ...currentStatus,
+      legacyReset: {
+        ...currentStatus.legacyReset!,
+        status: "incomplete",
+        deletedFiles: 4,
+        remainingFiles: 5,
+        totalFiles: 9,
+      },
+    };
+    await act(async () => {
+      resolveConfirmReset?.({
+        status: "incomplete",
+        totalFiles: 9,
+        deletedFiles: 4,
+        remainingFiles: 5,
+        localBooksCount: 5,
+        errorCode: "offline",
+      });
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-incomplete"]')).not.toBeNull();
+    expect(container.textContent).toContain("Reset incomplete · 5 files remain");
+    expect(container.textContent).toContain("iCloud removed 4 of 9 files");
+
+    // Frame 09 (changed)
+    currentStatus = {
+      ...currentStatus,
+      legacyReset: {
+        ...currentStatus.legacyReset!,
+        status: "changed",
+      },
+    };
+    await act(async () => {
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={currentStatus}
+          onInnerDialogChange={onInnerDialogChange}
+        />,
+      );
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-changed"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-reset-check-again-btn"]')).not.toBeNull();
+
+    // Frame 08 (completed) in ZH, then click Done -> legacy reset section disappears cleanly!
+    currentStatus = {
+      ...currentStatus,
+      legacyReset: {
+        ...currentStatus.legacyReset!,
+        status: "completed",
+        deletedFiles: 9,
+        remainingFiles: 0,
+        totalFiles: 9,
+      },
+    };
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+      root.render(
+        <LibrarySyncSettings
+          initialStatus={currentStatus}
+          onInnerDialogChange={onInnerDialogChange}
+        />,
+      );
+    });
+    await flush();
+    const completedCard = container.querySelector('[data-testid="library-sync-legacy-reset-completed"]')!;
+    expect(completedCard).not.toBeNull();
+    expect(completedCard.textContent).toContain("已删除全部 9 个旧版文件");
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-reset-done-btn"]')!
+        .click();
+    });
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_dismiss_legacy_reset");
+    expect(container.querySelector('[data-testid="library-sync-legacy-reset-section"]')).toBeNull();
+  });
 });

@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
+  Archive,
+  ArrowRight,
   ArrowUpCircle,
   BookOpen,
   CheckCircle2,
@@ -10,14 +12,17 @@ import {
   Cloud,
   CloudDownload,
   CloudOff,
+  CloudUpload,
   Eye,
   GitBranch,
   HardDrive,
+  Laptop,
   Loader2,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Unplug,
   User,
   UserX,
@@ -26,14 +31,18 @@ import {
 } from "lucide-react";
 import {
   PROVIDER_MANAGED_DISCLOSURE_ID,
+  cancelLegacyLibraryResetPreview,
   cancelLibrarySyncPreview,
   cancelLibrarySyncRecovery,
   checkIcloudLibrary,
+  confirmLegacyLibraryReset,
   confirmLibrarySync,
   disconnectLibrarySync,
+  dismissLegacyLibraryReset,
   extractSyncErrorCode,
   getLibrarySyncStatus,
   onLibrarySyncStatusChanged,
+  previewLegacyLibraryReset,
   previewLibrarySync,
   resumeLibrarySyncRecovery,
   resumeLibrarySyncSameAccount,
@@ -44,6 +53,7 @@ import {
   type CheckIcloudResult,
   type ConflictChoice,
   type ConfirmSyncResult,
+  type LegacyResetPreviewView,
   type LibrarySyncStatusSnapshot,
   type PreviewConflictItem,
   type SyncPreviewScenario,
@@ -55,7 +65,10 @@ import { SettingsGroup, SettingsOverline, SettingsRow } from "../ui/SettingsRow"
 
 export type LibrarySyncInitialAction = "check_recovery" | "resume_recovery" | null;
 
-type LegacyRecoveryMode = "legacy_migrate_to_v2" | "legacy_local_copy_back";
+type LegacyRecoveryMode =
+  | "legacy_migrate_to_v2"
+  | "legacy_local_copy_back"
+  | "fresh_start_from_mac";
 type CheckMode = "auto" | "recovery_only" | "account_switch";
 
 interface LibrarySyncSettingsProps {
@@ -86,7 +99,12 @@ type FlowStage =
       } | null;
     };
 
-type ConfirmModalKind = "disconnect" | "switch_account" | null;
+type ConfirmModalKind =
+  | "disconnect"
+  | "switch_account"
+  | "fresh_start_upload"
+  | "legacy_reset"
+  | null;
 
 function isFatalLegacyPreviewError(code: string | null): boolean {
   return (
@@ -190,13 +208,18 @@ function ConfirmModal({
   title,
   body,
   secondaryBody,
+  note,
+  details,
   warning,
+  warningTone = "warning",
   confirmLabel,
   cancelLabel,
   confirmVariant = "primary",
   busy = false,
   confirmDisabled = false,
   testId,
+  confirmTestId,
+  cancelTestId,
   onCancel,
   onConfirm,
 }: {
@@ -206,13 +229,18 @@ function ConfirmModal({
   title: string;
   body: string;
   secondaryBody?: string | null;
+  note?: string | null;
+  details?: ReactNode;
   warning?: string | null;
+  warningTone?: "warning" | "danger";
   confirmLabel: string;
   cancelLabel: string;
-  confirmVariant?: "primary" | "secondary";
+  confirmVariant?: "primary" | "secondary" | "danger";
   busy?: boolean;
   confirmDisabled?: boolean;
   testId: string;
+  confirmTestId?: string;
+  cancelTestId?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -331,12 +359,32 @@ function ConfirmModal({
           {secondaryBody && (
             <p className="text-[12.5px] text-text-tertiary leading-[1.5]">{secondaryBody}</p>
           )}
+          {note && (
+            <p className="text-[12px] text-text-tertiary leading-[1.45]">{note}</p>
+          )}
         </div>
 
+        {details}
+
         {warning && (
-          <div className="bg-warning-tint border border-warning/25 rounded-[6px] px-3.5 py-2.5 flex items-start gap-2.5">
-            <AlertTriangle size={15} className="text-warning shrink-0 mt-0.5" />
-            <p className="text-[12.5px] text-text-secondary leading-[1.5]">{warning}</p>
+          <div
+            className={`rounded-[8px] px-3.5 py-2.5 flex items-start gap-2.5 border ${
+              warningTone === "danger"
+                ? "bg-danger-tint/70 border-danger/25"
+                : "bg-warning-tint border-warning/25"
+            }`}
+          >
+            <AlertTriangle
+              size={15}
+              className={`${warningTone === "danger" ? "text-danger" : "text-warning"} shrink-0 mt-0.5`}
+            />
+            <p
+              className={`text-[12.5px] leading-[1.5] ${
+                warningTone === "danger" ? "font-medium text-text-primary" : "text-text-secondary"
+              }`}
+            >
+              {warning}
+            </p>
           </div>
         )}
 
@@ -345,6 +393,7 @@ function ConfirmModal({
             ref={cancelBtnRef}
             variant="secondary"
             size="sm"
+            data-testid={cancelTestId}
             disabled={busy}
             onClick={onCancel}
           >
@@ -353,6 +402,7 @@ function ConfirmModal({
           <Button
             variant={confirmVariant}
             size="sm"
+            data-testid={confirmTestId}
             disabled={busy || confirmDisabled}
             onClick={onConfirm}
           >
@@ -518,6 +568,11 @@ function blockerTranslationKeys(code: string): { titleKey: string; bodyKey: stri
         titleKey: "settings.librarySync.blocker.siblingLibraries",
         bodyKey: "settings.librarySync.blocker.siblingLibrariesBody",
       };
+    case "empty_local_library":
+      return {
+        titleKey: "settings.librarySync.blocker.emptyLocalLibrary",
+        bodyKey: "settings.librarySync.blocker.emptyLocalLibraryBody",
+      };
     default:
       return {
         titleKey: "settings.librarySync.blocker.generic",
@@ -551,12 +606,17 @@ export default function LibrarySyncSettings({
   const [sameAccountResumable, setSameAccountResumable] = useState(false);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalKind>(null);
   const [selectedBaselineId, setSelectedBaselineId] = useState<string | null>(null);
+  const [resetPreview, setResetPreview] = useState<LegacyResetPreviewView | null>(null);
+  const [resetPreviewLoading, setResetPreviewLoading] = useState(false);
+  const [resetDeleting, setResetDeleting] = useState(false);
 
   const checkSeqRef = useRef(0);
   const loadingPreviewRef = useRef(false);
+  const resetDeletingRef = useRef(false);
   const legacyRadioRefs = useRef<Record<LegacyRecoveryMode, HTMLButtonElement | null>>({
     legacy_migrate_to_v2: null,
     legacy_local_copy_back: null,
+    fresh_start_from_mac: null,
   });
   const consumedInitialActionRef = useRef<LibrarySyncInitialAction>(null);
   const mountedRef = useRef(true);
@@ -952,7 +1012,8 @@ export default function LibrarySyncSettings({
             preferredLegacyMode:
               legacyChoice?.selectedMode ??
               (params.scenario === "legacy_local_copy_back" ||
-              params.scenario === "legacy_migrate_to_v2"
+              params.scenario === "legacy_migrate_to_v2" ||
+              params.scenario === "fresh_start_from_mac"
                 ? params.scenario
                 : undefined),
             materializeEvicted: params.materializeEvicted ?? false,
@@ -1106,6 +1167,7 @@ export default function LibrarySyncSettings({
         : null;
 
     setSubmitting(true);
+    setConfirmModal(null);
     setErrorBanner(null);
     try {
       const res = await confirmLibrarySync({
@@ -1323,6 +1385,87 @@ export default function LibrarySyncSettings({
     [refreshStatus, t],
   );
 
+  const handleOpenLegacyResetReview = useCallback(async () => {
+    if (resetPreviewLoading || resetDeletingRef.current || actionBusy) return;
+    setResetPreviewLoading(true);
+    setErrorBanner(null);
+    try {
+      const view = await previewLegacyLibraryReset();
+      if (!mountedRef.current) return;
+      if (view.alreadyEmpty) {
+        setResetPreview(null);
+        await refreshStatus();
+        return;
+      }
+      setResetPreview(view);
+      setConfirmModal("legacy_reset");
+      await refreshStatus();
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorBanner(localizedError(err, t));
+      }
+      await refreshStatus();
+    } finally {
+      if (mountedRef.current) {
+        setResetPreviewLoading(false);
+      }
+    }
+  }, [actionBusy, refreshStatus, resetPreviewLoading, t]);
+
+  const handleCancelLegacyReset = useCallback(() => {
+    const handle = resetPreview?.resetHandle;
+    setConfirmModal(null);
+    setResetPreview(null);
+    if (handle) {
+      void cancelLegacyLibraryResetPreview(handle).catch(() => {});
+    }
+  }, [resetPreview]);
+
+  const handleConfirmLegacyReset = useCallback(async () => {
+    if (!resetPreview || resetDeletingRef.current) return;
+    const handle = resetPreview.resetHandle;
+    resetDeletingRef.current = true;
+    setResetDeleting(true);
+    setConfirmModal(null);
+    setResetPreview(null);
+    setErrorBanner(null);
+    try {
+      await confirmLegacyLibraryReset(handle);
+      await refreshStatus();
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorBanner(localizedError(err, t));
+      }
+      await refreshStatus();
+    } finally {
+      resetDeletingRef.current = false;
+      if (mountedRef.current) {
+        setResetDeleting(false);
+      }
+    }
+  }, [refreshStatus, resetPreview, t]);
+
+  const handleDismissLegacyReset = useCallback(async () => {
+    if (actionBusy || resetDeletingRef.current) return;
+    setActionBusy(true);
+    setErrorBanner(null);
+    try {
+      const next = await dismissLegacyLibraryReset();
+      if (mountedRef.current) {
+        setStatus(next);
+        onStatusChangeRef.current?.(next);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorBanner(localizedError(err, t));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setActionBusy(false);
+      }
+    }
+  }, [actionBusy, t]);
+
   const allExplicitConflictsResolved = useMemo(() => {
     if (stage.kind !== "preview" || !stage.preview) return false;
     return explicitConflicts.every((c) => {
@@ -1359,6 +1502,12 @@ export default function LibrarySyncSettings({
     }
     if (stage.kind === "preview") {
       const p = stage.preview;
+      if (stage.legacyChoice?.check.canStartFresh) {
+        return {
+          title: t("settings.librarySync.chooseMode.title"),
+          subtitle: t("settings.librarySync.chooseMode.subtitleWithFresh"),
+        };
+      }
       if (p && !p.canCommit && p.missingOriginals.length > 0) {
         return {
           title: t("settings.librarySync.preview.titleBlocked"),
@@ -1435,6 +1584,8 @@ export default function LibrarySyncSettings({
         return t("settings.librarySync.actions.copyToMac");
       case "legacy_migrate_to_v2":
         return t("settings.librarySync.actions.recoverAndSync");
+      case "fresh_start_from_mac":
+        return t("settings.librarySync.actions.reviewUpload");
       default:
         return t("settings.librarySync.actions.startSyncing");
     }
@@ -1499,10 +1650,13 @@ export default function LibrarySyncSettings({
       ) {
         return;
       }
-      const next: LegacyRecoveryMode =
-        currentMode === "legacy_migrate_to_v2"
-          ? "legacy_local_copy_back"
-          : "legacy_migrate_to_v2";
+      const availableModes: LegacyRecoveryMode[] = stage.legacyChoice.check.canStartFresh
+        ? ["legacy_migrate_to_v2", "legacy_local_copy_back", "fresh_start_from_mac"]
+        : ["legacy_migrate_to_v2", "legacy_local_copy_back"];
+      const currentIdx = availableModes.indexOf(currentMode);
+      const step = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1;
+      const next =
+        availableModes[(currentIdx + step + availableModes.length) % availableModes.length];
       legacyRadioRefs.current[next]?.focus();
       handleSwitchLegacyMode(next);
     }
@@ -1884,6 +2038,219 @@ export default function LibrarySyncSettings({
     );
   };
 
+  const renderLegacyResetSection = () => {
+    const lr = status?.legacyReset;
+    if (!lr || lr.status === "verifying_upload") return null;
+    const effectiveStatus = resetDeleting ? "deleting" : lr.status;
+    const localBooks = status?.connectedLibrary?.totalBooks ?? lr.totalBooks;
+
+    if (effectiveStatus === "deleting") {
+      return (
+        <section
+          data-testid="library-sync-legacy-reset-section"
+          className="flex flex-col gap-2.5"
+        >
+          <SettingsOverline>{t("settings.librarySync.legacyReset.overline")}</SettingsOverline>
+          <div
+            data-testid="library-sync-legacy-reset-deleting"
+            className="dawn-inset rounded-[10px] px-5 py-4 flex items-center gap-3.5"
+          >
+            <div className="size-10 rounded-[9px] bg-accent-tint text-accent-on-tint flex items-center justify-center shrink-0">
+              <RefreshCw size={18} className="animate-spin" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                {t("settings.librarySync.legacyReset.deletingTitle")}
+              </p>
+              <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                {t("settings.librarySync.legacyReset.deletingBody", {
+                  count: Math.max(lr.remainingFiles || lr.totalFiles, 1),
+                })}
+              </p>
+            </div>
+          </div>
+        </section>
+      );
+    }
+
+    if (effectiveStatus === "completed") {
+      return (
+        <section
+          data-testid="library-sync-legacy-reset-section"
+          className="flex flex-col gap-2.5"
+        >
+          <SettingsOverline>{t("settings.librarySync.legacyReset.overline")}</SettingsOverline>
+          <div
+            data-testid="library-sync-legacy-reset-completed"
+            className="dawn-inset rounded-[10px] px-5 py-4 flex items-center justify-between gap-4 flex-wrap"
+          >
+            <div className="flex items-start gap-3.5 min-w-0 flex-1">
+              <div className="size-10 rounded-[9px] bg-success-tint text-success flex items-center justify-center shrink-0">
+                <CheckCircle2 size={18} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                  {lr.deletedFiles > 0
+                    ? t("settings.librarySync.legacyReset.completedTitle", {
+                        count: lr.deletedFiles,
+                      })
+                    : t("settings.librarySync.legacyReset.completedTitleEmpty")}
+                </p>
+                <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                  {t("settings.librarySync.legacyReset.completedBody", {
+                    count: localBooks,
+                    localBooks,
+                  })}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="library-sync-reset-done-btn"
+              disabled={actionBusy}
+              onClick={() => void handleDismissLegacyReset()}
+            >
+              {t("settings.librarySync.actions.done")}
+            </Button>
+          </div>
+        </section>
+      );
+    }
+
+    if (effectiveStatus === "changed") {
+      return (
+        <section
+          data-testid="library-sync-legacy-reset-section"
+          className="flex flex-col gap-2.5"
+        >
+          <SettingsOverline>{t("settings.librarySync.legacyReset.overline")}</SettingsOverline>
+          <div
+            role="status"
+            data-testid="library-sync-legacy-reset-changed"
+            className="bg-warning-tint border border-warning/30 rounded-[10px] px-5 py-4 flex items-center justify-between gap-4 flex-wrap"
+          >
+            <div className="flex items-start gap-3.5 min-w-0 flex-1">
+              <div className="size-10 rounded-[9px] bg-surface-solid/80 text-warning flex items-center justify-center shrink-0">
+                <AlertTriangle size={18} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                  {t("settings.librarySync.legacyReset.changedTitle")}
+                </p>
+                <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                  {t("settings.librarySync.legacyReset.changedBody")}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="library-sync-reset-check-again-btn"
+              disabled={resetPreviewLoading || actionBusy}
+              onClick={() => void handleOpenLegacyResetReview()}
+            >
+              {resetPreviewLoading ? (
+                <Loader2 size={13.5} className="animate-spin" />
+              ) : (
+                <RefreshCw size={13.5} />
+              )}
+              <span>{t("settings.librarySync.actions.checkAgain")}</span>
+            </Button>
+          </div>
+        </section>
+      );
+    }
+
+    if (effectiveStatus === "incomplete") {
+      return (
+        <section
+          data-testid="library-sync-legacy-reset-section"
+          className="flex flex-col gap-2.5"
+        >
+          <SettingsOverline>{t("settings.librarySync.legacyReset.overline")}</SettingsOverline>
+          <div
+            role="status"
+            data-testid="library-sync-legacy-reset-incomplete"
+            className="bg-warning-tint border border-warning/30 rounded-[10px] px-5 py-4 flex items-center justify-between gap-4 flex-wrap"
+          >
+            <div className="flex items-start gap-3.5 min-w-0 flex-1">
+              <div className="size-10 rounded-[9px] bg-surface-solid/80 text-warning flex items-center justify-center shrink-0">
+                <CloudOff size={18} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                  {t("settings.librarySync.legacyReset.incompleteTitle", {
+                    count: lr.remainingFiles,
+                    remaining: lr.remainingFiles,
+                  })}
+                </p>
+                <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                  {t("settings.librarySync.legacyReset.incompleteBody", {
+                    removed: lr.deletedFiles,
+                    total: lr.totalFiles,
+                  })}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="library-sync-review-reset-btn"
+              disabled={resetPreviewLoading || actionBusy}
+              onClick={() => void handleOpenLegacyResetReview()}
+            >
+              {resetPreviewLoading && <Loader2 size={13.5} className="animate-spin" />}
+              <span>{t("settings.librarySync.actions.reviewReset")}</span>
+            </Button>
+          </div>
+        </section>
+      );
+    }
+
+    // Frame 06 · available
+    return (
+      <section
+        data-testid="library-sync-legacy-reset-section"
+        className="flex flex-col gap-2.5"
+      >
+        <SettingsOverline>{t("settings.librarySync.legacyReset.overline")}</SettingsOverline>
+        <div
+          data-testid="library-sync-legacy-reset-available"
+          className="dawn-inset rounded-[10px] px-5 py-4 flex items-center justify-between gap-4 flex-wrap"
+        >
+          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+            <div className="size-10 rounded-[9px] bg-surface-solid border border-border-default text-text-secondary flex items-center justify-center shrink-0">
+              <Archive size={18} />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                {lr.totalFiles > 0
+                  ? t("settings.librarySync.legacyReset.availableTitle", {
+                      count: lr.totalFiles,
+                    })
+                  : t("settings.librarySync.legacyReset.availableTitleUnknown")}
+              </p>
+              <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                {t("settings.librarySync.legacyReset.availableBody")}
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="library-sync-review-reset-btn"
+            disabled={resetPreviewLoading || actionBusy}
+            onClick={() => void handleOpenLegacyResetReview()}
+          >
+            {resetPreviewLoading && <Loader2 size={13.5} className="animate-spin" />}
+            <span>{t("settings.librarySync.actions.reviewReset")}</span>
+          </Button>
+        </div>
+      </section>
+    );
+  };
+
   return (
     <div data-testid="library-sync-settings" className="flex flex-col gap-7">
       {/* Dynamic Section Header */}
@@ -1982,24 +2349,33 @@ export default function LibrarySyncSettings({
               data-testid="library-sync-choose-mode"
               className="flex flex-col gap-2.5"
             >
-              {(
-                [
-                  {
-                    mode: "legacy_migrate_to_v2" as const,
-                    testId: "library-sync-choose-migrate-btn",
-                    title: t("settings.librarySync.chooseMode.syncTitle"),
-                    desc: t("settings.librarySync.chooseMode.syncHint"),
-                    recommended: true,
-                  },
-                  {
-                    mode: "legacy_local_copy_back" as const,
-                    testId: "library-sync-choose-copy-btn",
-                    title: t("settings.librarySync.chooseMode.copyTitle"),
-                    desc: t("settings.librarySync.chooseMode.copyHint"),
-                    recommended: false,
-                  },
-                ] as const
-              ).map((option) => {
+              {([
+                {
+                  mode: "legacy_migrate_to_v2" as const,
+                  testId: "library-sync-choose-migrate-btn",
+                  title: t("settings.librarySync.chooseMode.syncTitle"),
+                  desc: t("settings.librarySync.chooseMode.syncHint"),
+                  recommended: true,
+                },
+                {
+                  mode: "legacy_local_copy_back" as const,
+                  testId: "library-sync-choose-copy-btn",
+                  title: t("settings.librarySync.chooseMode.copyTitle"),
+                  desc: t("settings.librarySync.chooseMode.copyHint"),
+                  recommended: false,
+                },
+                ...(stage.legacyChoice.check.canStartFresh
+                  ? [
+                      {
+                        mode: "fresh_start_from_mac" as const,
+                        testId: "library-sync-choose-fresh-btn",
+                        title: t("settings.librarySync.chooseMode.freshTitle"),
+                        desc: t("settings.librarySync.chooseMode.freshHint"),
+                        recommended: false,
+                      },
+                    ]
+                  : []),
+              ] as const).map((option) => {
                 const selected = stage.legacyChoice?.selectedMode === option.mode;
                 const busy = stage.loadingPreview || submitting;
                 return (
@@ -2182,7 +2558,40 @@ export default function LibrarySyncSettings({
                 </div>
               )}
 
-              {/* Real Preview Counts */}
+              {/* Real Preview Counts (Frames 02 / 03 / #395 Fresh Start) */}
+              {stage.preview.scenario === "fresh_start_from_mac" ? (
+                stage.preview.canCommit ? (
+                  <div
+                    data-testid="library-sync-fresh-verified-card"
+                    className="dawn-inset rounded-[10px] px-5 py-4 flex items-center justify-between gap-4"
+                  >
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <div className="size-10 rounded-[9px] bg-success-tint text-success flex items-center justify-center shrink-0">
+                        <Laptop size={18} />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
+                          {t("settings.librarySync.freshStart.verifiedTitle", {
+                            books: stage.preview.counts.readableLocalBooks,
+                            highlights: stage.preview.counts.localHighlights ?? 0,
+                            notes: stage.preview.counts.localNotes ?? 0,
+                          })}
+                        </p>
+                        <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                          {t("settings.librarySync.freshStart.verifiedSub")}
+                        </p>
+                      </div>
+                    </div>
+                    <div
+                      aria-hidden="true"
+                      className="hidden sm:flex items-center gap-1.5 text-text-tertiary shrink-0"
+                    >
+                      <ArrowRight size={14} />
+                      <Cloud size={17} />
+                    </div>
+                  </div>
+                ) : null
+              ) : (
               <section className="flex flex-col gap-2">
                 {stage.preview.scenario === "empty_destination" ? (
                   <div className="dawn-inset rounded-[10px] px-5 py-4 grid grid-cols-2 gap-4">
@@ -2345,6 +2754,7 @@ export default function LibrarySyncSettings({
                   </div>
                 )}
               </section>
+              )}
 
               {/* Auto Keep-Both Reassurance Card (Frame 02, B0caF) */}
               {showAutoKeepBothReassurance && (
@@ -2364,31 +2774,51 @@ export default function LibrarySyncSettings({
                 </div>
               )}
 
-              {/* Missing / Waiting Originals (Frame 04) */}
+              {/* Missing / Waiting Originals (Frame 04 / #395 Frame 03) */}
               {stage.preview.missingOriginals.length > 0 && (
                 <section
                   data-testid="library-sync-missing-originals"
                   className="flex flex-col gap-2.5"
                 >
-                  <SettingsOverline>{t("settings.librarySync.originalsOverline")}</SettingsOverline>
+                  <SettingsOverline>
+                    {stage.preview.scenario === "fresh_start_from_mac"
+                      ? t("settings.librarySync.freshStart.verifiedCountOverline", {
+                          verified: stage.preview.counts.readableLocalBooks,
+                          total: stage.preview.counts.localBooks,
+                        })
+                      : t("settings.librarySync.originalsOverline")}
+                  </SettingsOverline>
                   <SettingsGroup>
                     {stage.preview.missingOriginals.map((item, idx) => {
-                      const isWaiting = item.status === "waiting";
+                      const isFreshStart = stage.preview!.scenario === "fresh_start_from_mac";
+                      const isWaiting = !isFreshStart && item.status === "waiting";
                       const isFirstWaiting =
                         isWaiting &&
                         stage.preview!.missingOriginals.findIndex((m) => m.status === "waiting") ===
                           idx;
-                      const statusTone = isWaiting ? "warning" : "danger";
-                      const statusKey = isWaiting
-                        ? "settings.librarySync.originalStatus.waiting"
-                        : item.status === "missing"
-                          ? "settings.librarySync.originalStatus.missing"
-                          : "settings.librarySync.originalStatus.unavailable";
-                      const descKey = isWaiting
-                        ? "settings.librarySync.preview.originalWaitingDesc"
-                        : item.status === "missing"
-                          ? "settings.librarySync.preview.originalMissingDesc"
-                          : "settings.librarySync.preview.originalUnavailableDesc";
+                      const statusTone = isFreshStart
+                        ? "warning"
+                        : isWaiting
+                          ? "warning"
+                          : "danger";
+                      const statusKey = isFreshStart
+                        ? item.status === "missing"
+                          ? "settings.librarySync.freshStart.missingOnMacBadge"
+                          : "settings.librarySync.freshStart.unavailableOnMacBadge"
+                        : isWaiting
+                          ? "settings.librarySync.originalStatus.waiting"
+                          : item.status === "missing"
+                            ? "settings.librarySync.originalStatus.missing"
+                            : "settings.librarySync.originalStatus.unavailable";
+                      const descKey = isFreshStart
+                        ? item.status === "missing"
+                          ? "settings.librarySync.freshStart.missingLocalDesc"
+                          : "settings.librarySync.freshStart.unavailableLocalDesc"
+                        : isWaiting
+                          ? "settings.librarySync.preview.originalWaitingDesc"
+                          : item.status === "missing"
+                            ? "settings.librarySync.preview.originalMissingDesc"
+                            : "settings.librarySync.preview.originalUnavailableDesc";
                       return (
                         <div
                           key={item.bookId}
@@ -2397,7 +2827,7 @@ export default function LibrarySyncSettings({
                           <div className="flex items-start gap-3 min-w-0 flex-1">
                             <div
                               className={`size-9 rounded-[8px] flex items-center justify-center shrink-0 mt-0.5 ${
-                                isWaiting
+                                isWaiting || isFreshStart
                                   ? "bg-warning-tint text-warning"
                                   : "bg-danger-tint text-danger"
                               }`}
@@ -2450,38 +2880,52 @@ export default function LibrarySyncSettings({
                   <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
                     <p className="text-[12.5px] text-text-tertiary flex items-center gap-1.5">
                       <ShieldCheck size={14} className="shrink-0" />
-                      <span>{t("settings.librarySync.preview.blockedSafeNote")}</span>
+                      <span>
+                        {stage.preview.scenario === "fresh_start_from_mac"
+                          ? t("settings.librarySync.freshStart.blockedSafetyNote")
+                          : t("settings.librarySync.preview.blockedSafeNote")}
+                      </span>
                     </p>
-                    {!stage.preview.missingOriginals.some((m) => m.status === "waiting") && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        data-testid="library-sync-recheck-originals-btn"
-                        onClick={() =>
-                          void handleRequestPreview({
-                            scenario: stage.preview!.scenario as SyncPreviewScenario,
-                            inspectionHandle: stage.inspectionHandle,
-                            accountSwitchApproved: stage.accountSwitchApproved,
-                            checkMode: stage.checkMode,
-                            legacyChoice: stage.legacyChoice,
-                            allowStaleFallback: true,
-                          })
-                        }
-                      >
-                        <RefreshCw size={13.5} />
-                        <span>{t("settings.librarySync.actions.checkAgain")}</span>
-                      </Button>
-                    )}
+                    {stage.preview.scenario !== "fresh_start_from_mac" &&
+                      !stage.preview.missingOriginals.some((m) => m.status === "waiting") && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="library-sync-recheck-originals-btn"
+                          onClick={() =>
+                            void handleRequestPreview({
+                              scenario: stage.preview!.scenario as SyncPreviewScenario,
+                              inspectionHandle: stage.inspectionHandle,
+                              accountSwitchApproved: stage.accountSwitchApproved,
+                              checkMode: stage.checkMode,
+                              legacyChoice: stage.legacyChoice,
+                              allowStaleFallback: true,
+                            })
+                          }
+                        >
+                          <RefreshCw size={13.5} />
+                          <span>{t("settings.librarySync.actions.checkAgain")}</span>
+                        </Button>
+                      )}
                   </div>
                 </section>
               )}
 
               {/* Blockers */}
-              {stage.preview.blockers.length > 0 && (
+              {(() => {
+                const visibleBlockers =
+                  stage.preview.scenario === "fresh_start_from_mac" &&
+                  stage.preview.missingOriginals.length > 0
+                    ? stage.preview.blockers.filter(
+                        (b) => b.code !== "unresolved_book_originals",
+                      )
+                    : stage.preview.blockers;
+                if (visibleBlockers.length === 0) return null;
+                return (
                 <section data-testid="library-sync-blockers" className="flex flex-col gap-2.5">
                   <SettingsOverline>{t("settings.librarySync.blockersOverline")}</SettingsOverline>
                   <div className="flex flex-col gap-2.5">
-                    {stage.preview.blockers.map((blocker, idx) => {
+                    {visibleBlockers.map((blocker, idx) => {
                       const { titleKey, bodyKey } = blockerTranslationKeys(blocker.code);
 
                       return (
@@ -2541,7 +2985,8 @@ export default function LibrarySyncSettings({
                     })}
                   </div>
                   {(stage.preview.hasRetryableEvictedItems ||
-                    stage.preview.blockers.some((b) => b.retryable)) &&
+                    visibleBlockers.some((b) => b.retryable)) &&
+                    stage.preview.scenario !== "fresh_start_from_mac" &&
                     !stage.preview.missingOriginals.some((m) => m.status === "waiting") && (
                       <div className="flex justify-start">
                         <Button
@@ -2570,7 +3015,8 @@ export default function LibrarySyncSettings({
                       </div>
                     )}
                 </section>
-              )}
+                );
+              })()}
 
               {/* Explicit Inline Conflict Resolution (only for non-auto-kept required conflicts) */}
               {explicitConflicts.length > 0 && (
@@ -2682,9 +3128,11 @@ export default function LibrarySyncSettings({
                 </section>
               )}
 
-              {/* Mandatory Managed-Storage Disclosure (W2FvM — NEVER shown for local-only copy-back) */}
+              {/* Mandatory Managed-Storage Disclosure (W2FvM — NEVER shown for local-only copy-back or blocked fresh start) */}
               {stage.preview.requiresUploadConsent &&
-                stage.preview.scenario !== "legacy_local_copy_back" && (
+                stage.preview.scenario !== "legacy_local_copy_back" &&
+                (stage.preview.scenario !== "fresh_start_from_mac" ||
+                  stage.preview.canCommit) && (
                   <section
                     data-testid="library-sync-disclosure"
                     className="dawn-inset rounded-[10px] p-4 flex flex-col gap-2.5"
@@ -2748,16 +3196,44 @@ export default function LibrarySyncSettings({
             >
               {t("common.cancel")}
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              data-testid="library-sync-confirm-btn"
-              disabled={!canConfirmPreview}
-              onClick={() => void handleConfirmPreview()}
-            >
-              {submitting && <Loader2 size={13.5} className="animate-spin" />}
-              <span>{confirmButtonLabel}</span>
-            </Button>
+            {stage.preview?.scenario === "fresh_start_from_mac" && !stage.preview.canCommit ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="library-sync-fresh-check-again-btn"
+                disabled={submitting || stage.loadingPreview}
+                onClick={() =>
+                  void handleRequestPreview({
+                    scenario: "fresh_start_from_mac",
+                    inspectionHandle: stage.inspectionHandle,
+                    accountSwitchApproved: stage.accountSwitchApproved,
+                    checkMode: stage.checkMode,
+                    legacyChoice: stage.legacyChoice,
+                    allowStaleFallback: true,
+                  })
+                }
+              >
+                <RefreshCw size={13.5} />
+                <span>{t("settings.librarySync.actions.checkAgain")}</span>
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                data-testid="library-sync-confirm-btn"
+                disabled={!canConfirmPreview}
+                onClick={() => {
+                  if (stage.preview?.scenario === "fresh_start_from_mac") {
+                    setConfirmModal("fresh_start_upload");
+                  } else {
+                    void handleConfirmPreview();
+                  }
+                }}
+              >
+                {submitting && <Loader2 size={13.5} className="animate-spin" />}
+                <span>{confirmButtonLabel}</span>
+              </Button>
+            )}
           </div>
         </div>
       )}
@@ -3027,6 +3503,114 @@ export default function LibrarySyncSettings({
           {/* 05 / 06 / 07 · CONNECTED & PAUSED STATES */}
           {isConnectedOrPaused && (
             <div data-testid="library-sync-connected" className="flex flex-col gap-6">
+              {/* #395 Frame 05 · Uploading & verifying fresh start (never shows Review reset…) */}
+              {status.state !== "paused_account_mismatch" &&
+              status.legacyReset?.status === "verifying_upload" ? (
+                <>
+                  <div
+                    data-testid="library-sync-fresh-verifying-card"
+                    className="dawn-inset rounded-[10px] px-5 py-4 flex items-center justify-between gap-4 flex-wrap"
+                  >
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <div className="size-10 rounded-[9px] bg-accent-tint text-accent-on-tint flex items-center justify-center shrink-0">
+                        <CloudUpload size={18} />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-[15px] font-semibold text-text-primary leading-snug">
+                          {t("settings.librarySync.freshStart.verifyingTitle")}
+                        </p>
+                        <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
+                          {t("settings.librarySync.freshStart.verifyingSubtitle")}
+                        </p>
+                      </div>
+                    </div>
+                    {(status.state === "pending_confirmation" ||
+                      status.state.startsWith("paused_") ||
+                      status.state === "error") && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="library-sync-retry-btn"
+                        disabled={actionBusy}
+                        onClick={() => void handleRetrySync()}
+                      >
+                        <RefreshCw size={13.5} className={actionBusy ? "animate-spin" : ""} />
+                        <span>{t("settings.librarySync.actions.retry")}</span>
+                      </Button>
+                    )}
+                  </div>
+
+                  <section className="flex flex-col gap-2.5">
+                    <SettingsOverline>
+                      {t("settings.librarySync.freshStart.firstSyncOverline")}
+                    </SettingsOverline>
+                    <SettingsGroup>
+                      <div className="px-5 py-3.5 flex items-start gap-3.5">
+                        <div className="size-7 rounded-full bg-success-tint text-success flex items-center justify-center shrink-0 mt-0.5">
+                          {status.legacyReset.uploadedBooks >= status.legacyReset.totalBooks &&
+                          status.legacyReset.totalBooks > 0 ? (
+                            <CheckCircle2 size={15} />
+                          ) : (
+                            <Loader2 size={15} className="animate-spin" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold text-text-primary leading-snug">
+                            {t("settings.librarySync.freshStart.uploadedCountTitle", {
+                              uploaded: status.legacyReset.uploadedBooks,
+                              total: status.legacyReset.totalBooks,
+                            })}
+                          </p>
+                          <p className="text-[12.5px] text-text-tertiary mt-0.5 leading-snug">
+                            {t("settings.librarySync.freshStart.uploadedCountHint", {
+                              count: status.legacyReset.totalBooks,
+                              total: status.legacyReset.totalBooks,
+                            })}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="px-5 py-3.5 flex items-start gap-3.5">
+                        <div className="size-7 rounded-full bg-accent-tint text-accent-on-tint flex items-center justify-center shrink-0 mt-0.5">
+                          <RefreshCw size={14} className="animate-spin" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold text-text-primary leading-snug">
+                            {t("settings.librarySync.freshStart.checkingCopyTitle")}
+                          </p>
+                          <p className="text-[12.5px] text-text-tertiary mt-0.5 leading-snug">
+                            {t("settings.librarySync.freshStart.checkingCopyHint")}
+                          </p>
+                        </div>
+                      </div>
+                    </SettingsGroup>
+                    <p className="text-[12.5px] text-text-tertiary leading-[1.45]">
+                      {t("settings.librarySync.freshStart.verifyingFootnote")}
+                    </p>
+                  </section>
+
+                  <section className="flex flex-col gap-2.5">
+                    <SettingsOverline>
+                      {t("settings.librarySync.thisMacOverline")}
+                    </SettingsOverline>
+                    <SettingsGroup>
+                      <SettingsRow
+                        title={t("settings.librarySync.disconnectRow.title")}
+                        hint={t("settings.librarySync.disconnectRow.hint")}
+                      >
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="library-sync-disconnect-open-btn"
+                          onClick={() => void handleOpenDisconnectModal()}
+                        >
+                          <span>{t("settings.librarySync.actions.disconnectOpen")}</span>
+                        </Button>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  </section>
+                </>
+              ) : (
+                <>
               {/* Top Status / Attention Card */}
               {renderConnectedStatusCard()}
 
@@ -3224,6 +3808,9 @@ export default function LibrarySyncSettings({
 
                   {renderFailedDownloadsSection()}
 
+                  {/* #395 Frames 06 / 08 / 09 / 10 / 11 · Earlier Quill files in iCloud */}
+                  {renderLegacyResetSection()}
+
                   {/* THIS MAC: Disconnect & Eligible Backup Restore */}
                   <section className="flex flex-col gap-2.5">
                     <SettingsOverline>
@@ -3268,6 +3855,8 @@ export default function LibrarySyncSettings({
                         )}
                     </SettingsGroup>
                   </section>
+                </>
+              )}
                 </>
               )}
             </div>
@@ -3354,6 +3943,108 @@ export default function LibrarySyncSettings({
           setConfirmModal(null);
           void handleCheckIcloud("account_switch");
         }}
+      />
+
+      {/* #395 Frame 04 · Start Fresh Upload Confirmation Dialog (Cancel focused by default) */}
+      <ConfirmModal
+        open={
+          confirmModal === "fresh_start_upload" &&
+          stage.kind === "preview" &&
+          stage.preview?.scenario === "fresh_start_from_mac"
+        }
+        testId="library-sync-fresh-upload-dialog"
+        cancelTestId="library-sync-fresh-upload-cancel-btn"
+        confirmTestId="library-sync-fresh-upload-confirm-btn"
+        icon={<CloudUpload size={18} />}
+        iconClassName="bg-accent-tint text-accent-on-tint"
+        title={t("settings.librarySync.freshStart.uploadDialogTitle")}
+        body={t("settings.librarySync.freshStart.uploadDialogBody", {
+          count:
+            stage.kind === "preview" && stage.preview
+              ? stage.preview.counts.readableLocalBooks
+              : 0,
+        })}
+        secondaryBody={t("settings.librarySync.freshStart.uploadDialogSecondary")}
+        note={t("settings.librarySync.freshStart.uploadDialogNote")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("settings.librarySync.actions.uploadAndStartSyncing")}
+        confirmVariant="primary"
+        busy={submitting}
+        onCancel={() => setConfirmModal(null)}
+        onConfirm={() => void handleConfirmPreview()}
+      />
+
+      {/* #395 Frame 07 · Destructive Earlier Library Reset Confirmation Dialog (Cancel focused by default) */}
+      <ConfirmModal
+        open={confirmModal === "legacy_reset" && resetPreview !== null}
+        testId="library-sync-legacy-reset-dialog"
+        cancelTestId="library-sync-legacy-reset-cancel-btn"
+        confirmTestId="library-sync-confirm-reset-btn"
+        icon={<Trash2 size={18} />}
+        iconClassName="bg-danger-tint text-danger"
+        title={t("settings.librarySync.legacyReset.dialogTitle")}
+        body={
+          resetPreview
+            ? resetPreview.unreadableFiles > 0
+              ? t("settings.librarySync.legacyReset.dialogBodyWithUnreadable", {
+                  count: resetPreview.unreadableFiles,
+                  total: resetPreview.totalFiles,
+                  unreadable: resetPreview.unreadableFiles,
+                })
+              : t("settings.librarySync.legacyReset.dialogBodyPlain", {
+                  count: resetPreview.totalFiles,
+                  total: resetPreview.totalFiles,
+                })
+            : ""
+        }
+        details={
+          resetPreview ? (
+            <div
+              data-testid="library-sync-legacy-reset-breakdown"
+              className="dawn-inset rounded-[8px] border border-border-subtle divide-y divide-border-subtle"
+            >
+              <div className="px-3.5 py-2.5 flex items-start gap-2.5">
+                <Trash2 size={15} className="text-danger shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-semibold text-text-primary leading-snug">
+                    {t("settings.librarySync.legacyReset.dialogDeleteLabel")}
+                  </p>
+                  <p className="text-[12px] text-text-secondary mt-0.5 leading-[1.45]">
+                    {t("settings.librarySync.legacyReset.dialogDeleteBreakdown", {
+                      books: resetPreview.bookFiles,
+                      covers: resetPreview.coverFiles,
+                      records: resetPreview.recordFiles,
+                    })}
+                  </p>
+                </div>
+              </div>
+              <div className="px-3.5 py-2.5 flex items-start gap-2.5">
+                <ShieldCheck size={15} className="text-success shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-semibold text-text-primary leading-snug">
+                    {t("settings.librarySync.legacyReset.dialogKeepLabel")}
+                  </p>
+                  <p className="text-[12px] text-text-secondary mt-0.5 leading-[1.45]">
+                    {t("settings.librarySync.legacyReset.dialogKeepBody", {
+                      count: resetPreview.localBooksCount,
+                      localBooks: resetPreview.localBooksCount,
+                    })}
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : null
+        }
+        warning={t("settings.librarySync.legacyReset.dialogWarning")}
+        warningTone="danger"
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("settings.librarySync.actions.deleteAllEarlierFiles", {
+          count: resetPreview?.totalFiles ?? 0,
+        })}
+        confirmVariant="danger"
+        busy={resetDeleting}
+        onCancel={handleCancelLegacyReset}
+        onConfirm={() => void handleConfirmLegacyReset()}
       />
     </div>
   );

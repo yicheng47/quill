@@ -4,12 +4,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { electronPlatform } from "./electron";
 import {
   PROVIDER_MANAGED_DISCLOSURE_ID,
+  cancelLegacyLibraryResetPreview,
   cancelLibrarySyncPreview,
   checkIcloudLibrary,
+  confirmLegacyLibraryReset,
   confirmLibrarySync,
   disconnectLibrarySync,
+  dismissLegacyLibraryReset,
   extractSyncErrorCode,
   getLibrarySyncStatus,
+  previewLegacyLibraryReset,
   previewLibrarySync,
   retryLibrarySync,
   retryLibrarySyncBook,
@@ -279,6 +283,34 @@ describe("electronPlatform", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("library_sync_retry_book", { bookId: "book-42" });
     await disconnectLibrarySync();
     expect(invokeMock).toHaveBeenLastCalledWith("library_sync_disconnect", undefined);
+
+    await previewLibrarySync({
+      scenario: "fresh_start_from_mac",
+      inspectionHandle: "insp-fresh",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_preview", {
+      scenario: "fresh_start_from_mac",
+      inspectionHandle: "insp-fresh",
+      explicitBaselineId: null,
+      accountSwitchApproved: false,
+      materializeEvicted: false,
+    });
+
+    await previewLegacyLibraryReset();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_preview_legacy_reset", undefined);
+
+    await cancelLegacyLibraryResetPreview("reset-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_cancel_legacy_reset", {
+      resetHandle: "reset-1",
+    });
+
+    await confirmLegacyLibraryReset("reset-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_confirm_legacy_reset", {
+      resetHandle: "reset-1",
+    });
+
+    await dismissLegacyLibraryReset();
+    expect(invokeMock).toHaveBeenLastCalledWith("library_sync_dismiss_legacy_reset", undefined);
 
     expect(extractSyncErrorCode("sync_error:stale_preview")).toBe("stale_preview");
     expect(extractSyncErrorCode(new Error("sync_error:disclosure_not_acknowledged"))).toBe(
