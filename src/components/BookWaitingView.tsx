@@ -142,7 +142,7 @@ export default function BookWaitingView({
           <span>{state.pillText}</span>
         </span>
 
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-1.5 w-full">
           <h2
             className={`text-[18px] font-semibold leading-snug ${
               isDarkPaper ? "text-[#F0EAE1]" : "text-text-primary"
@@ -151,6 +151,14 @@ export default function BookWaitingView({
             {state.heading}
           </h2>
           <p
+            className={`text-[13px] font-medium truncate ${
+              isDarkPaper ? "text-[#DBD2C4]" : "text-text-primary"
+            }`}
+          >
+            {book.title}
+            {book.author ? ` · ${book.author}` : ""}
+          </p>
+          <p
             className={`text-[13.5px] leading-[1.5] ${
               isDarkPaper ? "text-[#B5ABA0]" : "text-text-secondary"
             }`}
@@ -158,6 +166,19 @@ export default function BookWaitingView({
             {state.body}
           </p>
         </div>
+
+        {availability === "downloading" && (
+          <div
+            role="progressbar"
+            aria-label={state.heading}
+            data-testid="book-waiting-indeterminate-progress"
+            className={`w-full max-w-[260px] h-1.5 rounded-full overflow-hidden ${
+              isDarkPaper ? "bg-white/15" : "bg-track"
+            }`}
+          >
+            <div className="h-full rounded-full bg-accent quill-indeterminate-bar" />
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
           <button

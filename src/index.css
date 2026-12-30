@@ -663,3 +663,25 @@ body {
 .dawn.dark .markdown-body pre {
   background: rgba(255, 255, 255, 0.05);
 }
+
+@keyframes quill-indeterminate-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.quill-indeterminate-bar {
+  width: 36%;
+  animation: quill-indeterminate-slide 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quill-indeterminate-bar {
+    width: 40%;
+    transform: translateX(75%);
+    animation: none;
+  }
+}

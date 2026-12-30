@@ -57,8 +57,9 @@ describe("LibrarySyncRecoveryDialog", () => {
     });
 
     const dialog = document.body.querySelector('[data-testid="library-sync-recovery-dialog"]')!;
-    expect(dialog.textContent).toContain("Some books are missing from this Mac");
+    expect(dialog.textContent).toContain("Looking for your books?");
     expect(dialog.textContent).toContain("2 of 3 books");
+    expect(dialog.textContent).toContain("Settings → Library Sync");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -129,13 +130,57 @@ describe("LibrarySyncRecoveryDialog", () => {
     });
 
     const dialog = document.body.querySelector('[data-testid="library-sync-recovery-dialog"]')!;
-    expect(dialog.textContent).toContain("Finish recovering your library");
+    expect(dialog.textContent).toContain("Continue your recovery");
+    expect(dialog.textContent).not.toContain("Backup verified");
     const resumeBtn = Array.from(dialog.querySelectorAll("button")).find(
-      (b) => b.textContent === "Resume recovery",
+      (b) => b.textContent === "Resume",
     )!;
     await act(async () => {
       resumeBtn.click();
     });
     expect(onPrimaryAction).toHaveBeenCalledWith("resume_recovery");
+  });
+
+  it("uses neutral interrupted recovery copy without unsupported backup or action claims when canRollback is false", async () => {
+    const recovery: LocalRecoverySummary = {
+      needsAttention: true,
+      missingBookCount: 0,
+      invalidBookCount: 0,
+      totalLocalBooks: 2,
+      readableLocalBooks: 2,
+      hasLegacyEvidence: true,
+      incompleteRun: {
+        runId: "run-stage-no-backup",
+        scenario: "legacy_migrate_to_v2",
+        phase: "staging",
+        canResume: true,
+        canRollback: false,
+        canCancel: false,
+      },
+      lastCompletedRecovery: null,
+    };
+
+    await act(async () => {
+      root.render(
+        <LibrarySyncRecoveryDialog
+          open
+          recovery={recovery}
+          onLater={vi.fn()}
+          onPrimaryAction={vi.fn()}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector('[data-testid="library-sync-recovery-dialog"]')!;
+    expect(dialog.textContent).toContain("stopped before finishing");
+    expect(dialog.textContent).not.toContain("Backup verified");
+    expect(dialog.textContent).not.toContain("restore, or cancel");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(dialog.textContent).toContain("完成前中断");
+    expect(dialog.textContent).not.toContain("备份已校验");
+    expect(dialog.textContent).not.toContain("继续、还原或取消");
   });
 });

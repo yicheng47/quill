@@ -79,6 +79,13 @@ function buildConsequenceParts(
         : t("syncConflict.survival.countChats", { count: survival.chatCount }),
     );
   }
+  if (survival.collectionMembershipCount > 0) {
+    parts.push(
+      t("syncConflict.survival.countCollectionLinks", {
+        count: survival.collectionMembershipCount,
+      }),
+    );
+  }
   return parts;
 }
 
@@ -475,6 +482,18 @@ export function BookSurvivalReviewModal({
 
             <p className="text-[13px] leading-[1.5] text-text-secondary">
               {formatSurvivalReason(currentSurvival, t)}
+            </p>
+
+            {consequenceParts.length > 0 && (
+              <div className="rounded-[8px] px-3 py-2.5 bg-surface-inset border border-border-subtle text-[12.5px] text-text-secondary leading-snug">
+                {t("syncConflict.survival.affectsSummary", {
+                  items: consequenceParts.join(" · "),
+                })}
+              </div>
+            )}
+
+            <p className="text-[12px] leading-[1.45] text-text-tertiary">
+              {t("syncConflict.survival.bookStepOneConsequence")}
             </p>
 
             {staleNotice && (
