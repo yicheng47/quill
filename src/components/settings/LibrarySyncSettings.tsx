@@ -2063,9 +2063,11 @@ export default function LibrarySyncSettings({
                 {t("settings.librarySync.legacyReset.deletingTitle")}
               </p>
               <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
-                {t("settings.librarySync.legacyReset.deletingBody", {
-                  count: Math.max(lr.remainingFiles || lr.totalFiles, 1),
-                })}
+                {lr.remainingFiles > 0
+                  ? t("settings.librarySync.legacyReset.deletingBody", {
+                      count: lr.remainingFiles,
+                    })
+                  : t("settings.librarySync.legacyReset.deletingFoldersBody")}
               </p>
             </div>
           </div>
@@ -2180,16 +2182,20 @@ export default function LibrarySyncSettings({
               </div>
               <div className="min-w-0">
                 <p className="text-[14.5px] font-semibold text-text-primary leading-snug">
-                  {t("settings.librarySync.legacyReset.incompleteTitle", {
-                    count: lr.remainingFiles,
-                    remaining: lr.remainingFiles,
-                  })}
+                  {lr.remainingFiles > 0
+                    ? t("settings.librarySync.legacyReset.incompleteTitle", {
+                        count: lr.remainingFiles,
+                        remaining: lr.remainingFiles,
+                      })
+                    : t("settings.librarySync.legacyReset.incompleteFoldersTitle")}
                 </p>
                 <p className="text-[12.5px] text-text-secondary mt-0.5 leading-[1.45]">
-                  {t("settings.librarySync.legacyReset.incompleteBody", {
-                    removed: lr.deletedFiles,
-                    total: lr.totalFiles,
-                  })}
+                  {lr.remainingFiles > 0
+                    ? t("settings.librarySync.legacyReset.incompleteBody", {
+                        removed: lr.deletedFiles,
+                        total: lr.totalFiles,
+                      })
+                    : t("settings.librarySync.legacyReset.incompleteFoldersBody")}
                 </p>
               </div>
             </div>
@@ -3524,9 +3530,9 @@ export default function LibrarySyncSettings({
                         </p>
                       </div>
                     </div>
-                    {(status.state === "pending_confirmation" ||
-                      status.state.startsWith("paused_") ||
-                      status.state === "error") && (
+                    {status.state === "pending_confirmation" ||
+                    status.state.startsWith("paused_") ||
+                    status.state === "error" ? (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -3536,6 +3542,17 @@ export default function LibrarySyncSettings({
                       >
                         <RefreshCw size={13.5} className={actionBusy ? "animate-spin" : ""} />
                         <span>{t("settings.librarySync.actions.retry")}</span>
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="library-sync-recheck-verifying-btn"
+                        disabled={actionBusy}
+                        onClick={() => void handleSyncNow()}
+                      >
+                        <RefreshCw size={13.5} className={actionBusy ? "animate-spin" : ""} />
+                        <span>{t("settings.librarySync.actions.checkAgain")}</span>
                       </Button>
                     )}
                   </div>
@@ -3985,16 +4002,20 @@ export default function LibrarySyncSettings({
         title={t("settings.librarySync.legacyReset.dialogTitle")}
         body={
           resetPreview
-            ? resetPreview.unreadableFiles > 0
-              ? t("settings.librarySync.legacyReset.dialogBodyWithUnreadable", {
-                  count: resetPreview.unreadableFiles,
-                  total: resetPreview.totalFiles,
-                  unreadable: resetPreview.unreadableFiles,
+            ? resetPreview.totalFiles === 0
+              ? t("settings.librarySync.legacyReset.dialogBodyFoldersOnly", {
+                  count: Math.max(resetPreview.legacyDirCount, 1),
                 })
-              : t("settings.librarySync.legacyReset.dialogBodyPlain", {
-                  count: resetPreview.totalFiles,
-                  total: resetPreview.totalFiles,
-                })
+              : resetPreview.unreadableFiles > 0
+                ? t("settings.librarySync.legacyReset.dialogBodyWithUnreadable", {
+                    count: resetPreview.unreadableFiles,
+                    total: resetPreview.totalFiles,
+                    unreadable: resetPreview.unreadableFiles,
+                  })
+                : t("settings.librarySync.legacyReset.dialogBodyPlain", {
+                    count: resetPreview.totalFiles,
+                    total: resetPreview.totalFiles,
+                  })
             : ""
         }
         details={
@@ -4010,11 +4031,15 @@ export default function LibrarySyncSettings({
                     {t("settings.librarySync.legacyReset.dialogDeleteLabel")}
                   </p>
                   <p className="text-[12px] text-text-secondary mt-0.5 leading-[1.45]">
-                    {t("settings.librarySync.legacyReset.dialogDeleteBreakdown", {
-                      books: resetPreview.bookFiles,
-                      covers: resetPreview.coverFiles,
-                      records: resetPreview.recordFiles,
-                    })}
+                    {resetPreview.totalFiles === 0
+                      ? t("settings.librarySync.legacyReset.dialogDeleteFoldersOnly", {
+                          count: Math.max(resetPreview.legacyDirCount, 1),
+                        })
+                      : t("settings.librarySync.legacyReset.dialogDeleteBreakdown", {
+                          books: resetPreview.bookFiles,
+                          covers: resetPreview.coverFiles,
+                          records: resetPreview.recordFiles,
+                        })}
                   </p>
                 </div>
               </div>
@@ -4038,9 +4063,13 @@ export default function LibrarySyncSettings({
         warning={t("settings.librarySync.legacyReset.dialogWarning")}
         warningTone="danger"
         cancelLabel={t("common.cancel")}
-        confirmLabel={t("settings.librarySync.actions.deleteAllEarlierFiles", {
-          count: resetPreview?.totalFiles ?? 0,
-        })}
+        confirmLabel={
+          resetPreview && resetPreview.totalFiles === 0
+            ? t("settings.librarySync.actions.removeEarlierFolders")
+            : t("settings.librarySync.actions.deleteAllEarlierFiles", {
+                count: resetPreview?.totalFiles ?? 0,
+              })
+        }
         confirmVariant="danger"
         busy={resetDeleting}
         onCancel={handleCancelLegacyReset}

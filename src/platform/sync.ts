@@ -107,6 +107,7 @@ export interface LegacyResetSummary {
   unreadableFiles: number;
   deletedFiles: number;
   remainingFiles: number;
+  remainingDirectories?: number;
   errorCode: string | null;
 }
 

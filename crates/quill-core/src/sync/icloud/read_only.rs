@@ -236,8 +236,11 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
             let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
                 continue;
             };
-            if doc_rel == "v2" || doc_rel.starts_with("v2/") {
-                if doc_rel == "v2" && entry.is_symlink {
+            let logical_rel = normalize_placeholder_relative_path(doc_rel);
+            if logical_rel == "v2" || logical_rel.starts_with("v2/") {
+                if matches!(logical_rel.as_str(), "v2" | "v2/libraries")
+                    && (entry.is_symlink || entry.is_placeholder || doc_rel != logical_rel)
+                {
                     listing_complete = false;
                 }
                 continue;
@@ -254,7 +257,6 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
                 listing_complete = false;
                 continue;
             }
-            let logical_rel = normalize_placeholder_relative_path(doc_rel);
             let parts: Vec<&str> = logical_rel.split('/').collect();
             match parts.as_slice() {
                 ["books"] | ["covers"] | ["logs"] | ["devices"]

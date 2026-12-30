@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -37,6 +37,7 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::host::ShellHost;
 use crate::secrets::Secrets;
+use crate::sync::capture::load_replica_state;
 use crate::sync::device::DeviceIdentity;
 use crate::sync::format::{
     LibraryId, ObjectKey, ProtectionMode, Sha256Digest, PROVIDER_MANAGED_DISCLOSURE_ID,
@@ -52,15 +53,17 @@ use crate::sync::icloud::{
     ICLOUD_PROVIDER_NAME,
 };
 use crate::sync::icloud_probe::DEFAULT_PROBE_TIMEOUT;
+use crate::sync::identity::load_local_state_opt_on;
 use crate::sync::merge::SyncDomain;
 use crate::sync::publish::{
-    disconnect_destination, load_active_destination, reconstruct_library_view_with_mode,
-    BindingToken, ConfirmationStatus, DestinationKey, DestinationRecord, DestinationStatus,
-    PublicationRuntimeMode, SyncObjectProvider,
+    disconnect_destination, load_active_destination, load_destination_writer,
+    reconstruct_library_view_with_mode, BindingToken, ConfirmationStatus, DestinationKey,
+    DestinationRecord, DestinationStatus, PublicationRuntimeMode, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     load_download_queue, retry_all_downloads, retry_download, AssetKind, DownloadStatus,
 };
+use crate::sync::recovery::inventory::inventory_local_library;
 use crate::sync::recovery::planner::check_destination_isolation_on;
 use crate::sync::recovery::{
     cancel_recovery_run, commit_recovery_with_account_switch, detect_local_evidence,
@@ -562,7 +565,7 @@ pub struct PersistedLegacyResetOrigin {
     pub account_id: String,
     pub library_id: String,
     pub origin_run_id: String,
-    /// `"verifying_upload"` | `"available"` | `"changed"` | `"incomplete"` | `"completed"` | `"dismissed"`
+    /// `"verifying_upload"` | `"available"` | `"changed"` | `"incomplete"` | `"completed"` | `"dismissed"` | `"revoked"`
     pub status: String,
     pub total_files: usize,
     pub book_files: usize,
@@ -571,8 +574,16 @@ pub struct PersistedLegacyResetOrigin {
     pub unreadable_files: usize,
     pub deleted_files: usize,
     pub remaining_files: usize,
+    #[serde(default)]
+    pub remaining_directories: usize,
     pub error_code: Option<String>,
     pub updated_at: i64,
+}
+
+impl PersistedLegacyResetOrigin {
+    fn is_terminal_hidden(&self) -> bool {
+        matches!(self.status.as_str(), "dismissed" | "revoked")
+    }
 }
 
 fn legacy_reset_secret_key(dest: &DestinationKey) -> String {
@@ -612,15 +623,30 @@ fn load_verified_legacy_reset_origin(
     Some(record)
 }
 
-fn delete_persisted_legacy_reset_origin(secrets: &Secrets, dest: &DestinationKey) -> AppResult<()> {
-    let key = legacy_reset_secret_key(dest);
-    let conn = secrets
-        .conn
-        .lock()
-        .map_err(|_| sync_err("secrets_lock_failed"))?;
-    conn.execute("DELETE FROM secrets WHERE key = ?1", params![key])
-        .map_err(|_| sync_err("secrets_write_failed"))?;
-    Ok(())
+fn revoke_persisted_legacy_reset_origin(
+    secrets: &Secrets,
+    device_uuid: &str,
+    dest: &DestinationKey,
+) -> AppResult<()> {
+    let record = PersistedLegacyResetOrigin {
+        device_uuid: device_uuid.to_string(),
+        provider: dest.provider.clone(),
+        account_id: dest.account_id.clone(),
+        library_id: dest.library_id.as_str().to_string(),
+        origin_run_id: String::new(),
+        status: "revoked".to_string(),
+        total_files: 0,
+        book_files: 0,
+        cover_files: 0,
+        record_files: 0,
+        unreadable_files: 0,
+        deleted_files: 0,
+        remaining_files: 0,
+        remaining_directories: 0,
+        error_code: None,
+        updated_at: chrono::Utc::now().timestamp_millis(),
+    };
+    save_persisted_legacy_reset_origin(secrets, dest, &record)
 }
 
 /// Strictly redacted broadcast signal emitted on `sync:status-changed`.
@@ -670,6 +696,8 @@ pub struct LegacyResetSummary {
     pub unreadable_files: usize,
     pub deleted_files: usize,
     pub remaining_files: usize,
+    #[serde(default)]
+    pub remaining_directories: usize,
     pub error_code: Option<String>,
 }
 
@@ -924,6 +952,7 @@ struct StoredPreview {
 
 struct StoredLegacyResetPreview {
     destination: DestinationKey,
+    binding_epoch: u64,
     origin_run_id: String,
     observed_token: Arc<dyn OpaqueAccountToken>,
     inventory: LegacyResetInventory,
@@ -1066,14 +1095,14 @@ impl LibrarySyncController {
         sync_worker: Arc<SyncWorker>,
     ) -> Arc<Self> {
         let initial_backend = Self::select_default_backend(&local_dir, is_dev);
-        Arc::new(Self {
+        let ctrl = Arc::new(Self {
             local_dir,
             is_dev,
             db,
             secrets,
             device,
             host,
-            sync_worker,
+            sync_worker: Arc::clone(&sync_worker),
             backend: Mutex::new(initial_backend),
             #[cfg(test)]
             test_is_dev_override: Mutex::new(None),
@@ -1097,7 +1126,14 @@ impl LibrarySyncController {
             startup_error_code: Mutex::new(None),
             boot_resume_started: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-        })
+        });
+        let weak_ctrl: Weak<Self> = Arc::downgrade(&ctrl);
+        sync_worker.set_on_verified_pass(Some(Arc::new(move |dest, stop_flag| {
+            if let Some(c) = weak_ctrl.upgrade() {
+                c.on_worker_verified_pass(dest, stop_flag);
+            }
+        })));
+        ctrl
     }
 
     #[allow(unused_variables)]
@@ -2641,6 +2677,13 @@ impl LibrarySyncController {
                     &dest_for_cache,
                     &op_guard.cancel_flag,
                 );
+                let _ = self.refresh_interrupted_legacy_reset_if_needed(
+                    &backend,
+                    &resolved_for_cache,
+                    &bound_for_verify,
+                    &dest_for_cache,
+                    &op_guard.cancel_flag,
+                );
                 self.clear_pending_pub_pause_state();
                 *self
                     .startup_error_code
@@ -2879,41 +2922,36 @@ impl LibrarySyncController {
                 )
             };
 
-            let legacy_reset = load_verified_legacy_reset_origin(
-                &self.secrets,
-                &self.device.device_uuid,
-                dest,
-            )
-            .filter(|origin| origin.status != "dismissed")
-            .map(|origin| {
-                let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire) {
-                    "deleting".to_string()
-                } else {
-                    origin.status.clone()
-                };
-                let uploaded_books = if effective_status == "verifying_upload" {
-                    self.count_confirmed_local_books_on_dest(
-                        dest,
-                        evidence.total_local_books,
-                        last_verified_sync_at.is_some() && !has_pending_pub_run,
-                    )
-                } else {
-                    evidence.total_local_books
-                };
-                LegacyResetSummary {
-                    status: effective_status,
-                    uploaded_books,
-                    total_books: evidence.total_local_books,
-                    total_files: origin.total_files,
-                    book_files: origin.book_files,
-                    cover_files: origin.cover_files,
-                    record_files: origin.record_files,
-                    unreadable_files: origin.unreadable_files,
-                    deleted_files: origin.deleted_files,
-                    remaining_files: origin.remaining_files,
-                    error_code: origin.error_code,
-                }
-            });
+            let legacy_reset = self
+                .recover_or_load_legacy_reset_origin(dest)
+                .filter(|origin| !origin.is_terminal_hidden())
+                .map(|origin| {
+                    let effective_status = if self.legacy_reset_in_progress.load(Ordering::Acquire)
+                    {
+                        "deleting".to_string()
+                    } else {
+                        origin.status.clone()
+                    };
+                    let uploaded_books = if effective_status == "verifying_upload" {
+                        self.count_confirmed_local_books_on_dest(dest, evidence.total_local_books)
+                    } else {
+                        evidence.total_local_books
+                    };
+                    LegacyResetSummary {
+                        status: effective_status,
+                        uploaded_books,
+                        total_books: evidence.total_local_books,
+                        total_files: origin.total_files,
+                        book_files: origin.book_files,
+                        cover_files: origin.cover_files,
+                        record_files: origin.record_files,
+                        unreadable_files: origin.unreadable_files,
+                        deleted_files: origin.deleted_files,
+                        remaining_files: origin.remaining_files,
+                        remaining_directories: origin.remaining_directories,
+                        error_code: origin.error_code,
+                    }
+                });
 
             return Ok(LibrarySyncStatusSnapshot {
                 platform_supported,
@@ -3631,7 +3669,7 @@ impl LibrarySyncController {
         // of silently falling into EmptyDestination!
         if discovery.has_legacy_files && discovery.v2_libraries.is_empty() {
             let can_start_fresh = self
-                .resolve_empty_discovery_library_id(&opaque_account_id)
+                .resolve_fresh_start_library_id(&opaque_account_id)
                 .is_ok();
             return Ok(CheckIcloudResult {
                 outcome: "choose_recovery_mode".to_string(),
@@ -3837,7 +3875,7 @@ impl LibrarySyncController {
                 if !discovery.has_legacy_files {
                     return Err(sync_err("stale_preview"));
                 }
-                Some(self.resolve_empty_discovery_library_id(&opaque_account_id)?)
+                Some(self.resolve_fresh_start_library_id(&opaque_account_id)?)
             }
             RecoveryScenario::JoinExistingV2 => {
                 if let Some(single) = discovery.v2_libraries.first() {
@@ -4485,8 +4523,7 @@ impl LibrarySyncController {
             RecoveryScenario::FreshStartFromMac => {
                 if !current_v2_ids.is_empty()
                     || !recheck_discovery.has_legacy_files
-                    || self.resolve_empty_discovery_library_id(&dest.account_id)?
-                        != dest.library_id
+                    || self.resolve_fresh_start_library_id(&dest.account_id)? != dest.library_id
                 {
                     return Err(sync_err("stale_preview"));
                 }
@@ -5049,6 +5086,13 @@ impl LibrarySyncController {
         )
         .map_err(|e| sync_err(map_icloud_err_code(&e)))?;
 
+        // Invalidate any pre-pause legacy reset review handles because
+        // `binding_epoch` just incremented on same-account resume.
+        self.legacy_reset_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
         // If the resumed destination still has a pending M5a `Publishing` run,
         // finalize it via M5a FIRST before attaching `SyncWorker`!
         let active_after = load_active_destination(&self.db)
@@ -5258,7 +5302,13 @@ impl LibrarySyncController {
             mark_pending_publication_cancelled_on_disconnect(&self.db, &dest.destination)
                 .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
             delete_persisted_sync_consent(&self.secrets, &dest.destination)?;
-            delete_persisted_legacy_reset_origin(&self.secrets, &dest.destination)?;
+            if self.recover_or_load_legacy_reset_origin(&dest.destination).is_some() {
+                revoke_persisted_legacy_reset_origin(
+                    &self.secrets,
+                    &self.device.device_uuid,
+                    &dest.destination,
+                )?;
+            }
         }
         if let Some(ref paused) = paused_before {
             let now = chrono::Utc::now().timestamp_millis();
@@ -5295,7 +5345,16 @@ impl LibrarySyncController {
             mark_pending_publication_cancelled_on_disconnect(&self.db, &paused.destination)
                 .map_err(|e| sync_err(map_recovery_err_code(&e)))?;
             delete_persisted_sync_consent(&self.secrets, &paused.destination)?;
-            delete_persisted_legacy_reset_origin(&self.secrets, &paused.destination)?;
+            if self
+                .recover_or_load_legacy_reset_origin(&paused.destination)
+                .is_some()
+            {
+                revoke_persisted_legacy_reset_origin(
+                    &self.secrets,
+                    &self.device.device_uuid,
+                    &paused.destination,
+                )?;
+            }
         }
 
         self.clear_pending_pub_pause_state();
@@ -5355,7 +5414,15 @@ impl LibrarySyncController {
 
         if let Some(ref dest) = target_dest {
             delete_persisted_sync_consent(&self.secrets, dest)?;
-            delete_persisted_legacy_reset_origin(&self.secrets, dest)?;
+            let was_fresh_journal = self
+                .read_validated_disk_journal(run_id)
+                .is_ok_and(|j| j.scenario == RecoveryScenario::FreshStartFromMac);
+            if was_fresh_journal
+                || load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
+                    .is_some()
+            {
+                revoke_persisted_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)?;
+            }
         }
         self.clear_pending_pub_pause_state();
         self.boot_resume_started.store(false, Ordering::Release);
@@ -5768,6 +5835,141 @@ impl LibrarySyncController {
     // 10. Post-Fresh-Start Scoped Reset of Earlier iCloud Library (#395)
     // -------------------------------------------------------------------------
 
+    /// Resolve the destination library ID for an explicit Fresh Start from this
+    /// Mac, excluding any previously established library OR any destination
+    /// with existing staged uploads / allocated writer generations.
+    fn resolve_fresh_start_library_id(&self, opaque_account_id: &str) -> AppResult<LibraryId> {
+        let lib_id = self.resolve_empty_discovery_library_id(opaque_account_id)?;
+        let dest = DestinationKey::new(ICLOUD_PROVIDER_NAME, opaque_account_id, lib_id.clone())
+            .map_err(|_| sync_err("invalid_destination"))?;
+        let conn = self.db.reader();
+        let has_any_staged_generation: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_staged_generations)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| sync_err("recovery_failed"))?;
+        if has_any_staged_generation {
+            return Err(sync_err("other_destination_has_unresolved_stage"));
+        }
+        let has_staged_objects: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sync_staged_objects
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                )",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|_| sync_err("recovery_failed"))?;
+        if has_staged_objects {
+            return Err(sync_err("other_destination_has_unresolved_stage"));
+        }
+        let has_allocated_writer: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sync_destination_writers
+                    WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+                      AND (last_allocated_generation > 0 OR last_confirmed_generation > 0)
+                )",
+                params![dest.provider, dest.account_id, dest.library_id.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|_| sync_err("recovery_failed"))?;
+        if has_allocated_writer {
+            return Err(sync_err("remote_library_missing"));
+        }
+        Ok(lib_id)
+    }
+
+    /// Load local originating-Mac provenance from `secrets.db`, or recover it
+    /// from the active destination's validated on-disk `FreshStartFromMac`
+    /// journal if the process quit between SQLite commit and writing the
+    /// `secrets.db` record. Always respects persisted `"dismissed"` / `"revoked"`
+    /// sentinels.
+    fn recover_or_load_legacy_reset_origin(
+        &self,
+        dest: &DestinationKey,
+    ) -> Option<PersistedLegacyResetOrigin> {
+        if let Some(record) =
+            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
+        {
+            return Some(record);
+        }
+        let active = load_active_destination(&self.db).ok().flatten()?;
+        if active.destination != *dest
+            || active.status != DestinationStatus::Active
+            || !active.is_active
+        {
+            return None;
+        }
+        let runs = load_recovery_runs(&self.db).ok()?;
+        let latest = runs.iter().rev().find(|r| {
+            !r.scenario.is_local_only()
+                && r.provider.as_deref() == Some(dest.provider.as_str())
+                && r.account_id.as_deref() == Some(dest.account_id.as_str())
+                && r.library_id.as_deref() == Some(dest.library_id.as_str())
+        })?;
+        let journal = self.read_validated_disk_journal(&latest.run_id).ok()?;
+        if journal.run_id != latest.run_id
+            || journal.scenario != RecoveryScenario::FreshStartFromMac
+            || !matches!(
+                journal.phase,
+                RecoveryRunPhase::DbCommitted
+                    | RecoveryRunPhase::Publishing
+                    | RecoveryRunPhase::Completed
+            )
+            || journal.provider.as_deref() != Some(dest.provider.as_str())
+            || journal.account_id.as_deref() != Some(dest.account_id.as_str())
+            || journal.library_id.as_deref() != Some(dest.library_id.as_str())
+        {
+            return None;
+        }
+        let recovered = PersistedLegacyResetOrigin {
+            device_uuid: self.device.device_uuid.clone(),
+            provider: dest.provider.clone(),
+            account_id: dest.account_id.clone(),
+            library_id: dest.library_id.as_str().to_string(),
+            origin_run_id: latest.run_id.clone(),
+            status: "verifying_upload".to_string(),
+            total_files: 0,
+            book_files: 0,
+            cover_files: 0,
+            record_files: 0,
+            unreadable_files: 0,
+            deleted_files: 0,
+            remaining_files: 0,
+            remaining_directories: 0,
+            error_code: None,
+            updated_at: chrono::Utc::now().timestamp_millis(),
+        };
+        let _ = save_persisted_legacy_reset_origin(&self.secrets, dest, &recovered);
+        Some(recovered)
+    }
+
+    /// Invoked on `SyncWorker`'s thread right after a verified reconciliation
+    /// pass (before emitting `sync:status-changed`) so a fresh start held in
+    /// `verifying_upload` after a transient failure promotes automatically.
+    fn on_worker_verified_pass(&self, dest: &DestinationKey, stop_flag: &AtomicBool) {
+        if self.shutting_down.load(Ordering::Acquire)
+            || stop_flag.load(Ordering::Acquire)
+            || self.legacy_reset_in_progress.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(origin) = self.recover_or_load_legacy_reset_origin(dest) else {
+            return;
+        };
+        if origin.status != "verifying_upload" {
+            return;
+        }
+        let Ok(backend) = self.require_enabled_backend() else {
+            return;
+        };
+        let _ = self.try_promote_verifying_legacy_reset(&backend, dest, stop_flag);
+    }
+
     /// Strictly read-only review of the earlier Quill iCloud library after this
     /// Mac's fresh-start v2 upload has been verified.
     pub fn preview_legacy_reset(&self) -> AppResult<LegacyResetPreviewView> {
@@ -5788,13 +5990,10 @@ impl LibrarySyncController {
             .ok_or_else(|| sync_err("destination_not_bound"))?;
         let dest = active.destination.clone();
 
-        let mut origin = load_verified_legacy_reset_origin(
-            &self.secrets,
-            &self.device.device_uuid,
-            &dest,
-        )
-        .filter(|o| o.status != "dismissed")
-        .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
+        let mut origin = self
+            .recover_or_load_legacy_reset_origin(&dest)
+            .filter(|o| !o.is_terminal_hidden())
+            .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
 
         let _consent = verify_persisted_sync_consent(
             &self.secrets,
@@ -5834,8 +6033,12 @@ impl LibrarySyncController {
 
         if inventory.is_empty() {
             if origin.status != "completed" {
+                if origin.error_code.as_deref() == Some("legacy_reset_interrupted") {
+                    origin.deleted_files = origin.total_files;
+                }
                 origin.status = "completed".to_string();
                 origin.remaining_files = 0;
+                origin.remaining_directories = 0;
                 origin.book_files = 0;
                 origin.cover_files = 0;
                 origin.record_files = 0;
@@ -5876,6 +6079,7 @@ impl LibrarySyncController {
             reset_handle,
             StoredLegacyResetPreview {
                 destination: dest.clone(),
+                binding_epoch: active.binding_epoch,
                 origin_run_id: origin.origin_run_id.clone(),
                 observed_token: bound_token,
                 inventory: inventory.clone(),
@@ -5887,12 +6091,16 @@ impl LibrarySyncController {
         origin.record_files = inventory.record_files;
         origin.unreadable_files = inventory.unreadable_files;
         origin.remaining_files = inventory.total_files();
+        origin.remaining_directories = inventory.directory_count();
         if origin.status != "incomplete" {
             origin.status = "available".to_string();
             origin.total_files = inventory.total_files();
             origin.deleted_files = 0;
             origin.error_code = None;
         } else {
+            if origin.error_code.as_deref() == Some("legacy_reset_interrupted") {
+                origin.deleted_files = origin.total_files.saturating_sub(inventory.total_files());
+            }
             origin.total_files = origin.deleted_files.saturating_add(inventory.total_files());
         }
         origin.updated_at = now_ms;
@@ -5953,19 +6161,19 @@ impl LibrarySyncController {
                     && d.is_active
             })
             .ok_or_else(|| sync_err("destination_not_bound"))?;
+        if active.binding_epoch != stored.binding_epoch {
+            return Err(sync_err("invalid_reset_handle"));
+        }
         let dest = active.destination.clone();
 
-        let mut origin = load_verified_legacy_reset_origin(
-            &self.secrets,
-            &self.device.device_uuid,
-            &dest,
-        )
-        .filter(|o| {
-            o.origin_run_id == stored.origin_run_id
-                && o.status != "dismissed"
-                && o.status != "verifying_upload"
-        })
-        .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
+        let mut origin = self
+            .recover_or_load_legacy_reset_origin(&dest)
+            .filter(|o| {
+                o.origin_run_id == stored.origin_run_id
+                    && !o.is_terminal_hidden()
+                    && o.status != "verifying_upload"
+            })
+            .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
 
         let upload_consent = verify_persisted_sync_consent(
             &self.secrets,
@@ -6019,6 +6227,7 @@ impl LibrarySyncController {
             origin.record_files = fresh_inventory.record_files;
             origin.unreadable_files = fresh_inventory.unreadable_files;
             origin.remaining_files = fresh_inventory.total_files();
+            origin.remaining_directories = fresh_inventory.directory_count();
             origin.error_code = Some("legacy_files_changed".to_string());
             origin.updated_at = now_ms;
             save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
@@ -6034,10 +6243,35 @@ impl LibrarySyncController {
             });
         }
 
+        // Persist a durable `incomplete` crash-recovery marker BEFORE the very
+        // first unlink so a process crash mid-deletion restores `incomplete`
+        // (never stale `available` and never auto-resuming deletion). While this
+        // process is actively deleting, `legacy_reset_in_progress` overlays
+        // `"deleting"` in `get_status()` (Frame 10).
+        let previous_origin = origin.clone();
+        let was_incomplete_before = origin.status == "incomplete";
+        let prior_deleted_files = if was_incomplete_before {
+            origin.deleted_files
+        } else {
+            0
+        };
+        origin.status = "incomplete".to_string();
+        origin.total_files = prior_deleted_files.saturating_add(stored.inventory.total_files());
+        origin.deleted_files = prior_deleted_files;
+        origin.remaining_files = stored.inventory.total_files();
+        origin.remaining_directories = stored.inventory.directory_count();
+        origin.book_files = stored.inventory.book_files;
+        origin.cover_files = stored.inventory.cover_files;
+        origin.record_files = stored.inventory.record_files;
+        origin.unreadable_files = stored.inventory.unreadable_files;
+        origin.error_code = Some("legacy_reset_interrupted".to_string());
+        origin.updated_at = now_ms;
+        save_persisted_legacy_reset_origin(&self.secrets, &dest, &origin)?;
+
         // Notify subscribers that deletion is actively in progress (Frame 10).
         self.emit_status_changed();
 
-        let outcome = execute_scoped_legacy_reset(
+        let outcome = match execute_scoped_legacy_reset(
             backend.as_ref(),
             &resolved,
             bound_token.as_ref(),
@@ -6045,8 +6279,18 @@ impl LibrarySyncController {
             &cancel,
             &stored.inventory,
             DEFAULT_PROBE_TIMEOUT,
-        )
-        .map_err(|e| sync_err(e.error_code()))?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // `Err` is only returned BEFORE the first unlink is attempted
+                // (e.g., consent/account/container preflight failure), so restore
+                // the pre-deletion state instead of leaving an interrupted marker.
+                let _ = save_persisted_legacy_reset_origin(&self.secrets, &dest, &previous_origin);
+                drop(_in_progress_guard);
+                self.emit_status_changed();
+                return Err(sync_err(err.error_code()));
+            }
+        };
 
         // Any remaining cached reset handles are now stale and must be cleared.
         self.legacy_reset_previews
@@ -6057,15 +6301,12 @@ impl LibrarySyncController {
         let now_after = chrono::Utc::now().timestamp_millis();
         let result = match outcome {
             LegacyResetExecutionOutcome::VerifiedComplete { removed_files, .. } => {
-                let cumulative_deleted = if origin.status == "incomplete" {
-                    origin.deleted_files.saturating_add(removed_files)
-                } else {
-                    removed_files
-                };
+                let cumulative_deleted = prior_deleted_files.saturating_add(removed_files);
                 origin.status = "completed".to_string();
                 origin.total_files = cumulative_deleted;
                 origin.deleted_files = cumulative_deleted;
                 origin.remaining_files = 0;
+                origin.remaining_directories = 0;
                 origin.book_files = 0;
                 origin.cover_files = 0;
                 origin.record_files = 0;
@@ -6085,20 +6326,18 @@ impl LibrarySyncController {
             LegacyResetExecutionOutcome::Incomplete {
                 removed_files,
                 remaining_files,
+                remaining_directories,
                 post_inventory,
                 error_code,
                 ..
             } => {
-                let cumulative_deleted = if origin.status == "incomplete" {
-                    origin.deleted_files.saturating_add(removed_files)
-                } else {
-                    removed_files
-                };
+                let cumulative_deleted = prior_deleted_files.saturating_add(removed_files);
                 let effective_total = cumulative_deleted.saturating_add(remaining_files);
                 origin.status = "incomplete".to_string();
                 origin.total_files = effective_total;
                 origin.deleted_files = cumulative_deleted;
                 origin.remaining_files = remaining_files;
+                origin.remaining_directories = remaining_directories;
                 if let Some(ref post) = post_inventory {
                     origin.book_files = post.book_files;
                     origin.cover_files = post.cover_files;
@@ -6140,6 +6379,7 @@ impl LibrarySyncController {
             &self.device.device_uuid,
             &dest,
         )
+        .filter(|o| !o.is_terminal_hidden())
         .ok_or_else(|| sync_err("legacy_reset_not_eligible"))?;
         if origin.status != "completed" {
             return Err(sync_err("legacy_reset_not_completed"));
@@ -6171,6 +6411,7 @@ impl LibrarySyncController {
             unreadable_files: 0,
             deleted_files: 0,
             remaining_files: 0,
+            remaining_directories: 0,
             error_code,
             updated_at: chrono::Utc::now().timestamp_millis(),
         };
@@ -6203,6 +6444,19 @@ impl LibrarySyncController {
         self.resolve_and_gather(backend.as_ref(), is_dev, consent, cancel)
     }
 
+    /// Independently verify THIS Mac's confirmed publication in iCloud:
+    /// - active destination matches `dest`, zero pending publication run, zero
+    ///   unconfirmed staged objects,
+    /// - this Mac's own durable confirmed writer receipt (`sync_destination_writers`:
+    ///   `last_confirmed_generation >= 1`, `last_confirmed_manifest_key`,
+    ///   `last_confirmed_manifest_digest`) is reconstructed in iCloud with
+    ///   exact generation, key, and confirmed manifest digest (rejecting
+    ///   missing/regressed/tampered origin writer even when a peer writer
+    ///   shares the same book IDs!),
+    /// - every local book original verifies cleanly on disk, matches the
+    ///   reconstructed remote library's `ContentRef` (digest + byte_length),
+    ///   and its remote blob (and verified cover blob, if any) is `Confirmed`
+    ///   in iCloud with matching bytes.
     fn verify_remote_v2_upload_confirmed(
         &self,
         backend: &Arc<SyncBackend>,
@@ -6215,7 +6469,7 @@ impl LibrarySyncController {
             return Err(sync_err("cancelled"));
         }
         self.verify_destination_isolation(dest)?;
-        let active = load_active_destination(&self.db)
+        let _active = load_active_destination(&self.db)
             .map_err(|_| sync_err("destination_not_bound"))?
             .filter(|d| {
                 d.destination == *dest
@@ -6223,17 +6477,12 @@ impl LibrarySyncController {
                     && d.is_active
             })
             .ok_or_else(|| sync_err("destination_not_bound"))?;
-        let _ = active;
 
         if self.find_pending_publication_run(dest)?.is_some() {
             return Err(sync_err("upload_not_verified"));
         }
 
-        let (unconfirmed_staged, last_verified_sync_at, local_book_ids): (
-            i64,
-            Option<i64>,
-            Vec<String>,
-        ) = {
+        let (unconfirmed_staged, local_writer_id) = {
             let conn = self.db.reader();
             let unconfirmed: i64 = conn
                 .query_row(
@@ -6244,30 +6493,39 @@ impl LibrarySyncController {
                     |r| r.get(0),
                 )
                 .unwrap_or(1);
-            let verified_at: Option<i64> = conn
-                .query_row(
-                    "SELECT last_verified_sync_at FROM sync_reconcile_state
-                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3",
-                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .flatten();
-            let mut stmt = conn
-                .prepare("SELECT id FROM books ORDER BY id ASC")
-                .map_err(|_| sync_err("upload_not_verified"))?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+            let local_state = load_local_state_opt_on(&conn)
                 .map_err(|_| sync_err("upload_not_verified"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| sync_err("upload_not_verified"))?;
-            (unconfirmed, verified_at, ids)
+                .ok_or_else(|| sync_err("upload_not_verified"))?;
+            (unconfirmed, local_state.writer_id)
         };
-
-        if unconfirmed_staged > 0 || last_verified_sync_at.is_none() || local_book_ids.is_empty() {
+        if unconfirmed_staged > 0 {
             return Err(sync_err("upload_not_verified"));
+        }
+
+        let writer_rec = load_destination_writer(&self.db, dest, local_writer_id)
+            .map_err(|_| sync_err("upload_not_verified"))?
+            .ok_or_else(|| sync_err("upload_not_verified"))?;
+        if writer_rec.last_confirmed_generation == 0 {
+            return Err(sync_err("upload_not_verified"));
+        }
+        let expected_manifest_key = writer_rec
+            .last_confirmed_manifest_key
+            .ok_or_else(|| sync_err("upload_not_verified"))?;
+        let expected_manifest_digest = writer_rec
+            .last_confirmed_manifest_digest
+            .ok_or_else(|| sync_err("upload_not_verified"))?;
+
+        // Independently verify every local book original on disk and capture
+        // exact expected local `ContentRef` digests & byte lengths.
+        let local_inv =
+            inventory_local_library(&self.db).map_err(|_| sync_err("upload_not_verified"))?;
+        if local_inv.library.books.is_empty() {
+            return Err(sync_err("upload_not_verified"));
+        }
+        for local_book in local_inv.library.books.values() {
+            if local_book.file_asset.content_ref().is_none() {
+                return Err(sync_err("upload_not_verified"));
+            }
         }
 
         let live_token = backend
@@ -6336,33 +6594,73 @@ impl LibrarySyncController {
             }
         }
 
+        // Require THIS Mac's exact confirmed writer generation, manifest key,
+        // and manifest SHA-256 digest to be present and confirmed in iCloud!
+        let own_scan = scans
+            .get(&local_writer_id)
+            .ok_or_else(|| sync_err("upload_not_verified"))?;
+        let own_selected = own_scan
+            .selected
+            .as_ref()
+            .ok_or_else(|| sync_err("upload_not_verified"))?;
+        if own_selected.manifest.generation != writer_rec.last_confirmed_generation {
+            return Err(sync_err("upload_not_verified"));
+        }
+        let own_manifest_key = own_selected
+            .manifest
+            .object_key()
+            .map_err(|_| sync_err("upload_not_verified"))?;
+        if own_manifest_key != expected_manifest_key {
+            return Err(sync_err("upload_not_verified"));
+        }
+        match ro_provider.confirmation_status(&expected_manifest_key) {
+            Ok(ConfirmationStatus::Confirmed { meta })
+                if meta.digest == expected_manifest_digest => {}
+            _ => return Err(sync_err("upload_not_verified")),
+        }
+
+        // Match every local verified book original (and cover, if verified)
+        // against the reconstructed remote library AND confirmed remote blobs!
         let remote_proj = remote_state.project();
         if remote_proj.books.is_empty() {
             return Err(sync_err("upload_not_verified"));
         }
-        for local_id in &local_book_ids {
-            if !remote_proj.books.contains_key(local_id) {
+        for (book_id, local_book) in &local_inv.library.books {
+            let local_file_ref = local_book
+                .file_asset
+                .content_ref()
+                .ok_or_else(|| sync_err("upload_not_verified"))?;
+            let remote_bp = remote_proj
+                .books
+                .get(book_id)
+                .ok_or_else(|| sync_err("upload_not_verified"))?;
+            if remote_bp.file_ref != *local_file_ref {
                 return Err(sync_err("upload_not_verified"));
             }
-        }
-        for bp in remote_proj.books.values() {
-            let digest = Sha256Digest::parse_canonical(&bp.file_ref.digest)
+            let local_digest = Sha256Digest::parse_canonical(&local_file_ref.digest)
                 .map_err(|_| sync_err("upload_not_verified"))?;
-            let blob_key = ObjectKey::blob(dest.library_id.clone(), digest.clone());
+            let blob_key = ObjectKey::blob(dest.library_id.clone(), local_digest.clone());
             match ro_provider.confirmation_status(&blob_key) {
                 Ok(ConfirmationStatus::Confirmed { meta })
-                    if meta.byte_length == bp.file_ref.byte_length && meta.digest == digest => {}
+                    if meta.byte_length == local_file_ref.byte_length
+                        && meta.digest == local_digest => {}
                 _ => return Err(sync_err("upload_not_verified")),
             }
-            if let Some(ref cover_ref) = bp.cover_ref {
-                let c_digest = Sha256Digest::parse_canonical(&cover_ref.digest)
+            if let Some(local_cover_ref) = local_book
+                .cover_asset
+                .as_ref()
+                .and_then(|c| c.content_ref())
+            {
+                if remote_bp.cover_ref.as_ref() != Some(local_cover_ref) {
+                    return Err(sync_err("upload_not_verified"));
+                }
+                let c_digest = Sha256Digest::parse_canonical(&local_cover_ref.digest)
                     .map_err(|_| sync_err("upload_not_verified"))?;
                 let cover_key = ObjectKey::blob(dest.library_id.clone(), c_digest.clone());
                 match ro_provider.confirmation_status(&cover_key) {
                     Ok(ConfirmationStatus::Confirmed { meta })
-                        if meta.byte_length == cover_ref.byte_length && meta.digest == c_digest =>
-                    {
-                    }
+                        if meta.byte_length == local_cover_ref.byte_length
+                            && meta.digest == c_digest => {}
                     _ => return Err(sync_err("upload_not_verified")),
                 }
             }
@@ -6379,9 +6677,7 @@ impl LibrarySyncController {
         dest: &DestinationKey,
         cancel: &AtomicBool,
     ) -> AppResult<()> {
-        let Some(mut origin) =
-            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
-        else {
+        let Some(mut origin) = self.recover_or_load_legacy_reset_origin(dest) else {
             return Ok(());
         };
         if origin.status != "verifying_upload" {
@@ -6412,6 +6708,7 @@ impl LibrarySyncController {
                     origin.record_files = 0;
                     origin.unreadable_files = 0;
                     origin.remaining_files = 0;
+                    origin.remaining_directories = 0;
                     origin.error_code = None;
                 } else {
                     origin.status = "available".to_string();
@@ -6421,6 +6718,7 @@ impl LibrarySyncController {
                     origin.record_files = inv.record_files;
                     origin.unreadable_files = inv.unreadable_files;
                     origin.remaining_files = inv.total_files();
+                    origin.remaining_directories = inv.directory_count();
                     origin.deleted_files = 0;
                     origin.error_code = None;
                 }
@@ -6440,15 +6738,69 @@ impl LibrarySyncController {
         Ok(())
     }
 
+    /// Read-only recovery refresh after a process crash mid-deletion: refreshes
+    /// exact remaining file/directory counts from iCloud without auto-deleting
+    /// a single file.
+    fn refresh_interrupted_legacy_reset_if_needed(
+        &self,
+        backend: &Arc<SyncBackend>,
+        resolved: &ResolvedIcloudContainer,
+        bound_token: &Arc<dyn OpaqueAccountToken>,
+        dest: &DestinationKey,
+        cancel: &AtomicBool,
+    ) -> AppResult<()> {
+        let Some(mut origin) =
+            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
+        else {
+            return Ok(());
+        };
+        if origin.status != "incomplete"
+            || origin.error_code.as_deref() != Some("legacy_reset_interrupted")
+        {
+            return Ok(());
+        }
+        let Ok(inv) = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            resolved,
+            bound_token.as_ref(),
+            Some(&self.local_dir),
+            cancel,
+            DEFAULT_PROBE_TIMEOUT,
+        ) else {
+            return Ok(());
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if inv.is_empty() {
+            origin.status = "completed".to_string();
+            origin.deleted_files = origin.total_files;
+            origin.remaining_files = 0;
+            origin.remaining_directories = 0;
+            origin.book_files = 0;
+            origin.cover_files = 0;
+            origin.record_files = 0;
+            origin.unreadable_files = 0;
+            origin.error_code = None;
+        } else {
+            origin.remaining_files = inv.total_files();
+            origin.remaining_directories = inv.directory_count();
+            origin.deleted_files = origin.total_files.saturating_sub(inv.total_files());
+            origin.total_files = origin.deleted_files.saturating_add(inv.total_files());
+            origin.book_files = inv.book_files;
+            origin.cover_files = inv.cover_files;
+            origin.record_files = inv.record_files;
+            origin.unreadable_files = inv.unreadable_files;
+        }
+        origin.updated_at = now_ms;
+        save_persisted_legacy_reset_origin(&self.secrets, dest, &origin)
+    }
+
     fn try_promote_verifying_legacy_reset(
         &self,
         backend: &Arc<SyncBackend>,
         dest: &DestinationKey,
         cancel: &AtomicBool,
     ) -> AppResult<()> {
-        let Some(origin) =
-            load_verified_legacy_reset_origin(&self.secrets, &self.device.device_uuid, dest)
-        else {
+        let Some(origin) = self.recover_or_load_legacy_reset_origin(dest) else {
             return Ok(());
         };
         if origin.status != "verifying_upload" {
@@ -6468,41 +6820,45 @@ impl LibrarySyncController {
         self.promote_legacy_reset_if_upload_verified(backend, &resolved, &bound_token, dest, cancel)
     }
 
+    /// Count how many current local books (strictly book `file_ref` digests,
+    /// excluding cover blobs) have confirmed blobs in `sync_known_remote_blobs`
+    /// or `sync_staged_objects` for `dest`. Purely local SQLite read!
     fn count_confirmed_local_books_on_dest(
         &self,
         dest: &DestinationKey,
         total_local_books: usize,
-        upload_completed: bool,
     ) -> usize {
-        if upload_completed {
-            return total_local_books;
+        let Ok(replica) = load_replica_state(&self.db) else {
+            return 0;
+        };
+        let proj = replica.project();
+        if proj.books.is_empty() {
+            return 0;
         }
         let conn = self.db.reader();
-        let staged_total: i64 = conn
-            .query_row(
-                "SELECT COUNT(DISTINCT pinned_rel_path) FROM sync_staged_objects
-                 WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
-                   AND object_kind = 'blob' AND pinned_rel_path LIKE 'books/%'",
+        let mut confirmed_digests = BTreeSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT digest FROM sync_known_remote_blobs
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+             UNION
+             SELECT digest FROM sync_staged_objects
+             WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
+               AND object_kind = 'blob' AND upload_state = 'confirmed'",
+        ) {
+            if let Ok(rows) = stmt.query_map(
                 params![dest.provider, dest.account_id, dest.library_id.as_str()],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if staged_total > 0 {
-            let confirmed: i64 = conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT pinned_rel_path) FROM sync_staged_objects
-                     WHERE provider = ?1 AND account_id = ?2 AND library_id = ?3
-                       AND object_kind = 'blob' AND pinned_rel_path LIKE 'books/%'
-                       AND upload_state = 'confirmed'",
-                    params![dest.provider, dest.account_id, dest.library_id.as_str()],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            return usize::try_from(confirmed.max(0))
-                .unwrap_or(0)
-                .min(total_local_books);
+                |r| r.get::<_, String>(0),
+            ) {
+                for digest in rows.flatten() {
+                    confirmed_digests.insert(digest);
+                }
+            }
         }
-        0
+        proj.books
+            .values()
+            .filter(|bp| confirmed_digests.contains(&bp.file_ref.digest))
+            .count()
+            .min(total_local_books)
     }
 
     fn store_legacy_reset_preview(

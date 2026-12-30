@@ -31,7 +31,7 @@
 //!   completion ONLY when zero legacy files and zero legacy directories remain
 //!   under a complete listing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -130,12 +130,13 @@ impl LegacyResetInventory {
 pub enum LegacyResetError {
     Icloud(IcloudError),
     IncompleteDiscovery,
+    DriftDetected,
     UncertainOwnership(&'static str),
     UnsafePath(&'static str),
 }
 
 impl LegacyResetError {
-    pub const fn error_code(&self) -> &'static str {
+    pub fn error_code(&self) -> &'static str {
         match self {
             Self::Icloud(e) => match e {
                 IcloudError::AccountSignedOut => "account_signed_out",
@@ -149,10 +150,20 @@ impl LegacyResetError {
                 IcloudError::SymlinkRejected | IcloudError::PathAliasingRejected => {
                     "unsafe_legacy_path"
                 }
+                IcloudError::Io { code }
+                    if matches!(
+                        code.as_str(),
+                        "legacy_file_changed_before_delete"
+                            | "legacy_file_missing_before_delete"
+                    ) =>
+                {
+                    "legacy_files_changed"
+                }
                 IcloudError::MainThreadForbidden => "internal_error",
                 _ => "legacy_reset_failed",
             },
             Self::IncompleteDiscovery => "incomplete_discovery",
+            Self::DriftDetected => "legacy_files_changed",
             Self::UncertainOwnership(_) => "uncertain_legacy_ownership",
             Self::UnsafePath(_) => "unsafe_legacy_path",
         }
@@ -376,9 +387,15 @@ pub fn scan_legacy_reset_inventory<B: IcloudSystemBackend>(
         let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
             continue;
         };
-        if doc_rel.is_empty() || doc_rel == "v2" || doc_rel.starts_with("v2/") {
-            if doc_rel == "v2" && entry.is_symlink {
-                return Err(LegacyResetError::UnsafePath("v2_dir_symlink"));
+        let logical_v2 = super::normalize_placeholder_relative_path(doc_rel);
+        if doc_rel.is_empty() || logical_v2 == "v2" || logical_v2.starts_with("v2/") {
+            if matches!(logical_v2.as_str(), "v2" | "v2/libraries") {
+                if entry.is_symlink {
+                    return Err(LegacyResetError::UnsafePath("v2_dir_symlink"));
+                }
+                if entry.is_placeholder || doc_rel != logical_v2 {
+                    return Err(LegacyResetError::IncompleteDiscovery);
+                }
             }
             continue;
         }
@@ -559,6 +576,22 @@ pub fn scan_legacy_reset_inventory<B: IcloudSystemBackend>(
 
     let directories: Vec<String> = legacy_dirs.into_iter().collect();
     let finder_metadata_paths: Vec<String> = finder_meta_set.into_iter().collect();
+
+    // Lightweight post-hash membership & FileIdentity verification so any new
+    // sibling, vanished target, or modified file during lengthy hashing fails
+    // closed as `DriftDetected` instead of returning an inconsistent snapshot.
+    let expected_membership = build_membership_map(&files, &directories, &finder_metadata_paths);
+    let post_hash_membership = snapshot_legacy_membership(
+        backend,
+        container_root,
+        &canonical_container,
+        observed_token,
+        cancel,
+    )?;
+    if post_hash_membership != expected_membership {
+        return Err(LegacyResetError::DriftDetected);
+    }
+
     let inventory_fingerprint =
         compute_inventory_fingerprint(&files, &directories, &finder_metadata_paths);
 
@@ -573,6 +606,164 @@ pub fn scan_legacy_reset_inventory<B: IcloudSystemBackend>(
         placeholder_files,
         inventory_fingerprint,
     })
+}
+
+fn build_membership_map(
+    files: &[LegacyResetFileEntry],
+    directories: &[String],
+    finder_metadata_paths: &[String],
+) -> BTreeMap<String, Option<FileIdentity>> {
+    let mut map = BTreeMap::new();
+    for f in files {
+        map.insert(format!("F:{}", f.on_disk_rel_path), f.file_identity);
+    }
+    for d in directories {
+        map.insert(format!("D:{d}"), None);
+    }
+    for m in finder_metadata_paths {
+        map.insert(format!("M:{m}"), None);
+    }
+    map
+}
+
+/// Fast, zero-content-hashing membership & `FileIdentity` snapshot of the
+/// entire legacy scope under `<container>/Documents/` used to catch delayed
+/// additions, vanished targets, or identity changes both at scan completion
+/// and between every deletion step.
+fn snapshot_legacy_membership<B: IcloudSystemBackend>(
+    backend: &B,
+    container_root: &Path,
+    canonical_container: &Path,
+    observed_token: &dyn OpaqueAccountToken,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<String, Option<FileIdentity>>, LegacyResetError> {
+    check_operational(backend, observed_token, cancel)?;
+    let docs_dir = container_root.join(ICLOUD_DOCUMENTS_SUBDIR);
+    let listing = backend.list_tree(container_root, &docs_dir)?;
+    check_operational(backend, observed_token, cancel)?;
+    if !listing.listing_complete {
+        return Err(LegacyResetError::IncompleteDiscovery);
+    }
+
+    let mut out = BTreeMap::new();
+    for entry in &listing.entries {
+        let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
+            continue;
+        };
+        let logical_top = super::normalize_placeholder_relative_path(doc_rel);
+        if logical_top == "v2" || logical_top.starts_with("v2/") {
+            if matches!(logical_top.as_str(), "v2" | "v2/libraries") {
+                if entry.is_symlink {
+                    return Err(LegacyResetError::UnsafePath("v2_dir_symlink"));
+                }
+                if entry.is_placeholder || doc_rel != logical_top {
+                    return Err(LegacyResetError::IncompleteDiscovery);
+                }
+            }
+            continue;
+        }
+        let parts: Vec<&str> = doc_rel.split('/').collect();
+        if parts.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+            return Err(LegacyResetError::UnsafePath("traversal_segment"));
+        }
+        match parts.as_slice() {
+            [name] => {
+                let is_ph = is_icloud_placeholder_name(name);
+                let logical = if is_ph {
+                    strip_icloud_placeholder_name(name)
+                } else {
+                    *name
+                };
+                if LEGACY_DIR_NAMES.contains(&logical) {
+                    if is_ph || entry.is_placeholder {
+                        return Err(LegacyResetError::UncertainOwnership(
+                            "legacy_directory_placeholder",
+                        ));
+                    }
+                    if entry.is_symlink {
+                        return Err(LegacyResetError::UnsafePath("legacy_dir_symlink"));
+                    }
+                    if !entry.is_directory {
+                        return Err(LegacyResetError::UncertainOwnership(
+                            "legacy_dir_not_directory",
+                        ));
+                    }
+                    let abs = container_root.join(&entry.relative_path);
+                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
+                    let meta = fs::symlink_metadata(&abs)
+                        .map_err(|e| LegacyResetError::Icloud(sanitize_io_error(&e)))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(LegacyResetError::UnsafePath("legacy_dir_symlink"));
+                    }
+                    out.insert(format!("D:{}", entry.relative_path), None);
+                } else if LEGACY_ROOT_DB_FILES.contains(&logical) {
+                    if entry.is_symlink {
+                        return Err(LegacyResetError::UnsafePath("legacy_db_symlink"));
+                    }
+                    if entry.is_directory {
+                        return Err(LegacyResetError::UncertainOwnership(
+                            "legacy_db_is_directory",
+                        ));
+                    }
+                    let abs = container_root.join(&entry.relative_path);
+                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
+                    let meta = fs::symlink_metadata(&abs)
+                        .map_err(|_| LegacyResetError::DriftDetected)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(LegacyResetError::UnsafePath("legacy_entry_symlink"));
+                    }
+                    if !meta.is_file() {
+                        return Err(LegacyResetError::UncertainOwnership(
+                            "legacy_entry_non_regular_file",
+                        ));
+                    }
+                    out.insert(
+                        format!("F:{}", entry.relative_path),
+                        Some(file_identity_from_metadata(&meta)),
+                    );
+                }
+            }
+            [dir_name, child] if LEGACY_DIR_NAMES.contains(dir_name) => {
+                if entry.is_symlink {
+                    return Err(LegacyResetError::UnsafePath("legacy_entry_symlink"));
+                }
+                if entry.is_directory {
+                    return Err(LegacyResetError::UncertainOwnership(
+                        "nested_legacy_directory",
+                    ));
+                }
+                if *child == ".DS_Store" {
+                    validate_finder_metadata_rel_path(&entry.relative_path)?;
+                    out.insert(format!("M:{}", entry.relative_path), None);
+                } else {
+                    let _ = validate_legacy_reset_file_rel_path(&entry.relative_path)?;
+                    let abs = container_root.join(&entry.relative_path);
+                    verify_no_symlinks_under_root(container_root, canonical_container, &abs)?;
+                    let meta = fs::symlink_metadata(&abs)
+                        .map_err(|_| LegacyResetError::DriftDetected)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(LegacyResetError::UnsafePath("legacy_entry_symlink"));
+                    }
+                    if !meta.is_file() {
+                        return Err(LegacyResetError::UncertainOwnership(
+                            "legacy_entry_non_regular_file",
+                        ));
+                    }
+                    out.insert(
+                        format!("F:{}", entry.relative_path),
+                        Some(file_identity_from_metadata(&meta)),
+                    );
+                }
+            }
+            [dir_name, ..] if LEGACY_DIR_NAMES.contains(dir_name) => {
+                return Err(LegacyResetError::UncertainOwnership(
+                    "nested_legacy_directory",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 fn legacy_delete_sort_key(rel_path: &str) -> (u8, &str) {
@@ -863,12 +1054,36 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
     let mut removed_files = 0usize;
     let mut removed_directories = 0usize;
     let mut stop_error: Option<LegacyResetError> = None;
+    let mut remaining_expected = build_membership_map(
+        &expected_inventory.files,
+        &expected_inventory.directories,
+        &expected_inventory.finder_metadata_paths,
+    );
 
     // 1. Delete every validated legacy file via `coordinate_write(..., for_deleting=true)`.
+    //    Re-verify whole-scope lightweight membership & FileIdentity before EVERY
+    //    step so a newly arrived sibling or vanished target stops immediately!
     for entry in &expected_inventory.files {
         if let Err(err) = check_operational(backend, observed_token, cancel) {
             stop_error = Some(err);
             break;
+        }
+        match snapshot_legacy_membership(
+            backend,
+            container_root,
+            &canonical_container,
+            observed_token,
+            cancel,
+        ) {
+            Ok(live) if live == remaining_expected => {}
+            Ok(_) => {
+                stop_error = Some(LegacyResetError::DriftDetected);
+                break;
+            }
+            Err(err) => {
+                stop_error = Some(err);
+                break;
+            }
         }
         if let Err(err) = validate_legacy_reset_file_rel_path(&entry.on_disk_rel_path) {
             stop_error = Some(err);
@@ -913,10 +1128,9 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                     deleted_this = true;
                     Ok(())
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    deleted_this = false;
-                    Ok(())
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(IcloudError::Io {
+                    code: "legacy_file_missing_before_delete".to_string(),
+                }),
                 Err(e) => Err(sanitize_io_error(&e)),
             }
         });
@@ -925,6 +1139,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
             Ok(()) => {
                 if deleted_this {
                     removed_files += 1;
+                    remaining_expected.remove(&format!("F:{}", entry.on_disk_rel_path));
                 }
             }
             Err(err) => {
@@ -942,12 +1157,33 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 stop_error = Some(err);
                 break;
             }
+            match snapshot_legacy_membership(
+                backend,
+                container_root,
+                &canonical_container,
+                observed_token,
+                cancel,
+            ) {
+                Ok(live) if live == remaining_expected => {}
+                Ok(_) => {
+                    stop_error = Some(LegacyResetError::DriftDetected);
+                    break;
+                }
+                Err(err) => {
+                    stop_error = Some(err);
+                    break;
+                }
+            }
             if let Err(err) = validate_finder_metadata_rel_path(meta_rel) {
                 stop_error = Some(err);
                 break;
             }
             let target_path = container_root.join(meta_rel);
             let coord_res = backend.coordinate_write(&target_path, true, &mut |coord_path| {
+                check_operational(backend, observed_token, cancel).map_err(|e| match e {
+                    LegacyResetError::Icloud(ie) => ie,
+                    _ => IcloudError::PathAliasingRejected,
+                })?;
                 assert_exact_coordinated_legacy_file_path(
                     container_root,
                     &canonical_container,
@@ -961,7 +1197,9 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                         fs::remove_file(coord_path).map_err(|e| sanitize_io_error(&e))
                     }
                     Ok(_) => Err(IcloudError::SymlinkRejected),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(IcloudError::Io {
+                        code: "legacy_file_missing_before_delete".to_string(),
+                    }),
                     Err(e) => Err(sanitize_io_error(&e)),
                 }
             });
@@ -969,6 +1207,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 stop_error = Some(LegacyResetError::Icloud(err));
                 break;
             }
+            remaining_expected.remove(&format!("M:{meta_rel}"));
         }
     }
 
@@ -977,6 +1216,23 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
             if let Err(err) = check_operational(backend, observed_token, cancel) {
                 stop_error = Some(err);
                 break;
+            }
+            match snapshot_legacy_membership(
+                backend,
+                container_root,
+                &canonical_container,
+                observed_token,
+                cancel,
+            ) {
+                Ok(live) if live == remaining_expected => {}
+                Ok(_) => {
+                    stop_error = Some(LegacyResetError::DriftDetected);
+                    break;
+                }
+                Err(err) => {
+                    stop_error = Some(err);
+                    break;
+                }
             }
             if let Err(err) = validate_legacy_reset_dir_rel_path(dir_rel) {
                 stop_error = Some(err);
@@ -1016,7 +1272,9 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                         removed_this_dir = true;
                         Ok(())
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(IcloudError::Io {
+                        code: "legacy_file_missing_before_delete".to_string(),
+                    }),
                     Err(e) => Err(sanitize_io_error(&e)),
                 }
             });
@@ -1024,6 +1282,7 @@ pub fn execute_scoped_legacy_reset<B: IcloudSystemBackend>(
                 Ok(()) => {
                     if removed_this_dir {
                         removed_directories += 1;
+                        remaining_expected.remove(&format!("D:{dir_rel}"));
                     }
                 }
                 Err(err) => {
@@ -1560,5 +1819,216 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.error_code(), "account_mismatch");
         assert!(docs.join("books/late.epub").is_file());
+    }
+
+    #[test]
+    fn scan_and_execute_catch_mid_scan_drift_mid_delete_sibling_vanished_target_ds_store_account_swap_and_v2_placeholders()
+    {
+        let tmp = TempDir::new().unwrap();
+        let container_root = tmp.path().join("icloud-container");
+        let shared = SharedSimulatedIcloudContainer::new(container_root.clone()).unwrap();
+        let acct = SimulatedAccountToken::new("acct-drift", 1);
+        let backend = shared.device_backend(Some(acct.clone()));
+        let docs = container_root.join("Documents");
+        fs::create_dir_all(docs.join("books")).unwrap();
+        fs::create_dir_all(docs.join("logs")).unwrap();
+        fs::write(docs.join("books/01.epub"), b"one").unwrap();
+        fs::write(docs.join("books/02.epub"), b"two").unwrap();
+        fs::write(docs.join("books/03.epub"), b"three").unwrap();
+        fs::write(docs.join("logs/04.jsonl"), b"four").unwrap();
+
+        let resolved = make_resolved(&backend, true);
+        let cancel = AtomicBool::new(false);
+
+        // 1. Mid-scan drift: a new legacy file arrives while `scan_legacy_reset_inventory`
+        //    is hashing candidates -> post-hash membership verification MUST return DriftDetected!
+        let docs_scan = docs.clone();
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let scan_calls_c = Arc::clone(&scan_calls);
+        backend.set_account_token_hook(Some(Arc::new(move || {
+            // Calls 1 & 2 are pre-list & post-list; call 3 is inside the file hashing loop!
+            if scan_calls_c.fetch_add(1, Ordering::SeqCst) == 2 {
+                fs::write(docs_scan.join("logs/mid-scan.jsonl"), b"mid-scan").unwrap();
+            }
+        })));
+        let scan_err = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        backend.set_account_token_hook(None);
+        assert_eq!(scan_err, LegacyResetError::DriftDetected);
+        assert_eq!(scan_err.error_code(), "legacy_files_changed");
+        fs::remove_file(docs.join("logs/mid-scan.jsonl")).unwrap();
+
+        // 2. Mid-delete new sibling: while deleting file 1 of 4, a new legacy log file arrives ->
+        //    MUST stop immediately before deleting files 2, 3, 4 (all 3 reviewed files + new file
+        //    remain intact on disk) and report `legacy_files_changed`!
+        let inv = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(inv.total_files(), 4);
+
+        let docs_mid = docs.clone();
+        let injected_mid = Arc::new(AtomicBool::new(false));
+        let injected_mid_c = Arc::clone(&injected_mid);
+        backend.set_coord_write_hook(Some(Arc::new(move |_path| {
+            if !injected_mid_c.swap(true, Ordering::SeqCst) {
+                fs::write(docs_mid.join("logs/arrived-mid-delete.jsonl"), b"late").unwrap();
+            }
+            None
+        })));
+        let mid_outcome = execute_scoped_legacy_reset(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            &inv,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        backend.set_coord_write_hook(None);
+        match mid_outcome {
+            LegacyResetExecutionOutcome::Incomplete {
+                removed_files,
+                remaining_files,
+                error_code,
+                ..
+            } => {
+                assert_eq!(removed_files, 1);
+                assert_eq!(remaining_files, 4);
+                assert_eq!(error_code, "legacy_files_changed");
+            }
+            other => panic!("expected Incomplete on mid-delete sibling, got {other:?}"),
+        }
+        assert!(!docs.join("books/01.epub").exists());
+        assert!(docs.join("books/02.epub").is_file());
+        assert!(docs.join("books/03.epub").is_file());
+        assert!(docs.join("logs/04.jsonl").is_file());
+        assert!(docs.join("logs/arrived-mid-delete.jsonl").is_file());
+
+        // 3. Vanished target right before unlink -> MUST NOT silently succeed; reports
+        //    `Incomplete` with `error_code == "legacy_files_changed"`!
+        let inv_vanish = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let vanished = Arc::new(AtomicBool::new(false));
+        let vanished_c = Arc::clone(&vanished);
+        backend.set_coord_write_hook(Some(Arc::new(move |path| {
+            if !vanished_c.swap(true, Ordering::SeqCst) {
+                let _ = fs::remove_file(path);
+            }
+            None
+        })));
+        let vanish_outcome = execute_scoped_legacy_reset(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            &inv_vanish,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        backend.set_coord_write_hook(None);
+        match vanish_outcome {
+            LegacyResetExecutionOutcome::Incomplete {
+                removed_files,
+                remaining_files,
+                error_code,
+                ..
+            } => {
+                assert_eq!(removed_files, 0);
+                assert_eq!(remaining_files, 3);
+                assert_eq!(error_code, "legacy_files_changed");
+            }
+            other => panic!("expected Incomplete on vanished target, got {other:?}"),
+        }
+        assert!(docs.join("books/03.epub").is_file());
+
+        // 4. `.DS_Store` coordinated unlink checks live account inside `coordinate_write`!
+        fs::write(docs.join("books/.DS_Store"), b"finder").unwrap();
+        let inv_ds = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let backend_ds = Arc::clone(&backend);
+        backend.set_coord_write_hook(Some(Arc::new(move |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some(".DS_Store") {
+                backend_ds.set_account(Some(SimulatedAccountToken::new("acct-swapped", 2)));
+            }
+            None
+        })));
+        let ds_outcome = execute_scoped_legacy_reset(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            &inv_ds,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        backend.set_coord_write_hook(None);
+        match ds_outcome {
+            LegacyResetExecutionOutcome::Incomplete { error_code, .. } => {
+                assert_eq!(error_code, "account_mismatch");
+            }
+            other => panic!("expected Incomplete(account_mismatch) on .DS_Store swap, got {other:?}"),
+        }
+        assert!(
+            docs.join("books/.DS_Store").is_file(),
+            ".DS_Store MUST NOT be unlinked after account swap inside coordinate_write"
+        );
+        backend.set_account(Some(acct.clone()));
+
+        // 5. Evicted `.v2.icloud` and `v2/.libraries.icloud` placeholders fail closed!
+        fs::write(docs.join(".v2.icloud"), b"evicted-v2").unwrap();
+        let v2_ph_err = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(v2_ph_err, LegacyResetError::IncompleteDiscovery);
+        fs::remove_file(docs.join(".v2.icloud")).unwrap();
+
+        fs::create_dir_all(docs.join("v2")).unwrap();
+        fs::write(docs.join("v2/.libraries.icloud"), b"evicted-libs").unwrap();
+        let libs_ph_err = scan_legacy_reset_inventory(
+            backend.as_ref(),
+            &resolved,
+            &acct,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(libs_ph_err, LegacyResetError::IncompleteDiscovery);
     }
 }

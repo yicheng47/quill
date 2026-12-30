@@ -3077,4 +3077,136 @@ describe("LibrarySyncSettings", () => {
     expect(mocks.invoke).toHaveBeenCalledWith("library_sync_dismiss_legacy_reset");
     expect(container.querySelector('[data-testid="library-sync-legacy-reset-section"]')).toBeNull();
   });
+
+  it("#395: Frame 05 exposes Check again when up_to_date and directory-only reset remainders never fabricate 0 or 1 files", async () => {
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    // 1. Frame 05 with state === "up_to_date" exposes `Check again` -> invokes `library_sync_sync_now`.
+    let currentStatus: LibrarySyncStatusSnapshot = baseStatus({
+      state: "up_to_date",
+      connectedLibrary: {
+        lastVerifiedSyncAt: 1_700_000_000_000,
+        pendingUploads: 0,
+        pendingDownloads: 0,
+        pendingCoverDownloads: 0,
+        failedDownloads: [],
+        totalBooks: 4,
+        availableOfflineBooks: 4,
+      },
+      legacyReset: {
+        status: "verifying_upload",
+        uploadedBooks: 4,
+        totalBooks: 4,
+        totalFiles: 0,
+        bookFiles: 0,
+        coverFiles: 0,
+        recordFiles: 0,
+        unreadableFiles: 0,
+        deletedFiles: 0,
+        remainingFiles: 0,
+        remainingDirectories: 0,
+        errorCode: null,
+      },
+    });
+    let resolveConfirm: ((value: unknown) => void) | null = null;
+    mocks.invoke.mockImplementation(async (cmd) => {
+      if (cmd === "library_sync_get_status") return currentStatus;
+      if (cmd === "library_sync_sync_now") return currentStatus;
+      if (cmd === "library_sync_preview_legacy_reset") {
+        return {
+          resetHandle: "reset-folders-only",
+          totalFiles: 0,
+          bookFiles: 0,
+          coverFiles: 0,
+          recordFiles: 0,
+          unreadableFiles: 0,
+          legacyDirCount: 2,
+          localBooksCount: 4,
+          alreadyEmpty: false,
+        };
+      }
+      if (cmd === "library_sync_confirm_legacy_reset") {
+        return new Promise((resolve) => {
+          resolveConfirm = resolve;
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<LibrarySyncSettings initialStatus={currentStatus} />);
+    });
+    await flush();
+
+    const recheckBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-recheck-verifying-btn"]',
+    )!;
+    expect(recheckBtn).not.toBeNull();
+    await act(async () => {
+      recheckBtn.click();
+    });
+    await flush();
+    expect(mocks.invoke).toHaveBeenCalledWith("library_sync_sync_now");
+
+    // 2. Directory-only incomplete remainder (`remainingFiles === 0 && remainingDirectories === 2`):
+    //    Frame 11 -> Frame 07 -> Frame 10 never show "Delete all 0 files" or fabricate "1 file"!
+    currentStatus = {
+      ...currentStatus,
+      legacyReset: {
+        ...currentStatus.legacyReset!,
+        status: "incomplete",
+        totalFiles: 5,
+        deletedFiles: 5,
+        remainingFiles: 0,
+        remainingDirectories: 2,
+      },
+    };
+    await act(async () => {
+      root.render(<LibrarySyncSettings initialStatus={currentStatus} />);
+    });
+    await flush();
+
+    const incCard = container.querySelector('[data-testid="library-sync-legacy-reset-incomplete"]')!;
+    expect(incCard.textContent).toContain("empty folders remain");
+    expect(incCard.textContent).not.toContain("0 files remain");
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-review-reset-btn"]')!
+        .click();
+    });
+    await flush();
+
+    const dlg = document.querySelector('[data-testid="library-sync-legacy-reset-dialog"]')!;
+    expect(dlg.textContent).toContain("2 empty earlier folders");
+    expect(dlg.textContent).toContain("Remove earlier folders");
+    expect(dlg.textContent).not.toContain("Delete all 0 files");
+
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-testid="library-sync-confirm-reset-btn"]')!
+        .click();
+    });
+    await flush();
+
+    const delCard = container.querySelector('[data-testid="library-sync-legacy-reset-deleting"]')!;
+    expect(delCard.textContent).toContain("Quill is removing the remaining earlier folders");
+    expect(delCard.textContent).not.toContain("removing 1 earlier file");
+    expect(delCard.textContent).not.toContain("removing 0 earlier");
+    expect(delCard.textContent).not.toContain("removing 5 earlier");
+
+    await act(async () => {
+      resolveConfirm?.({
+        status: "completed",
+        totalFiles: 5,
+        deletedFiles: 5,
+        remainingFiles: 0,
+        localBooksCount: 4,
+        errorCode: null,
+      });
+    });
+    await flush();
+  });
 });
