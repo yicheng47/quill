@@ -250,7 +250,21 @@ describe("registerIpcHandlers platform and updater channels", () => {
             state: "disabled",
           }),
         )
-        .mockRejectedValueOnce(new Error("sync_error:pending_qualification")),
+        .mockRejectedValueOnce(new Error("sync_error:pending_qualification"))
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            resetHandle: "reset-1",
+            totalFiles: 8,
+            bookFiles: 2,
+            coverFiles: 2,
+            recordFiles: 4,
+            unreadableFiles: 3,
+            legacyDirCount: 4,
+            localBooksCount: 5,
+            alreadyEmpty: false,
+          }),
+        )
+        .mockRejectedValueOnce(new Error("sync_error:upload_not_verified")),
     } as never;
     registerIpcHandlers(core);
 
@@ -267,6 +281,26 @@ describe("registerIpcHandlers platform and updater channels", () => {
     await expect(invokeHandler({}, "library_sync_check_icloud", "{}")).resolves.toEqual({
       ok: false,
       error: "sync_error:pending_qualification",
+    });
+    await expect(invokeHandler({}, "library_sync_preview_legacy_reset", "{}")).resolves.toEqual({
+      ok: true,
+      data: {
+        resetHandle: "reset-1",
+        totalFiles: 8,
+        bookFiles: 2,
+        coverFiles: 2,
+        recordFiles: 4,
+        unreadableFiles: 3,
+        legacyDirCount: 4,
+        localBooksCount: 5,
+        alreadyEmpty: false,
+      },
+    });
+    await expect(
+      invokeHandler({}, "library_sync_confirm_legacy_reset", JSON.stringify({ resetHandle: "reset-1" })),
+    ).resolves.toEqual({
+      ok: false,
+      error: "sync_error:upload_not_verified",
     });
   });
 });

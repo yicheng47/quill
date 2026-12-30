@@ -1,6 +1,6 @@
 import { ButtonHTMLAttributes, forwardRef } from "react";
 
-type ButtonVariant = "primary" | "secondary" | "tonal" | "ghost" | "icon";
+type ButtonVariant = "primary" | "secondary" | "tonal" | "ghost" | "danger" | "icon";
 type ButtonSize = "sm" | "md" | "lg";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -19,6 +19,8 @@ const dawnVariantStyles: Record<ButtonVariant, string> = {
     "bg-accent-tint text-accent-on-tint font-semibold hover:bg-accent-tint-hover",
   ghost:
     "text-text-secondary font-medium hover:bg-border-subtle",
+  danger:
+    "bg-danger text-white font-semibold hover:bg-danger-hover active:bg-danger-hover disabled:bg-danger/45 disabled:text-white disabled:opacity-100",
   icon:
     "text-text-muted hover:bg-bg-input justify-center",
 };
@@ -32,6 +34,8 @@ const legacyVariantStyles: Record<ButtonVariant, string> = {
     "bg-accent-bg text-accent-text font-medium",
   ghost:
     "text-text-muted hover:bg-bg-input",
+  danger:
+    "bg-danger text-white hover:bg-danger-hover font-medium",
   icon:
     "text-text-muted hover:bg-bg-input justify-center",
 };

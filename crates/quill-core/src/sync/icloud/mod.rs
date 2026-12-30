@@ -32,11 +32,18 @@
 
 #[cfg(target_os = "macos")]
 pub mod native_macos;
+pub mod legacy_reset;
 pub mod read_only;
 pub mod simulated_backend;
 #[cfg(test)]
 mod tests;
 
+pub use legacy_reset::{
+    execute_scoped_legacy_reset, scan_legacy_reset_inventory, validate_legacy_reset_dir_rel_path,
+    validate_legacy_reset_file_rel_path, LegacyResetBindingGuard, LegacyResetError,
+    LegacyResetExecutionOutcome, LegacyResetFileCategory, LegacyResetFileEntry,
+    LegacyResetInventory, RequiredV2Presence,
+};
 pub use read_only::{
     ContainerDiscovery, IcloudLegacySource, ReadOnlyIcloudInspector, ReadOnlyIcloudProvider,
 };

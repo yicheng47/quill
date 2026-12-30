@@ -1260,7 +1260,7 @@ pub fn commit_recovery_with_account_switch<P: SyncObjectProvider>(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, NULL, ?13, ?13)",
             params![
                 run_id,
-                confirmation.request.scenario.as_str(),
+                confirmation.request.scenario.db_str(),
                 RecoveryRunPhase::DbCommitted.as_str(),
                 journal.provider,
                 journal.account_id,
@@ -3140,9 +3140,21 @@ pub fn load_recovery_runs(db: &Db) -> RecoveryResult<Vec<RecoveryRunRecord>> {
         updated_at,
     ) in rows
     {
+        let mut scenario = RecoveryScenario::parse(&scenario_raw)?;
+        if scenario == RecoveryScenario::EmptyDestination {
+            if let Ok(run_abs_dir) = validate_contained_run_dir(&db.data_dir, &run_id) {
+                if let Ok(journal) = read_journal(&run_abs_dir) {
+                    if journal.run_id == run_id
+                        && journal.scenario == RecoveryScenario::FreshStartFromMac
+                    {
+                        scenario = RecoveryScenario::FreshStartFromMac;
+                    }
+                }
+            }
+        }
         out.push(RecoveryRunRecord {
             run_id,
-            scenario: RecoveryScenario::parse(&scenario_raw)?,
+            scenario,
             phase: RecoveryRunPhase::parse(&phase_raw)?,
             provider,
             account_id,
@@ -5256,7 +5268,7 @@ fn verify_remote_safe_before_publish<P: SyncObjectProvider>(
         }
     }
 
-    if (scenario == RecoveryScenario::EmptyDestination
+    if (scenario.is_empty_v2_start()
         || (scenario == RecoveryScenario::LegacyMigrateToV2
             && expected_remote_writers_at_preview == Some(false)))
         && !already_attempted_publish
@@ -5302,7 +5314,7 @@ fn verify_remote_safe_before_publish<P: SyncObjectProvider>(
     // Never publish a fresh library or fresh legacy migration baseline into a
     // destination that already holds unverified/partial remote files or
     // placeholders without a verified writer or baseline.
-    if (scenario == RecoveryScenario::EmptyDestination
+    if (scenario.is_empty_v2_start()
         || (scenario == RecoveryScenario::LegacyMigrateToV2
             && will_publish_new_baseline
             && expected_remote_writers_at_preview == Some(false)))

@@ -587,8 +587,15 @@ async fn m6_normal_build_v14_upgrade_offline_zero_outbox_and_no_provider_traffic
     for (cmd, args) in [
         ("library_sync_check_icloud", "{}"),
         ("library_sync_preview", r#"{"scenario":"empty_destination"}"#),
+        ("library_sync_preview", r#"{"scenario":"fresh_start_from_mac"}"#),
         ("library_sync_sync_now", "{}"),
         ("library_sync_disconnect", "{}"),
+        ("library_sync_preview_legacy_reset", "{}"),
+        (
+            "library_sync_confirm_legacy_reset",
+            r#"{"resetHandle":"reset-1"}"#,
+        ),
+        ("library_sync_dismiss_legacy_reset", "{}"),
     ] {
         let err = dispatch(Arc::clone(&core1), cmd, args)
             .await

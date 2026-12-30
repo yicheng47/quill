@@ -23,7 +23,16 @@ export type SyncPreviewScenario =
   | "empty_destination"
   | "join_existing_v2"
   | "legacy_local_copy_back"
-  | "legacy_migrate_to_v2";
+  | "legacy_migrate_to_v2"
+  | "fresh_start_from_mac";
+
+export type LegacyResetStatus =
+  | "verifying_upload"
+  | "available"
+  | "changed"
+  | "deleting"
+  | "incomplete"
+  | "completed";
 
 export type ConflictChoice =
   | "keep_remote_or_baseline"
@@ -87,6 +96,42 @@ export interface LocalRecoverySummary {
   lastCompletedRecovery: CompletedRecoverySummary | null;
 }
 
+export interface LegacyResetSummary {
+  status: LegacyResetStatus | string;
+  uploadedBooks: number;
+  totalBooks: number;
+  totalFiles: number;
+  bookFiles: number;
+  coverFiles: number;
+  recordFiles: number;
+  unreadableFiles: number;
+  deletedFiles: number;
+  remainingFiles: number;
+  remainingDirectories?: number;
+  errorCode: string | null;
+}
+
+export interface LegacyResetPreviewView {
+  resetHandle: string;
+  totalFiles: number;
+  bookFiles: number;
+  coverFiles: number;
+  recordFiles: number;
+  unreadableFiles: number;
+  legacyDirCount: number;
+  localBooksCount: number;
+  alreadyEmpty: boolean;
+}
+
+export interface LegacyResetConfirmResult {
+  status: "completed" | "changed" | "incomplete" | string;
+  totalFiles: number;
+  deletedFiles: number;
+  remainingFiles: number;
+  localBooksCount: number;
+  errorCode: string | null;
+}
+
 export interface LibrarySyncStatusSnapshot {
   platformSupported: boolean;
   controlsEnabled: boolean;
@@ -95,6 +140,7 @@ export interface LibrarySyncStatusSnapshot {
   connectedLibrary: ConnectedLibrarySummary | null;
   pausedAccountInfo: PausedAccountSummary | null;
   recovery: LocalRecoverySummary;
+  legacyReset?: LegacyResetSummary | null;
   errorCode: string | null;
   disclosureId: string;
 }
@@ -112,6 +158,8 @@ export interface PreviewCountsView {
   conflictsRequiringDecision: number;
   staleDeletedBooksSuppressed: number;
   provenLocalUnpublishedEdits: number;
+  localHighlights?: number;
+  localNotes?: number;
 }
 
 export interface MissingOriginalItem {
@@ -172,6 +220,7 @@ export interface CheckIcloudResult {
   hasLegacyFiles: boolean;
   legacyBookCount: number;
   missingLocalBookCount: number;
+  canStartFresh?: boolean;
   preview: SyncPreviewView | null;
 }
 
@@ -299,6 +348,28 @@ export function rollbackLibrarySyncRecovery(runId: string): Promise<RecoveryActi
 
 export function cancelLibrarySyncRecovery(runId: string): Promise<RecoveryActionResult> {
   return invoke<RecoveryActionResult>("library_sync_cancel_recovery", { runId });
+}
+
+export function previewLegacyLibraryReset(): Promise<LegacyResetPreviewView> {
+  return invoke<LegacyResetPreviewView>("library_sync_preview_legacy_reset");
+}
+
+export function cancelLegacyLibraryResetPreview(resetHandle?: string): Promise<void> {
+  return invoke<void>("library_sync_cancel_legacy_reset", {
+    resetHandle: resetHandle ?? null,
+  });
+}
+
+export function confirmLegacyLibraryReset(
+  resetHandle: string,
+): Promise<LegacyResetConfirmResult> {
+  return invoke<LegacyResetConfirmResult>("library_sync_confirm_legacy_reset", {
+    resetHandle,
+  });
+}
+
+export function dismissLegacyLibraryReset(): Promise<LibrarySyncStatusSnapshot> {
+  return invoke<LibrarySyncStatusSnapshot>("library_sync_dismiss_legacy_reset");
 }
 
 export function onLibrarySyncStatusChanged(

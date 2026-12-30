@@ -233,22 +233,37 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
         let mut has_legacy_files = false;
 
         for entry in &docs_listing.entries {
-            if entry.is_directory {
-                continue;
-            }
             let Some(doc_rel) = strip_documents_prefix(&entry.relative_path) else {
                 continue;
             };
-            if doc_rel == "v2" || doc_rel.starts_with("v2/") {
+            let logical_rel = normalize_placeholder_relative_path(doc_rel);
+            if logical_rel == "v2" || logical_rel.starts_with("v2/") {
+                if matches!(logical_rel.as_str(), "v2" | "v2/libraries")
+                    && (entry.is_symlink || entry.is_placeholder || doc_rel != logical_rel)
+                {
+                    listing_complete = false;
+                }
+                continue;
+            }
+            if entry.is_directory {
+                if entry.is_symlink
+                    && matches!(doc_rel, "books" | "covers" | "logs" | "devices")
+                {
+                    listing_complete = false;
+                }
                 continue;
             }
             if entry.is_symlink {
                 listing_complete = false;
                 continue;
             }
-            let logical_rel = normalize_placeholder_relative_path(doc_rel);
             let parts: Vec<&str> = logical_rel.split('/').collect();
             match parts.as_slice() {
+                ["books"] | ["covers"] | ["logs"] | ["devices"]
+                    if entry.is_placeholder || doc_rel.starts_with('.') =>
+                {
+                    listing_complete = false;
+                }
                 ["books", name] if !name.is_empty() && !name.starts_with('.') => {
                     has_legacy_files = true;
                     legacy_books.insert(canonical_rel_path_key(&logical_rel));
@@ -262,24 +277,21 @@ impl<B: IcloudSystemBackend> ReadOnlyIcloudInspector<B> {
                         legacy_has_placeholders = true;
                     }
                 }
-                ["logs", name]
-                    if (name.ends_with(".snapshot.json") || name.ends_with(".jsonl"))
-                        && !name.starts_with('.') =>
-                {
+                ["logs", name] if !name.is_empty() && !name.starts_with('.') => {
                     has_legacy_files = true;
                     legacy_metadata.insert(canonical_rel_path_key(&logical_rel));
                     if entry.is_placeholder {
                         legacy_has_placeholders = true;
                     }
                 }
-                ["devices", name] if name.ends_with(".json") && !name.starts_with('.') => {
+                ["devices", name] if !name.is_empty() && !name.starts_with('.') => {
                     has_legacy_files = true;
                     legacy_metadata.insert(canonical_rel_path_key(&logical_rel));
                     if entry.is_placeholder {
                         legacy_has_placeholders = true;
                     }
                 }
-                ["quill.db"] | ["quill.db-wal"] => {
+                ["quill.db"] | ["quill.db-wal"] | ["quill.db-shm"] | ["quill.db-journal"] => {
                     has_legacy_files = true;
                     legacy_metadata.insert(logical_rel);
                     if entry.is_placeholder {
@@ -1931,7 +1943,7 @@ fn insert_legacy_asset_entry(
     }
 }
 
-fn strip_container_prefix<'a>(
+pub(super) fn strip_container_prefix<'a>(
     container_root: &'a Path,
     canonical_container_root: &'a Path,
     target: &'a Path,
@@ -1945,7 +1957,7 @@ fn strip_container_prefix<'a>(
     Err(IcloudError::PathAliasingRejected)
 }
 
-fn verify_no_symlinks_under_root(
+pub(super) fn verify_no_symlinks_under_root(
     container_root: &Path,
     canonical_container_root: &Path,
     target: &Path,

@@ -40,8 +40,8 @@ use crate::sync::icloud::{
 };
 use crate::sync::publish::{
     disconnect_destination, disconnect_paused_destination, load_destination,
-    pause_binding_for_account_change, BindingToken, DestinationStatus, DurablePublishError,
-    PublishCycleOutcome, PublicationRuntimeMode, SyncObjectProvider,
+    pause_binding_for_account_change, BindingToken, DestinationKey, DestinationStatus,
+    DurablePublishError, PublishCycleOutcome, PublicationRuntimeMode, SyncObjectProvider,
 };
 use crate::sync::reconcile::{
     reconcile, AffectedIds, ReconcileError, ReconcileOptions, ReconcileReport, ReconcileTrigger,
@@ -474,6 +474,8 @@ enum RuntimeSlot {
     },
 }
 
+type VerifiedPassHook = Arc<dyn Fn(&DestinationKey, &AtomicBool) + Send + Sync>;
+
 /// Single controlled background sync worker owned by `Core`.
 pub struct SyncWorker {
     db: Db,
@@ -486,6 +488,7 @@ pub struct SyncWorker {
     last_report: Arc<Mutex<Option<ReconcileReport>>>,
     pending_disconnect_token: Mutex<Option<BindingToken>>,
     lingering_exits: Mutex<Vec<ExitSignal>>,
+    on_verified_pass: Mutex<Option<VerifiedPassHook>>,
     runtime: Mutex<RuntimeSlot>,
 }
 
@@ -509,8 +512,18 @@ impl SyncWorker {
             last_report: Arc::new(Mutex::new(None)),
             pending_disconnect_token: Mutex::new(None),
             lingering_exits: Mutex::new(Vec::new()),
+            on_verified_pass: Mutex::new(None),
             runtime: Mutex::new(RuntimeSlot::Idle),
         })
+    }
+
+    /// Register an optional lightweight callback invoked after a verified
+    /// reconciliation pass completes (before emitting status changed).
+    pub fn set_on_verified_pass(&self, hook: Option<VerifiedPassHook>) {
+        *self
+            .on_verified_pass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     pub fn has_lingering_runtime(&self) -> bool {
@@ -567,6 +580,48 @@ impl SyncWorker {
             *self.runtime.lock().unwrap_or_else(|e| e.into_inner()),
             RuntimeSlot::Active(_)
         )
+    }
+
+    /// Snapshot the active worker `session_gen` when attached to the exact
+    /// `(dest, binding_epoch)` and neither paused nor aborted.
+    pub fn active_binding_session_gen(
+        &self,
+        dest: &DestinationKey,
+        binding_epoch: u64,
+    ) -> Option<u64> {
+        let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let RuntimeSlot::Active(ref rt) = *rt_guard else {
+            return None;
+        };
+        if rt.token.destination != *dest
+            || rt.token.binding_epoch != binding_epoch
+            || rt.session_aborted.load(Ordering::Acquire)
+            || rt.stop_flag.load(Ordering::Acquire)
+            || self.session_counter.load(Ordering::Acquire) != rt.session_gen
+        {
+            return None;
+        }
+        let sig = self.signals.0.lock().unwrap_or_else(|e| e.into_inner());
+        if sig.paused_for_account || sig.stop_requested {
+            return None;
+        }
+        Some(rt.session_gen)
+    }
+
+    /// True when the worker is paused for an account sign-out or mismatch.
+    pub fn is_paused_for_account(&self) -> bool {
+        self.signals
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused_for_account
+    }
+
+    /// Fast check that a snapshotted `session_gen` has not been invalidated by
+    /// an account change, pause, disconnect, or shutdown.
+    pub fn is_session_gen_still_valid(&self, expected_session_gen: u64) -> bool {
+        self.session_counter.load(Ordering::Acquire) == expected_session_gen
+            && !self.is_paused_for_account()
     }
 
     #[cfg(test)]
@@ -2172,6 +2227,16 @@ impl SyncWorker {
                     && !session_aborted.load(Ordering::Acquire)
                     && self.is_binding_still_active(token)
                 {
+                    if verified_complete {
+                        let hook = self
+                            .on_verified_pass
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook(&token.destination, stop_flag);
+                        }
+                    }
                     self.emit_redacted_status(&snapshot);
                 }
                 (true, placeholder_recheck_after)

@@ -546,6 +546,19 @@ struct LibrarySyncRunIdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LibrarySyncCancelLegacyResetArgs {
+    #[serde(default)]
+    reset_handle: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySyncConfirmLegacyResetArgs {
+    reset_handle: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SyncBookIdsArgs {
     book_ids: Vec<String>,
 }
@@ -1162,6 +1175,24 @@ command_table! {
             run_blocking(core, move |c| {
                 commands::sync::library_sync_cancel_recovery(c, a.run_id)
             })
+        },
+        "library_sync_preview_legacy_reset" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_preview_legacy_reset)
+        },
+        "library_sync_cancel_legacy_reset" => |core, args| {
+            let a: LibrarySyncCancelLegacyResetArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_cancel_legacy_reset(c, a.reset_handle)
+            })
+        },
+        "library_sync_confirm_legacy_reset" => |core, args| {
+            let a: LibrarySyncConfirmLegacyResetArgs = parse_args(args)?;
+            run_blocking(core, move |c| {
+                commands::sync::library_sync_confirm_legacy_reset(c, a.reset_handle)
+            })
+        },
+        "library_sync_dismiss_legacy_reset" => |core, _args| {
+            run_blocking(core, commands::sync::library_sync_dismiss_legacy_reset)
         },
 
         // Reader positions, conflicting edits, survival & availability (#370 M5c)
@@ -2355,7 +2386,7 @@ mod tests {
             CORE_COMMAND_NAMES.len(),
             "duplicate entries in CORE_COMMAND_NAMES"
         );
-        assert_eq!(CORE_COMMAND_NAMES.len(), 102);
+        assert_eq!(CORE_COMMAND_NAMES.len(), 106);
 
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
