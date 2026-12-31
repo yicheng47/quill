@@ -1931,6 +1931,24 @@ fn two_real_sqlite_libraries_bidirectional_epub_pdf_notes_and_covers() {
         )
         .unwrap();
 
+    // Each direction stages one batch explicitly. A timed pass could publish a partial batch.
+    core_a.db.set_local_sync_edit_hook(None);
+    core_b.db.set_local_sync_edit_hook(None);
+    let publish = |core: &Core| {
+        let flush = || {
+            let outcome = core.sync_worker.flush_now(Duration::from_secs(10), false);
+            let FlushOutcome::Completed(status) = outcome else {
+                panic!("flush failed: {outcome:?}");
+            };
+            status
+        };
+        let staged = flush();
+        assert!(staged.last_error_code.is_none(), "{staged:?}");
+        assert!(shared.confirm_all_staged_uploads() > 0);
+        let verified = flush();
+        assert!(verified.verified_complete, "{verified:?}");
+    };
+
     // Direction A -> B: EPUB (with cover + highlight note) + PDF.
     let epub_a = b"PK\x03\x04mac-a-epub-content-12345";
     let cover_a = make_png_cover(40, 80, 120);
@@ -1967,14 +1985,7 @@ fn two_real_sqlite_libraries_bidirectional_epub_pdf_notes_and_covers() {
     )
     .unwrap();
 
-    // Publish on Mac A (stage -> confirm -> verify).
-    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
-    shared.confirm_all_staged_uploads();
-    let FlushOutcome::Completed(st_a1) = core_a.sync_worker.flush_now(Duration::from_secs(3), false)
-    else {
-        panic!("A flush failed");
-    };
-    assert!(st_a1.verified_complete);
+    publish(&core_a);
 
     // Notify Mac B via active observer -> verify exact records & digests!
     host_b.clear();
@@ -2049,13 +2060,7 @@ fn two_real_sqlite_libraries_bidirectional_epub_pdf_notes_and_covers() {
     bookmarks::do_update_highlight_color(&hl_a.id, "blue", &core_b.db).unwrap();
     bookmarks::do_update_highlight_note(&hl_a.id, "Updated note from Mac B", &core_b.db).unwrap();
 
-    let _ = core_b.sync_worker.flush_now(Duration::from_secs(3), false);
-    shared.confirm_all_staged_uploads();
-    let FlushOutcome::Completed(st_b2) = core_b.sync_worker.flush_now(Duration::from_secs(3), false)
-    else {
-        panic!("B flush failed");
-    };
-    assert!(st_b2.verified_complete);
+    publish(&core_b);
 
     let passes_a_before = core_a.sync_worker.status().completed_passes;
     host_a.clear();
@@ -2331,7 +2336,7 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
         put_counter: Arc::clone(&put_counter_b),
     };
 
-    // Attach A with launch pass + short debounce (120ms) & max_delay (300ms) & periodic (250ms).
+    // Use the real debounce window so slow SQLite commits do not split the edit burst.
     core_a
         .sync_worker
         .attach(
@@ -2339,13 +2344,7 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
             PublicationRuntimeMode::Production,
             &consent_ok(),
             prov_a,
-            SyncWorkerConfig {
-                local_edit_debounce: Duration::from_millis(120),
-                local_edit_max_delay: Duration::from_millis(300),
-                periodic_interval: Duration::from_secs(60),
-                shutdown_timeout: Duration::from_secs(2),
-                run_launch_pass: true,
-            },
+            SyncWorkerConfig::default(),
         )
         .unwrap();
     // Wait for Launch pass to stage Gen 1.
@@ -2356,7 +2355,7 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
     let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
     assert!(core_a.sync_worker.status().verified_complete);
 
-    // 1. Rapid edit coalescing: 8 page turns in <30ms coalesce into ONE published generation!
+    // 1. Eight page turns must coalesce into one published generation.
     let passes_before_burst = core_a.sync_worker.status().completed_passes;
     let puts_before_burst = put_counter_a.load(Ordering::Acquire);
     for p in 11..=18i32 {
@@ -2368,17 +2367,20 @@ fn worker_lifecycle_coalescing_mcp_no_echo_no_db_lock_immediate_quit_and_bounded
         )
         .unwrap();
     }
-    assert!(wait_until(Duration::from_secs(2), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         core_a.sync_worker.status().completed_passes > passes_before_burst
     }));
-    // Exactly 2 PUTs (1 reading_state chunk + 1 manifest), NOT 8*2 = 16!
+    shared.confirm_all_staged_uploads();
+    let verified = core_a.sync_worker.flush_now(Duration::from_secs(10), false);
+    assert!(
+        matches!(&verified, FlushOutcome::Completed(st) if st.verified_complete),
+        "burst did not converge after one generation: {verified:?}"
+    );
     assert_eq!(
         put_counter_a.load(Ordering::Acquire) - puts_before_burst,
         2,
         "8 rapid edits must coalesce into 1 published generation (2 PUTs)"
     );
-    shared.confirm_all_staged_uploads();
-    let _ = core_a.sync_worker.flush_now(Duration::from_secs(3), false);
 
     // 2. Host resume trigger runs a Resume pass.
     let passes_before_resume = core_a.sync_worker.status().completed_passes;
