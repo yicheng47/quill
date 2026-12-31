@@ -388,8 +388,7 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // One-pane legacy mode auto-previews Merge first; switching to Copy to this Mac only
-    // re-previews using the saved inspectionHandle without upload disclosure.
+    expect(mocks.invoke).not.toHaveBeenCalledWith("library_sync_preview", expect.anything());
     expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
     const copyRadio = container.querySelector<HTMLButtonElement>(
       '[data-testid="library-sync-choose-copy-btn"]',
@@ -1903,7 +1902,6 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // 1. Check iCloud -> immediately lands in one-pane legacy view defaulted to Merge & turn on iCloud Sync!
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
     });
@@ -1915,6 +1913,10 @@ describe("LibrarySyncSettings", () => {
     const copyRadio = container.querySelector<HTMLButtonElement>(
       '[data-testid="library-sync-choose-copy-btn"]',
     )!;
+    await act(async () => {
+      migrateRadio.click();
+    });
+    await flush();
     expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
     expect(copyRadio.getAttribute("aria-checked")).toBe("false");
 
@@ -2217,7 +2219,7 @@ describe("LibrarySyncSettings", () => {
     expect(confirmSwitch.disabled).toBe(true);
   });
 
-  it("keeps legacy mode selector usable when default Merge preview fails with remote_library_missing, supports Retry and Copy with null disclosure, and enforces account/cancel guards", async () => {
+  it("keeps legacy mode selector usable when the Merge preview fails with remote_library_missing, supports Retry and Copy with null disclosure, and enforces account/cancel guards", async () => {
     let migrateAttempts = 0;
     let failCopyWithAccountMismatch = false;
     mocks.invoke.mockImplementation(async (cmd, args) => {
@@ -2274,13 +2276,16 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // 1. Check iCloud -> default Merge fails with remote_library_missing,
-    // but legacy mode selector stays mounted & usable with no confirmable preview or disclosure.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
     });
     await flush();
 
+    expect(migrateAttempts).toBe(0);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="library-sync-choose-migrate-btn"]')!.click();
+    });
+    await flush();
     expect(migrateAttempts).toBe(1);
     expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).not.toBeNull();
     const previewErr = container.querySelector('[data-testid="library-sync-legacy-preview-error"]')!;
@@ -2356,7 +2361,7 @@ describe("LibrarySyncSettings", () => {
       "Apple Account changed",
     );
 
-    // 5. Cancel guard: cancelling from a rejected Merge exits cleanly back to idle.
+    // Cancel before selecting a mode.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
     });
@@ -2371,6 +2376,7 @@ describe("LibrarySyncSettings", () => {
     await flush();
     expect(container.querySelector('[data-testid="library-sync-choose-mode"]')).toBeNull();
     expect(container.querySelector('[data-testid="library-sync-off"]')).not.toBeNull();
+    expect(migrateAttempts).toBe(2);
   });
 
   it("keeps keyboard focus on the newly checked legacy mode radio across deferred previews and guards repeated requests in both arrow directions", async () => {
@@ -2405,13 +2411,31 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // Open one-pane legacy selector and resolve the initial Merge preview.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
     });
     await flush();
+    const migrateRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-migrate-btn"]',
+    )!;
+    const copyRadio = container.querySelector<HTMLButtonElement>(
+      '[data-testid="library-sync-choose-copy-btn"]',
+    )!;
+    expect(migrateRadio.tabIndex).toBe(0);
+    expect(copyRadio.tabIndex).toBe(-1);
+    expect(migrateRadio.getAttribute("aria-checked")).toBe("false");
+    expect(copyRadio.getAttribute("aria-checked")).toBe("false");
+    migrateRadio.focus();
+    expect(pendingPreviews).toHaveLength(0);
+    expect(container.querySelector('[data-testid="library-sync-legacy-preview-loading"]')).toBeNull();
+    expect(container.querySelector('[data-testid="library-sync-confirm-btn"]')).toBeNull();
+
+    await act(async () => {
+      migrateRadio.click();
+    });
     expect(pendingPreviews).toHaveLength(1);
     expect(pendingPreviews[0].scenario).toBe("legacy_migrate_to_v2");
+    expect(container.querySelector('[data-testid="library-sync-legacy-preview-loading"]')).not.toBeNull();
 
     await act(async () => {
       pendingPreviews[0].resolve(
@@ -2423,17 +2447,6 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    const migrateRadio = container.querySelector<HTMLButtonElement>(
-      '[data-testid="library-sync-choose-migrate-btn"]',
-    )!;
-    const copyRadio = container.querySelector<HTMLButtonElement>(
-      '[data-testid="library-sync-choose-copy-btn"]',
-    )!;
-
-    // Focus Merge radio and press ArrowDown -> moves focus immediately to Copy and starts deferred Copy preview.
-    await act(async () => {
-      migrateRadio.focus();
-    });
     expect(document.activeElement).toBe(migrateRadio);
 
     await act(async () => {
@@ -2662,7 +2675,6 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
-    // Check iCloud -> 3 radio cards shown with Merge initially selected even though Merge is blocked.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-testid="library-sync-check-btn"]')!.click();
     });
@@ -2677,9 +2689,11 @@ describe("LibrarySyncSettings", () => {
     const freshRadio = container.querySelector<HTMLButtonElement>(
       '[data-testid="library-sync-choose-fresh-btn"]',
     )!;
-    expect(migrateRadio.getAttribute("aria-checked")).toBe("true");
-    expect(copyRadio).not.toBeNull();
-    expect(freshRadio).not.toBeNull();
+    for (const radio of [migrateRadio, copyRadio, freshRadio]) {
+      expect(radio.getAttribute("aria-checked")).toBe("false");
+      expect(radio.hasAttribute("aria-disabled")).toBe(false);
+    }
+    expect(mocks.invoke).not.toHaveBeenCalledWith("library_sync_preview", expect.anything());
 
     // ArrowUp from Merge wraps to Start fresh from this Mac!
     await act(async () => {
@@ -2688,6 +2702,12 @@ describe("LibrarySyncSettings", () => {
     });
     await flush();
 
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "library_sync_preview")).toEqual([
+      ["library_sync_preview", expect.objectContaining({
+        scenario: "fresh_start_from_mac",
+        inspectionHandle: "insp-395-1",
+      })],
+    ]);
     expect(freshRadio.getAttribute("aria-checked")).toBe("true");
     const verifiedCard = container.querySelector('[data-testid="library-sync-fresh-verified-card"]')!;
     expect(verifiedCard).not.toBeNull();

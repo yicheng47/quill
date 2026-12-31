@@ -69,6 +69,7 @@ type LegacyRecoveryMode =
   | "legacy_migrate_to_v2"
   | "legacy_local_copy_back"
   | "fresh_start_from_mac";
+type LegacyChoice = { check: CheckIcloudResult; selectedMode?: LegacyRecoveryMode };
 type CheckMode = "auto" | "recovery_only" | "account_switch";
 
 interface LibrarySyncSettingsProps {
@@ -93,10 +94,7 @@ type FlowStage =
       accountSwitchApproved: boolean;
       staleReason: boolean;
       checkMode: CheckMode;
-      legacyChoice: {
-        check: CheckIcloudResult;
-        selectedMode: LegacyRecoveryMode;
-      } | null;
+      legacyChoice: LegacyChoice | null;
     };
 
 type ConfirmModalKind =
@@ -726,7 +724,7 @@ export default function LibrarySyncSettings({
       inspectionHandle: string | null,
       accountSwitchApproved: boolean,
       checkMode: CheckMode,
-      legacyChoice: { check: CheckIcloudResult; selectedMode: LegacyRecoveryMode } | null,
+      legacyChoice: LegacyChoice | null,
     ) => {
       setDecisions({});
       setDisclosureChecked(false);
@@ -753,7 +751,7 @@ export default function LibrarySyncSettings({
       opts?: {
         preferredLegacyMode?: LegacyRecoveryMode;
         materializeEvicted?: boolean;
-        keepLegacyShell?: { check: CheckIcloudResult; selectedMode: LegacyRecoveryMode };
+        keepLegacyShell?: LegacyChoice;
       },
     ) => {
       const seq = ++checkSeqRef.current;
@@ -790,13 +788,12 @@ export default function LibrarySyncSettings({
         });
         if (checkSeqRef.current !== seq) return;
         if (res.outcome === "choose_recovery_mode") {
-          const selectedMode: LegacyRecoveryMode =
-            opts?.preferredLegacyMode ?? "legacy_migrate_to_v2";
+          const selectedMode = opts?.preferredLegacyMode;
           const nextLegacyChoice = { check: res, selectedMode };
           setStage({
             kind: "preview",
             preview: null,
-            loadingPreview: true,
+            loadingPreview: !!selectedMode,
             previewError: null,
             inspectionHandle: res.inspectionHandle,
             accountSwitchApproved: switchApproved,
@@ -804,6 +801,8 @@ export default function LibrarySyncSettings({
             checkMode: mode,
             legacyChoice: nextLegacyChoice,
           });
+          if (!selectedMode) return;
+
           try {
             const preview = await previewLibrarySync({
               scenario: selectedMode,
@@ -941,7 +940,7 @@ export default function LibrarySyncSettings({
       accountSwitchApproved?: boolean;
       materializeEvicted?: boolean;
       checkMode?: CheckMode;
-      legacyChoice?: { check: CheckIcloudResult; selectedMode: LegacyRecoveryMode } | null;
+      legacyChoice?: LegacyChoice | null;
       allowStaleFallback?: boolean;
     }) => {
       const seq = ++checkSeqRef.current;
@@ -1639,6 +1638,8 @@ export default function LibrarySyncSettings({
       time: formatVerifiedTimestamp(ts, t("settings.librarySync.activity.notYetVerified")),
     });
   }, [status, t]);
+
+  const selectedLegacyMode = stage.kind === "preview" ? stage.legacyChoice?.selectedMode : undefined;
 
   const handleLegacyRadioKeyDown = (
     e: React.KeyboardEvent,
@@ -2407,7 +2408,8 @@ export default function LibrarySyncSettings({
                     ]
                   : []),
               ] as const).map((option) => {
-                const selected = stage.legacyChoice?.selectedMode === option.mode;
+                const selected = selectedLegacyMode === option.mode;
+                const tabStop = selectedLegacyMode ?? "legacy_migrate_to_v2";
                 const busy = stage.loadingPreview || submitting;
                 return (
                   <button
@@ -2419,7 +2421,7 @@ export default function LibrarySyncSettings({
                     role="radio"
                     aria-checked={selected}
                     aria-disabled={busy || undefined}
-                    tabIndex={selected ? 0 : -1}
+                    tabIndex={option.mode === tabStop ? 0 : -1}
                     data-testid={option.testId}
                     onMouseDown={(e) => {
                       if (busy) e.preventDefault();
@@ -2485,7 +2487,7 @@ export default function LibrarySyncSettings({
           )}
 
           {/* Inline Legacy Preview Error State (keeps mode selector usable) */}
-          {!stage.loadingPreview && !stage.preview && stage.previewError && stage.legacyChoice && (
+          {!stage.loadingPreview && !stage.preview && stage.previewError && selectedLegacyMode && (
             <div
               role="alert"
               data-testid="library-sync-legacy-preview-error"
@@ -2507,7 +2509,7 @@ export default function LibrarySyncSettings({
                 size="sm"
                 data-testid="library-sync-legacy-preview-retry-btn"
                 disabled={submitting}
-                onClick={() => handleSwitchLegacyMode(stage.legacyChoice!.selectedMode)}
+                onClick={() => handleSwitchLegacyMode(selectedLegacyMode)}
               >
                 <RefreshCw size={13.5} />
                 <span>{t("settings.librarySync.actions.retry")}</span>
@@ -3253,7 +3255,7 @@ export default function LibrarySyncSettings({
                 <RefreshCw size={13.5} />
                 <span>{t("settings.librarySync.actions.checkAgain")}</span>
               </Button>
-            ) : (
+            ) : (stage.preview || selectedLegacyMode) && (
               <Button
                 variant="primary"
                 size="sm"

@@ -12,7 +12,7 @@ Jason approved option 1A and a full legacy reset on 2026-12-30. The design lives
 
 | Frame | Behavior |
 |---|---|
-| 1A `EWlae` | Offer **Start fresh from this Mac** as a third choice alongside Merge and Copy, including when recovery is blocked. Keep Merge selected initially. Omit alternative 1B. |
+| 1A `EWlae` | Offer **Start fresh from this Mac** as a third choice alongside Merge and Copy, including when recovery is blocked. Mark Merge as recommended. Leave all options unselected until the reader chooses one, then preview only that option. Omit alternative 1B. |
 | 02 `j5b9I`, 03 `rHzpO` | Verify local originals independently. Show local counts, identify missing local books and block an empty or incomplete library. Switching mode or refreshing clears earlier choices and consent. Keep the canonical upload disclosure unchecked. |
 | 04 `LXUsf`, 05 `Nahmf` | Explain that earlier iCloud-only data will be left out. Require explicit upload confirmation. Show verification in progress. Preserve both copies during setup, cancellation and retry. |
 | 06 `heM6q`, 07 `OKt5c` | Once the new upload is verified, the originating Mac offers **Review reset**. Show the full scope including unreadable files, warn about irreversible loss across devices and ask the reader to quit older clients. Focus Cancel. The destructive action names the total file count. Cancel preserves the earlier library and leaves new sync running. |
