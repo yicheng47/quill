@@ -7,6 +7,7 @@ use crate::error::AppResult;
 const MAX_LOG_FILE_SIZE: u64 = 10 * 1024 * 1024;
 const KEEP_ROTATED_COUNT: usize = 3;
 const LOG_FILE_STEM: &str = "quill";
+const ROTATION_TIMESTAMP: &str = "%Y-%m-%d_%H-%M-%S";
 
 /// Resolve the log level filter, honoring `RUST_LOG` over the build default.
 /// Plain `LevelFilter` only — unparseable values fall back to `default`.
@@ -123,25 +124,22 @@ impl RotatingFile {
     }
 
     fn remove_old_files(&self, keep_count: usize) -> std::io::Result<()> {
-        let active_name = format!("{}.log", self.file_name);
+        let prefix = format!("{}_", self.file_name);
         let mut files = fs::read_dir(&self.dir)?
             .filter_map(|entry| {
                 let entry = entry.ok()?;
-                let path = entry.path();
-                let old_file_name = path.file_name()?.to_string_lossy().into_owned();
-                if old_file_name.starts_with(&self.file_name) && old_file_name != active_name {
-                    let date = old_file_name
-                        .strip_prefix(&self.file_name)?
-                        .strip_prefix('_')?
-                        .strip_suffix(".log")?;
-                    Some((path, date.to_string()))
-                } else {
-                    None
-                }
+                let name = entry.file_name();
+                let archive = name.to_str()?.strip_prefix(&prefix)?;
+                let stamp = archive
+                    .strip_suffix(".log.bak")
+                    .or_else(|| archive.strip_suffix(".log"))?;
+                let date = chrono::NaiveDateTime::parse_from_str(stamp, ROTATION_TIMESTAMP).ok()?;
+                // At the same timestamp the backup was rotated first.
+                Some((entry.path(), (date, archive.ends_with(".log"))))
             })
             .collect::<Vec<_>>();
 
-        files.sort_by(|a, b| a.1.cmp(&b.1));
+        files.sort_by_key(|(_, key)| *key);
         if files.len() > keep_count {
             let files_to_remove = files.len() - keep_count;
             for (old_log_path, _) in files.iter().take(files_to_remove) {
@@ -152,7 +150,7 @@ impl RotatingFile {
     }
 
     fn rename_file_to_dated(&self) -> std::io::Result<()> {
-        let stamp = chrono::Utc::now().format("%Y-%m-%d_%H-%M-%S");
+        let stamp = chrono::Utc::now().format(ROTATION_TIMESTAMP);
         let to = self.dir.join(format!("{}_{}.log", self.file_name, stamp));
         if to.is_file() {
             let mut to_bak = to.clone();
@@ -228,6 +226,28 @@ mod tests {
     }
 
     #[test]
+    fn rotation_counts_same_second_backups_and_keeps_the_newer_log() {
+        let dir = TempDir::new().unwrap();
+        let mut rf = RotatingFile::new(dir.path(), "quill", 20, 3).unwrap();
+        let backup = dir.path().join("quill_2000-01-01_00-00-00.log.bak");
+        let newer = dir.path().join("quill_2000-01-01_00-00-00.log");
+        let latest = dir.path().join("quill_2000-01-02_00-00-00.log");
+        let unrelated = dir.path().join("quill_notes.log.bak");
+        for path in [&backup, &newer, &latest, &unrelated] {
+            fs::write(path, "archived").unwrap();
+        }
+
+        writeln!(rf, "first log entry").unwrap();
+        rf.flush().unwrap();
+        writeln!(rf, "second log entry").unwrap();
+        rf.flush().unwrap();
+
+        assert!(!backup.exists());
+        assert!(newer.exists() && latest.exists() && unrelated.exists());
+        assert_eq!(fs::read_to_string(&rf.path).unwrap(), "second log entry\n");
+    }
+
+    #[test]
     fn rotating_file_writes_quill_log_and_keeps_at_most_keep_count() {
         let dir = TempDir::new().unwrap();
         let mut rf = RotatingFile::new(dir.path(), "quill", 20, 3).unwrap();
@@ -235,8 +255,6 @@ mod tests {
         for i in 0..5 {
             writeln!(rf, "line-number-{i:04}-payload").unwrap();
             rf.flush().unwrap();
-            // Sleep 1.1s is too slow; seed uniquely dated archives if same second
-            // clashes into `.bak`, and verify cleanup keeps <= 3 archives.
         }
 
         assert!(dir.path().join("quill.log").exists());
