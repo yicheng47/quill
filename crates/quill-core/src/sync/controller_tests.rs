@@ -2862,6 +2862,13 @@ async fn blocked_confirm_vs_disconnect_reset_and_worker_stop_timeout_fail_closed
     // `prepare_for_local_reset` MUST fail closed (never report worker_stopped=true)!
     let container2 = SharedSimulatedIcloudContainer::new(tmp.path().join("c13-stop")).unwrap();
     let backend2 = container2.device_backend(Some(SimulatedAccountToken::new("acct-13b", 1)));
+    // Observers capture their stop hook at attachment, which can race upload confirmation.
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let called = Arc::clone(&stop_called);
+    backend2.set_observer_stop_hook(Some(Arc::new(move |_| {
+        called.store(true, Ordering::Release);
+        false
+    })));
     let (_host2, core2) = boot_disposable_core(&tmp.path().join("dev-stop"));
     core2
         .sync_controller
@@ -2903,15 +2910,15 @@ async fn blocked_confirm_vs_disconnect_reset_and_worker_stop_timeout_fail_closed
     )
     .unwrap();
     container2.confirm_all_staged_uploads();
-    backend2.set_observer_stop_hook(Some(Arc::new(|_d| false)));
     let _: LibrarySyncStatusSnapshot = sync_now_settled(Arc::clone(&core2)).await;
     assert!(core2.sync_worker.is_active());
 
     // `prepare_for_local_reset` MUST fail closed on worker stop timeout (never report worker_stopped=true)!
     let reset_err = core2
         .sync_controller
-        .prepare_for_local_reset(Duration::from_millis(80))
+        .prepare_for_local_reset(Duration::from_secs(5))
         .expect_err("stop timeout must fail closed in prepare_for_local_reset");
+    assert!(stop_called.load(Ordering::Acquire));
     assert_eq!(reset_err.to_string(), "sync_error:worker_stop_timeout");
 
     // Allow clean stop and confirm reset prep now succeeds!
